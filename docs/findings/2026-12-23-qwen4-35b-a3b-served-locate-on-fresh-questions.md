@@ -99,6 +99,14 @@ same floors. Run 1's set is not read again.
 
   Loads 15 and 17 s; 287 and 271 s in all.
 
+- **The maker, tracked after the runs** (spec #1017's review): the script
+  the registration names moved to `tools/locate-sets/qwen4_fresh_set.py`,
+  which made again with run 2's seeds gives the committed fixture's states
+  and questions byte for byte (checked 2026-12-23). The fixture's `made_by`
+  now names it, and that string alone changed its JSON's sha256, to
+  `33b1a9eb993927139067d4f406620e5b35a137e8d09b377e43a7dcc4bb1e4aa7`: the
+  set read is the registered one.
+
 ## Finding
 
 Observed, by the floors registered before each run:
@@ -134,9 +142,16 @@ an option to the prompt; the trellis file's records, asked the plain
 - Logs on both files and records on the trellis file hold on fresh questions
   through the endpoint, at the server's default reuse.
 - The NVFP4 file's records missed two floors by one question each: a miss,
-  reported to the owner with the spec (GitHub #1017); nothing was moved.
-- An operator who turns the host's retained slots off gets a `locate` on this
-  model that nobody admitted: slower, and on records worse.
+  reported to the owner with the spec (GitHub #1017); no floor was moved. By
+  the rule that what misses is not served, they are refused on that file
+  (`locate_kind_unserved`, naming its logs) from spec #1017's review on,
+  although GitHub #1019's study had passed them; its finding is corrected.
+- With the host's retained slots off every question reads its whole prompt,
+  a reading under which records missed and logs held. From the same review,
+  such a load refuses a `locate` over records before any prefill and answers
+  logs; and with the slots on, a records question that finds its baseline's
+  prefix gone (its slot given up meanwhile, or none free) fails with
+  `locate_prefix_lost` rather than answer from its whole prompt.
 
 ## Limits and unknowns
 
@@ -147,4 +162,6 @@ an option to the prompt; the trellis file's records, asked the plain
 
 ## Follow-ups
 
-- None registered.
+- The NVFP4 file's records: the owner may serve them anyway (one line,
+  `records` in its calibration), or ask for a look at the `choice` asked
+  under the undetermined option, which made every miss here.

@@ -277,8 +277,8 @@ through its own vision tower, a part of its `.ignis` file
 the questions read from its logits and the ones drawn under a constraint, a
 `point` read off its attention heads on a large enough image
 ([pointing from the heads](../api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b))
-and a [`locate`](../api/decide.md#a-locate-on-qwen4-35b-a3b) over logs and
-records, not a `box` read off the heads (0.12.1 answers `model_unsupported`
+and a [`locate`](../api/decide.md#a-locate-on-qwen4-35b-a3b) over logs and,
+on the trellis file, records, not a `box` read off the heads (0.12.1 answers `model_unsupported`
 to every decision), and serves
 [structured output](../api/structured-output.md) (`response_format`,
 `text.format`) and [held tools](../api/structured-output.md#held-tools-strict-true)

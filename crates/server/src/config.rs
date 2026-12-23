@@ -1875,14 +1875,6 @@ struct FamilyFit<'a> {
     dropped: &'a mut Vec<String>,
 }
 
-/// The solo width against the prefill chunk and the context (GitHub #489): a
-/// width is refused, never clamped, when the operator named both it and a
-/// prefill chunk wider than it -- the error names both -- or when it is wider
-/// than one sequence. Below a chunk a profile or the default gave, as below
-/// Flash-Next's 8,192 for a width named for every model, it follows the
-/// chunk, and the load's `ignis.runtime.prefill_chunk_solo` line says so
-/// (`EngineShape::solo_width`). `auto` refuses nothing: it is resolved at
-/// load.
 /// The `model.locate_*` fields as resolved (GitHub #1012): the cuts in
 /// billionths, as [`kind::Probability`] keeps them; `None` each keeps the
 /// loaded file's calibrated value.
@@ -1906,7 +1898,7 @@ impl LocateFields {
             records_cut: cut(self.records_cut),
             log_lines: self.log_lines,
             folded_log_lines: self.folded_log_lines,
-            records: self.records_count,
+            records_count: self.records_count,
         }
     }
 }
@@ -1923,6 +1915,14 @@ fn locate_settings(model: &schema::ModelGroup) -> LocateFields {
     }
 }
 
+/// The solo width against the prefill chunk and the context (GitHub #489): a
+/// width is refused, never clamped, when the operator named both it and a
+/// prefill chunk wider than it -- the error names both -- or when it is wider
+/// than one sequence. Below a chunk a profile or the default gave, as below
+/// Flash-Next's 8,192 for a width named for every model, it follows the
+/// chunk, and the load's `ignis.runtime.prefill_chunk_solo` line says so
+/// (`EngineShape::solo_width`). `auto` refuses nothing: it is resolved at
+/// load.
 fn derive_solo_width(resolution: &Resolution, spelled: &impl Fn(&str, &str) -> String) -> Result<(), ConfigError> {
     let model = &resolution.settings.model;
     let SoloWidth::Tokens(solo) = model.prefill_chunk_solo else {

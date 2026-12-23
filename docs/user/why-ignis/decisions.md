@@ -123,7 +123,7 @@ the stronger evidence.
   0.12.2, all but a `box` read off the attention heads, and on Flash-Next a
   `locate` and a `point` read off them; Qwen4-35B-A3B's heads answer a
   `point` on an image of at least its file's size, and a `locate` over logs
-  and records, prose aside
+  and, on the trellis file, records, prose aside
   ([which models answer](../api/decide.md#which-models-answer)).
 
 ## Read more

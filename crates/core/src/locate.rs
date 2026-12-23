@@ -215,9 +215,17 @@ pub struct Route {
     /// The most segments with content a target may hold — the longest its
     /// admission set covered — or `None` where any length is read, window
     /// by window (the 27B).
-    pub segments: Option<u32>,
+    pub most_segments: Option<u32>,
     /// The reading the heads narrow by.
     pub narrowing: Narrowing,
+    /// Whether the route also held its floors where each question reads its
+    /// whole prompt (GitHub #1012's first run): a load that keeps no
+    /// retained slot, or a question whose content-free baseline's prefix was
+    /// gone when it came to claim it. Where `false`, the route was measured
+    /// only with each question claiming that prefix: such a load refuses the
+    /// kind ([`LocateCalibration::with_retained_slots`]), and such a question
+    /// fails rather than answer from a reading that missed.
+    pub whole_prompt: bool,
 }
 
 impl Route {
@@ -293,7 +301,7 @@ pub struct LocateSettings {
     /// The most lines with content a folded log may hold.
     pub folded_log_lines: Option<u32>,
     /// The most records a records array may hold.
-    pub records: Option<u32>,
+    pub records_count: Option<u32>,
 }
 
 impl Route {
@@ -303,7 +311,7 @@ impl Route {
         let measured = matches!(self.found, FoundRule::Undetermined | FoundRule::Picked);
         Self {
             cut: cut.filter(|_| measured).unwrap_or(self.cut),
-            segments: self.segments.map(|own| segments.unwrap_or(own)),
+            most_segments: self.most_segments.map(|own| segments.unwrap_or(own)),
             ..self
         }
     }
@@ -400,8 +408,31 @@ impl LocateCalibration {
             routes: Routes {
                 log: routes.log.map(|route| route.with(settings.log_cut, settings.log_lines)),
                 folded_log: routes.folded_log.map(|route| route.with(settings.folded_log_cut, settings.folded_log_lines)),
-                records: routes.records.map(|route| route.with(settings.records_cut, settings.records)),
+                records: routes.records.map(|route| route.with(settings.records_cut, settings.records_count)),
                 ..routes
+            },
+            ..self
+        }
+    }
+
+    /// This calibration on a load that keeps `slots` retained slots: with
+    /// none, every question reads its whole prompt, and a route measured
+    /// only with each question claiming its baseline's prefix
+    /// ([`Route::whole_prompt`]) is not served — the kind refused before any
+    /// prefill, naming the kinds that are (GitHub #1012).
+    pub fn with_retained_slots(self, slots: u32) -> Self {
+        if slots > 0 {
+            return self;
+        }
+        let held = |route: Option<Route>| route.filter(|route| route.whole_prompt);
+        let routes = self.routes;
+        Self {
+            routes: Routes {
+                log: held(routes.log),
+                folded_log: held(routes.folded_log),
+                prose: held(routes.prose),
+                records: held(routes.records),
+                folded_records: held(routes.folded_records),
             },
             ..self
         }
@@ -414,7 +445,7 @@ impl LocateCalibration {
 /// window.
 const SPEC_22_ROUTES: Routes = {
     const fn route(found: FoundRule, narrowing: Narrowing) -> Option<Route> {
-        Some(Route { found, cut: FOUND_THRESHOLD, segments: None, narrowing })
+        Some(Route { found, cut: FOUND_THRESHOLD, most_segments: None, narrowing, whole_prompt: true })
     }
     Routes {
         log: route(FoundRule::Unmeasured, Narrowing::End),
@@ -519,28 +550,6 @@ const SERVED_NVFP4_27B_VOTE: LocateCalibration = LocateCalibration {
     routes: SPEC_22_ROUTES,
 };
 
-/// Qwen4-35B-A3B's served trellis file (`qwen4_35b_a3b.ignis`)'s content
-/// hash, as [`crate::pointing::SERVED_NVFP4_27B`] is the 27B's.
-const QWEN4_35B_A3B_TRELLIS: [u8; 32] = [
-    0xc6, 0xe6, 0x45, 0x47, 0x4d, 0x9e, 0x5c, 0x20, 0xc1, 0x27, 0xcb, 0x49, 0x7c, 0x43, 0xd7, 0x0d,
-    0xab, 0x47, 0xae, 0x52, 0x11, 0x75, 0x22, 0x97, 0xb6, 0x54, 0x6b, 0xe6, 0x83, 0xd4, 0x05, 0x08,
-];
-/// Its NVFP4 file (`qwen4_35b_a3b_nvfp4.ignis`).
-const QWEN4_35B_A3B_NVFP4: [u8; 32] = [
-    0xa0, 0x90, 0xc0, 0x14, 0x00, 0x40, 0xe4, 0x5d, 0x09, 0x9b, 0xf6, 0x68, 0x77, 0x2e, 0x6a, 0x74,
-    0x2d, 0xb3, 0x4b, 0xbd, 0xcb, 0xd5, 0x31, 0x2d, 0xce, 0x57, 0xd9, 0xa3, 0xb8, 0xb9, 0x57, 0xe5,
-];
-/// Its uncensored trellis file (`qwen4_35b_a3b_abliterated.ignis`).
-const QWEN4_35B_A3B_UNCENSORED_TRELLIS: [u8; 32] = [
-    0xc0, 0x5f, 0xa6, 0x15, 0xd8, 0xe3, 0x60, 0xac, 0x80, 0xba, 0x7a, 0x65, 0xf4, 0x89, 0xce, 0x5c,
-    0x6e, 0xea, 0x96, 0xf8, 0xe9, 0xf4, 0x94, 0xe9, 0x06, 0x33, 0xf4, 0x09, 0xf8, 0x34, 0x65, 0x4e,
-];
-/// Its uncensored NVFP4 file (`qwen4_35b_a3b_abliterated_nvfp4.ignis`).
-const QWEN4_35B_A3B_UNCENSORED_NVFP4: [u8; 32] = [
-    0x6a, 0xa9, 0x21, 0x6c, 0x2d, 0xa8, 0x1e, 0xa1, 0x3c, 0x19, 0x68, 0xc9, 0x30, 0xb6, 0x2f, 0x18,
-    0x81, 0x93, 0x51, 0xab, 0xa7, 0xbe, 0x4a, 0xa8, 0xff, 0x7d, 0xa3, 0x94, 0xa2, 0x00, 0x45, 0x3f,
-];
-
 /// The longest log its study read whole: 10,500 lines (GitHub #1019).
 const QWEN4_LOG_LINES: u32 = 10_500;
 /// The longest log its study folded: 30,000 lines.
@@ -549,9 +558,10 @@ const QWEN4_FOLDED_LOG_LINES: u32 = 30_000;
 const QWEN4_RECORDS: u32 = 3_300;
 
 /// A Qwen4-35B-A3B route by the shortlist (GitHub #1019): `found` by `found`
-/// at `cut`, to `segments`.
-const fn qwen4_route(found: FoundRule, cut: f64, segments: u32, narrowing: Narrowing) -> Option<Route> {
-    Some(Route { found, cut, segments: Some(segments), narrowing })
+/// at `cut`, to `segments`. A log's held where each question read its whole
+/// prompt, records did not (GitHub #1012's first run): `whole_prompt`.
+const fn qwen4_route(found: FoundRule, cut: f64, segments: u32, narrowing: Narrowing, whole_prompt: bool) -> Option<Route> {
+    Some(Route { found, cut, most_segments: Some(segments), narrowing, whole_prompt })
 }
 
 /// What a Qwen4-35B-A3B file's calibration shares, whatever it serves: the
@@ -611,13 +621,14 @@ const QWEN4_NVFP4_END_HEADS: &[PointingHead] = &[
 /// The trellis file's records (GitHub #1019): by the shortlist to 3,300,
 /// narrowed by the end and sum readings, with no `found` — the fallback,
 /// its undetermined share having flagged 19 of 24 absent questions where 90%
-/// was the floor.
+/// was the floor. Not where each question reads its whole prompt: there its
+/// short arrays missed (GitHub #1012's first run).
 const QWEN4_TRELLIS_RECORDS: Option<Route> =
-    qwen4_route(FoundRule::Unmeasured, FOUND_THRESHOLD, QWEN4_RECORDS, Narrowing::EndPlusSum);
+    qwen4_route(FoundRule::Unmeasured, FOUND_THRESHOLD, QWEN4_RECORDS, Narrowing::EndPlusSum, false);
 /// The NVFP4 file's folded logs: `found` by the undetermined option, cut
 /// 0.0153748.
 const QWEN4_NVFP4_FOLDED_LOG: Option<Route> =
-    qwen4_route(FoundRule::Undetermined, 0.015374822204839489, QWEN4_FOLDED_LOG_LINES, Narrowing::End);
+    qwen4_route(FoundRule::Undetermined, 0.015374822204839489, QWEN4_FOLDED_LOG_LINES, Narrowing::End, true);
 
 /// Qwen4-35B-A3B's trellis file (GitHub #1019,
 /// `docs/findings/2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md`,
@@ -629,8 +640,8 @@ const QWEN4_TRELLIS_LOCATE: LocateCalibration = qwen4(
     QWEN4_TRELLIS_SUM_HEADS,
     QWEN4_TRELLIS_END_HEADS,
     Routes {
-        log: qwen4_route(FoundRule::Undetermined, 0.002994983996525924, QWEN4_LOG_LINES, Narrowing::End),
-        folded_log: qwen4_route(FoundRule::Picked, 0.02763479397457661, QWEN4_FOLDED_LOG_LINES, Narrowing::End),
+        log: qwen4_route(FoundRule::Undetermined, 0.002994983996525924, QWEN4_LOG_LINES, Narrowing::End, true),
+        folded_log: qwen4_route(FoundRule::Picked, 0.02763479397457661, QWEN4_FOLDED_LOG_LINES, Narrowing::End, true),
         prose: None,
         records: QWEN4_TRELLIS_RECORDS,
         folded_records: None,
@@ -638,17 +649,20 @@ const QWEN4_TRELLIS_LOCATE: LocateCalibration = qwen4(
 );
 
 /// Qwen4-35B-A3B's NVFP4 file (GitHub #1019, cuts from
-/// `.scratch/1019/work/nvfp4/chosen.json`): logs read whole to 10,500 lines,
-/// folded to 30,000 and records to 3,300, each with `found` by the
-/// undetermined option at its own cut; prose refused.
+/// `.scratch/1019/work/nvfp4/chosen.json`): logs read whole to 10,500 lines
+/// and folded to 30,000, each with `found` by the undetermined option at its
+/// own cut; prose refused. Records refused too: they passed GitHub #1019's
+/// study, and then missed two floors by one question each on fresh
+/// questions through the served route (GitHub #1012,
+/// `docs/findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md`).
 const QWEN4_NVFP4_LOCATE: LocateCalibration = qwen4(
     QWEN4_NVFP4_SUM_HEADS,
     QWEN4_NVFP4_END_HEADS,
     Routes {
-        log: qwen4_route(FoundRule::Undetermined, 0.01172991646640631, QWEN4_LOG_LINES, Narrowing::End),
+        log: qwen4_route(FoundRule::Undetermined, 0.01172991646640631, QWEN4_LOG_LINES, Narrowing::End, true),
         folded_log: QWEN4_NVFP4_FOLDED_LOG,
         prose: None,
-        records: qwen4_route(FoundRule::Undetermined, 0.11007376298083899, QWEN4_RECORDS, Narrowing::EndPlusSum),
+        records: None,
         folded_records: None,
     },
 );
@@ -675,10 +689,11 @@ const QWEN4_UNCENSORED_NVFP4_LOCATE: LocateCalibration = qwen4(
 /// files (GitHub #1012).
 const CALIBRATED: &[([u8; 32], LocateCalibration)] = &[
     (crate::pointing::SERVED_NVFP4_27B, SERVED_NVFP4_27B_VOTE),
-    (QWEN4_35B_A3B_TRELLIS, QWEN4_TRELLIS_LOCATE),
-    (QWEN4_35B_A3B_NVFP4, QWEN4_NVFP4_LOCATE),
-    (QWEN4_35B_A3B_UNCENSORED_TRELLIS, QWEN4_UNCENSORED_TRELLIS_LOCATE),
-    (QWEN4_35B_A3B_UNCENSORED_NVFP4, QWEN4_UNCENSORED_NVFP4_LOCATE),
+    // Their content hashes, as the pointing table keys them.
+    (crate::pointing::QWEN4_TRELLIS, QWEN4_TRELLIS_LOCATE),
+    (crate::pointing::QWEN4_NVFP4, QWEN4_NVFP4_LOCATE),
+    (crate::pointing::QWEN4_UNCENSORED_TRELLIS, QWEN4_UNCENSORED_TRELLIS_LOCATE),
+    (crate::pointing::QWEN4_UNCENSORED_NVFP4, QWEN4_UNCENSORED_NVFP4_LOCATE),
 ];
 
 /// The `locate` calibration recorded for `artifact`, or `None` when nobody
@@ -904,13 +919,12 @@ mod tests {
             ]
         );
         for (_, _, route) in calibration.routes.served() {
-            assert_eq!((route.cut, route.segments), (FOUND_THRESHOLD, None));
+            assert_eq!((route.cut, route.most_segments), (FOUND_THRESHOLD, None));
         }
     }
 
     fn qwen4(hex: &str) -> LocateCalibration {
-        let bytes: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
-        calibration(ArtifactHash::from_bytes(bytes.try_into().unwrap())).unwrap_or_else(|| panic!("{hex} is calibrated"))
+        calibration(ArtifactHash::from_hex(hex).expect("a content hash")).unwrap_or_else(|| panic!("{hex} is calibrated"))
     }
 
     const TRELLIS: &str = "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508";
@@ -927,7 +941,7 @@ mod tests {
         calibration
             .routes
             .served()
-            .map(|(kind, compression, route)| (kind.label(), compression.label(), route.found.label(), route.cut, route.segments))
+            .map(|(kind, compression, route)| (kind.label(), compression.label(), route.found.label(), route.cut, route.most_segments))
             .collect()
     }
 
@@ -959,10 +973,9 @@ mod tests {
             [
                 ("log", "none", "undetermined", 0.01172991646640631, Some(10_500)),
                 ("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000)),
-                ("records", "none", "undetermined", 0.11007376298083899, Some(3_300)),
             ]
         );
-        assert_eq!(nvfp4.routes.records.unwrap().narrowing, Narrowing::EndPlusSum);
+        assert_eq!(nvfp4.routes.records, None, "missed on fresh questions through the served route");
         for file in [trellis, nvfp4] {
             assert!(!file.vote && !file.shortlist_after_reasoning && !file.windows && file.listed_keys);
             assert_eq!(file.routes.log.unwrap().narrowing, Narrowing::End);
@@ -1009,7 +1022,7 @@ mod tests {
             records_cut: Some(0.75),
             log_lines: Some(100),
             folded_log_lines: Some(200),
-            records: Some(300),
+            records_count: Some(300),
         };
         let trellis = qwen4(TRELLIS).with_settings(settings);
         assert_eq!(
@@ -1021,9 +1034,33 @@ mod tests {
             ]
         );
         let nvfp4 = qwen4(NVFP4).with_settings(settings);
-        assert_eq!(nvfp4.routes.records.map(|route| (route.cut, route.segments)), Some((0.75, Some(300))));
+        assert_eq!(nvfp4.routes.log.map(|route| (route.cut, route.most_segments)), Some((0.5, Some(100))));
+        assert_eq!(nvfp4.routes.records, None, "a setting serves no route the file does not");
         let the_27b = calibration(served()).unwrap();
         assert_eq!(the_27b.with_settings(settings), the_27b);
         assert_eq!(qwen4(TRELLIS).with_settings(LocateSettings::default()), qwen4(TRELLIS));
+    }
+
+    /// GitHub #1012 (spec #1017's review): a load that keeps no retained
+    /// slot reads every question over its whole prompt, under which records
+    /// missed and logs held: there a Qwen4-35B-A3B file serves its logs and
+    /// no records. Any slot, and the 27B, keep every route.
+    #[test]
+    fn with_no_retained_slot_a_file_serves_only_the_routes_that_held_over_whole_prompts() {
+        let trellis = qwen4(TRELLIS);
+        let whole = trellis.with_retained_slots(0);
+        assert_eq!(
+            routes_of(&whole),
+            [
+                ("log", "none", "undetermined", 0.002994983996525924, Some(10_500)),
+                ("log", "template_fold", "picked", 0.02763479397457661, Some(30_000)),
+            ]
+        );
+        assert_eq!(qwen4(UNCENSORED_TRELLIS).with_retained_slots(0).routes.served().count(), 0, "its records alone");
+        assert_eq!(qwen4(UNCENSORED_NVFP4).with_retained_slots(0), qwen4(UNCENSORED_NVFP4), "its folded logs held");
+        assert_eq!(qwen4(NVFP4).with_retained_slots(0), qwen4(NVFP4), "its logs alone, both held");
+        assert_eq!(trellis.with_retained_slots(1), trellis);
+        let the_27b = calibration(served()).unwrap();
+        assert_eq!(the_27b.with_retained_slots(0), the_27b);
     }
 }

@@ -7,7 +7,7 @@
 //!
 //! **The questions** (`fixtures/locate/qwen4-fresh.json.gz`) were made with
 //! the locate sets' tool (`tools/locate-sets`), seeds no study used, by
-//! `.scratch/1012/make_sets.py` (`generate.py`'s log and record makers,
+//! `tools/locate-sets/qwen4_fresh_set.py` (`generate.py`'s log and record makers,
 //! seed 20261243; `locate_found.log_hosts`, 20261244: two logs of 3,000
 //! lines, two of 10,500 and one of 30,000, six asked events each, their
 //! removed twins and three written-absent questions each;
@@ -26,9 +26,10 @@
 //! **What is asked**, for each kind the loaded file serves, by its
 //! calibration's route: a log read whole over the logs of 3,000 and 10,500
 //! lines (its served length) and the short logs; a log folded over every
-//! log, to 30,000 lines, and the short logs; records over every array, to
-//! 3,300, and the short records. One request per state, all its questions
-//! in it, as a caller asks several of one text.
+//! log, to 30,000 lines, and the short logs; records, where the file serves
+//! them (the trellis file: the NVFP4 file's missed here and are refused),
+//! over every array, to 3,300, and the short records. One request per
+//! state, all its questions in it, as a caller asks several of one text.
 //!
 //! **The floors**, registered before this test first ran (the finding's
 //! "Held on fresh questions" section): the study's, as proportions, each
@@ -260,7 +261,7 @@ async fn judge(
         Kind::Records => "records",
         Kind::Prose => unreachable!("prose is served on no file"),
     };
-    let most = route.segments.expect("a served length") as u64;
+    let most = route.most_segments.expect("a served length") as u64;
     let long: Vec<&Question> = questions.iter().filter(|q| q.set == family && q.segments <= most).collect();
     let short: Vec<&Question> = questions.iter().filter(|q| q.set == "short" && q.family == family && q.variant == "present").collect();
     let fields = format!(r#","kind":"{}","compression":"{}""#, kind.label(), compression.label());

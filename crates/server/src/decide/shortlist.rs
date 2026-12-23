@@ -279,6 +279,21 @@ pub(super) async fn plan(
                 }
             };
             planned.stats.templates = Some(folded.fold.clusters.len());
+            // GitHub #1012: a calibration that reads no second window refuses
+            // a level 2 past one before any prefill, as it refuses a text read
+            // whole: every template's level 2 is known from the fold, so each
+            // that the heads would read is opened here, once, and taken from
+            // the cache once a template is chosen.
+            if !calibration.windows {
+                for chosen in 0..folded.fold.clusters.len() {
+                    let rows = folded.fold.level2(&folded.lines, chosen);
+                    if rows.texts.len() > SHORTLIST_LEN {
+                        let lines: Vec<String> = rows.texts.iter().map(|line| one_line(line)).collect();
+                        let key = format!("level2\u{0}{within}\u{0}{chosen}");
+                        open_level(server, shared, key, &lines, false, calibration, model.clone(), id).await?;
+                    }
+                }
+            }
             if folded.fold.clusters.len() > SHORTLIST_TEMPLATES {
                 let lines: Vec<String> = folded.fold.level1.iter().map(|line| one_line(line)).collect();
                 let key = format!("level1\u{0}{within}");
@@ -403,8 +418,9 @@ async fn open_text(
         return Err(Refusal::new(
             "locate_too_long",
             format!(
-                "question {id:?}: the target spans {} keys, past the {window} this artifact's heads read in one window, and it reads no second one",
-                whole.span.len()
+                "question {id:?}: the text the heads read spans {} keys, past the {window} they read in one window, and this file's heads read no second one: the window is the one its study measured ({} keys), less where `model.max_context` leaves less room beside the prompt; send a shorter target",
+                whole.span.len(),
+                calibration.window_keys
             ),
         ));
     }
@@ -522,7 +538,13 @@ async fn read_windows(
             if let Some(ready) = per_window.get_mut(w).and_then(Option::take) {
                 spent = spent.saturating_add(ready.prompt_tokens);
                 questions[*who].tokens = questions[*who].tokens.saturating_add(ready.prompt_tokens);
-                items.push((1 + i, ready, Collect::Rows));
+                // GitHub #1012: a route measured only on its baseline's
+                // prefix is read on it, or not at all.
+                let collect = match questions[*who].route.whole_prompt {
+                    true => Collect::Rows,
+                    false => Collect::RowsOnPrefix,
+                };
+                items.push((1 + i, ready, collect));
             }
         }
         for (slot, reply) in led(server, items, class).await {
@@ -1408,7 +1430,7 @@ mod tests {
     /// Qwen4-35B-A3B's trellis file's log read whole (GitHub #1012):
     /// `found` by the undetermined option, at the cut its study chose.
     fn undetermined_route() -> Route {
-        Route { found: FoundRule::Undetermined, cut: 0.0029949, segments: Some(10_500), narrowing: Narrowing::End }
+        Route { found: FoundRule::Undetermined, cut: 0.0029949, most_segments: Some(10_500), narrowing: Narrowing::End, whole_prompt: true }
     }
 
     fn hidden(pairs: &[(&str, f64)], undetermined: f64) -> Answer {
@@ -1457,7 +1479,7 @@ mod tests {
     /// GitHub #1012: under the yes/no on the pick, `found` is its `p_yes`.
     #[test]
     fn found_by_the_yes_no_on_the_pick_is_its_yes() {
-        let route = Route { found: FoundRule::Picked, cut: 0.0276, segments: Some(30_000), narrowing: Narrowing::End };
+        let route = Route { found: FoundRule::Picked, cut: 0.0276, most_segments: Some(30_000), narrowing: Narrowing::End, whole_prompt: true };
         let mut q = routed(Kind::Log, Compression::TemplateFold, route, &["a", "b", "c"]);
         let last = last(&[0, 1]);
         let replies: HashMap<(usize, usize), Answer> =

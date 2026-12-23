@@ -64,7 +64,9 @@ pub(crate) const SERVED_NVFP4_27B: [u8; 32] = [
 ];
 
 /// Qwen4-35B-A3B's trellis file (`qwen4_35b_a3b.ignis`)'s content hash
-/// (GitHub #1018), as [`SERVED_NVFP4_27B`] is the 27B's.
+/// (GitHub #1018), as [`SERVED_NVFP4_27B`] is the 27B's. This and the next
+/// three are the one place the four files' hashes are written: the `locate`
+/// table keys them too ([`crate::locate::calibration`]).
 pub(crate) const QWEN4_TRELLIS: [u8; 32] = [
     0xc6, 0xe6, 0x45, 0x47, 0x4d, 0x9e, 0x5c, 0x20, 0xc1, 0x27, 0xcb, 0x49, 0x7c, 0x43, 0xd7, 0x0d,
     0xab, 0x47, 0xae, 0x52, 0x11, 0x75, 0x22, 0x97, 0xb6, 0x54, 0x6b, 0xe6, 0x83, 0xd4, 0x05, 0x08,

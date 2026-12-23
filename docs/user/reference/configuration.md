@@ -1034,7 +1034,7 @@ The same for a folded log (`template_fold`): on Qwen4-35B-A3B 0.02763 on the tre
 | Per model | `--qwen38-model-locate-records-cut`, `--qwen38flashnext-model-locate-records-cut`, `--qwen435ba3b-model-locate-records-cut` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The same for a records array: on Qwen4-35B-A3B 0.1101 on the NVFP4 file; the trellis file's records carry no `found`.
+The same for a records array, where the loaded file's study chose one: no Qwen4-35B-A3B file serves records with a cut (the trellis file's carry no `found`, the NVFP4 file's are refused), so there it is ignored.
 
 ### `model.locate_log_lines`
 
@@ -1049,7 +1049,7 @@ The same for a records array: on Qwen4-35B-A3B 0.1101 on the NVFP4 file; the tre
 | Per model | `--qwen38-model-locate-log-lines`, `--qwen38flashnext-model-locate-log-lines`, `--qwen435ba3b-model-locate-log-lines` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The most lines with content a `locate` reads a log whole over; a longer one is refused (`locate_too_long`). Unset, the longest its study read on the loaded file: 10,500 on Qwen4-35B-A3B. A file served at any length ignores it: the 27B reads one window by window.
+The most lines with content a `locate` reads a log whole over; a longer one is refused (`locate_too_long`). Unset, the longest its study read on the loaded file: 10,500 on Qwen4-35B-A3B. Raised, a log past the one window this model's heads read in (the window its study measured, less where `model.max_context` leaves less room beside the prompt) is still refused, by that window. A file served at any length ignores it: the 27B reads one window by window.
 
 ### `model.locate_folded_log_lines`
 
@@ -1064,7 +1064,7 @@ The most lines with content a `locate` reads a log whole over; a longer one is r
 | Per model | `--qwen38-model-locate-folded-log-lines`, `--qwen38flashnext-model-locate-folded-log-lines`, `--qwen435ba3b-model-locate-folded-log-lines` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The same for a folded log: 30,000 on Qwen4-35B-A3B.
+The same for a folded log: 30,000 on Qwen4-35B-A3B; raised, a template whose rows are past the one window is still refused.
 
 ### `model.locate_records_count`
 
@@ -1079,7 +1079,7 @@ The same for a folded log: 30,000 on Qwen4-35B-A3B.
 | Per model | `--qwen38-model-locate-records-count`, `--qwen38flashnext-model-locate-records-count`, `--qwen435ba3b-model-locate-records-count` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The same for a records array, in records: 3,300 on Qwen4-35B-A3B.
+The same for a records array, in records: 3,300 on Qwen4-35B-A3B; raised, an array past the one window is still refused.
 
 ## speed
 

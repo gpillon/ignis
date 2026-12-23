@@ -33,6 +33,10 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `test_found_rules.py` | The rules on synthetic inputs (`python tools/locate-sets/test_found_rules.py`). |
 | `locate_found.py` | GitHub #1019's procedure: `sets` (the fresh sets and the calibration's new questions), `fold` (a log's level-1 texts for the harness), `narrowing`, `rank`, `run` (every request a route needs through a running server, resumable), `calibrate`, `verdict`. |
 | `test_locate_found.py` | The fresh logs' promises and the routes asked of a scripted server (`python tools/locate-sets/test_locate_found.py`). |
+| `qwen4_fresh_set.py` | GitHub #1012: the fresh questions of Qwen4-35B-A3B's served `locate` GPU test, `crates/server/tests/fixtures/locate/qwen4-fresh.json.gz` (short logs and records, long logs, records arrays; seeds no study used). Needs the 27B's tokenizer (`IGNIS_27B_TOKENIZER`) and the 27B's study directory, read only (`--locate`). |
+| `test_qwen4_fresh_set.py` | The committed fixture names its maker and seeds, and a removed twin is kept as the lines it changes (`python tools/locate-sets/test_qwen4_fresh_set.py`). |
+| `acceptance_set.py` | GitHub #1021: the `locate` questions of `ignis-bench decisions`, `crates/server/tests/fixtures/locate/acceptance.json`. |
+| `test_acceptance_set.py` | Its promises, and the committed file is its output (`python tools/locate-sets/test_acceptance_set.py`). |
 
 The harness is `crates/server/tests/attention_head_locate_gpu.rs` (Qwen4-35B-A3B's,
 GitHub #1010: `qwen4_attention_head_locate_gpu.rs`, whose dumps `score.py` reads

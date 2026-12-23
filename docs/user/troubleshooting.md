@@ -976,6 +976,43 @@ as you gave it (flag, environment variable or file key). Without
 `--vision-enabled` the fields are ignored
 ([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).
 
+### A `locate` on Qwen4-35B-A3B is refused
+
+From 0.12.2. Qwen4-35B-A3B answers a `locate` only the ways its study
+passed on the loaded file, and refuses the rest with `422` before any
+prefill, each by its code
+([a locate on Qwen4-35B-A3B](api/decide.md#a-locate-on-qwen4-35b-a3b)):
+
+- **`locate_kind_unserved`**: the kind, as named or as `auto` read it, is
+  not served on this file (prose on every file, records on the NVFP4 file,
+  records on a load with `--reuse-retained-host 0`). The message names the
+  kinds served and their lengths. For a short log `auto` may read as prose,
+  name `"kind": "log"`.
+- **`compression_unsupported`**: the kind is served another way; the message
+  names it (a log read whole on the uncensored NVFP4 file: leave
+  `compression` out).
+- **`locate_vote_unserved`**: `"method": "vote"`; this model's head vote
+  missed its floor. Leave `method` out.
+- **`locate_uncalibrated_after_reasoning`**: a `reasoning_effort` other than
+  `none`, on the question or the request: `found` was chosen on unreasoned
+  steps. Send the `locate` without one, or in a request of its own.
+- **`locate_too_long`**: more lines or records than the kind is served to
+  (the message names the limit and its `model.locate_*` field), or a text
+  past the one window this model's heads read in, a folded log's rows of one
+  template included (the message names the window: the one its study
+  measured, or less where `model.max_context` leaves less room). Send a
+  shorter target, or split it with `within`.
+
+### A `locate` answers `locate_prefix_lost`
+
+From 0.12.2, on Qwen4-35B-A3B, as an answer's `error` with `200`: a
+`locate` over records read its whole prompt because the prefix its
+content-free baseline kept in a retained slot was gone when its question came
+to claim it (given up to other requests, or none was free), and records were
+measured only on that prefix. Retry the question; a server under heavy reuse
+load keeps more slots with `--reuse-retained-host`
+([a locate on Qwen4-35B-A3B](api/decide.md#a-locate-on-qwen4-35b-a3b)).
+
 ### WARN `ignis.structured.vocabulary_unreadable`
 
 "the tokenizer's vocabulary cannot be read as bytes: structured output is

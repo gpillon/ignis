@@ -721,19 +721,26 @@ config_group! {
         /// 0.02763 on the trellis file, read on the yes/no on the pick, and
         /// 0.01537 on the NVFP4 file and its uncensored twin.
         locate_folded_log_cut: Opt<Probability> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
-        /// The same for a records array: on Qwen4-35B-A3B 0.1101 on the
-        /// NVFP4 file; the trellis file's records carry no `found`.
+        /// The same for a records array, where the loaded file's study chose
+        /// one: no Qwen4-35B-A3B file serves records with a cut (the trellis
+        /// file's carry no `found`, the NVFP4 file's are refused), so there
+        /// it is ignored.
         locate_records_cut: Opt<Probability> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// The most lines with content a `locate` reads a log whole over; a
         /// longer one is refused (`locate_too_long`). Unset, the longest its
-        /// study read on the loaded file: 10,500 on Qwen4-35B-A3B. A file
-        /// served at any length ignores it: the 27B reads one window by
+        /// study read on the loaded file: 10,500 on Qwen4-35B-A3B. Raised,
+        /// a log past the one window this model's heads read in (the
+        /// window its study measured, less where `model.max_context` leaves
+        /// less room beside the prompt) is still refused, by that window. A
+        /// file served at any length ignores it: the 27B reads one window by
         /// window.
         locate_log_lines: Opt<Segments> = None, at_least(2), ALL, [Visible, Patchable, ReloadRequired, Scoped];
-        /// The same for a folded log: 30,000 on Qwen4-35B-A3B.
+        /// The same for a folded log: 30,000 on Qwen4-35B-A3B; raised, a
+        /// template whose rows are past the one window is still refused.
         locate_folded_log_lines: Opt<Segments> = None, at_least(2), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// The same for a records array, in records: 3,300 on
-        /// Qwen4-35B-A3B.
+        /// Qwen4-35B-A3B; raised, an array past the one window is still
+        /// refused.
         locate_records_count: Opt<Segments> = None, at_least(2), ALL, [Visible, Patchable, ReloadRequired, Scoped];
     }
 }

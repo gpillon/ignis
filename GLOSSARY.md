@@ -2150,6 +2150,22 @@ picks alone, every rule having missed (the **fallback**), has none: its
 answer always names a segment.
 _Avoid_: threshold (a cut is its rule's, on one file), confidence
 
+**Cut**:
+The value of **found** below which a **locate** names no segment and keeps
+its ranking (GitHub #1019): spec 22's 0.5 on the 27B, and on Qwen4-35B-A3B
+the one its study chose for each **found rule** on each file, so the study's
+absent questions were flagged at the 27B's rates. A file's own, keyed to its
+content hash, and moved by the `model.locate_*_cut` fields.
+_Avoid_: threshold, confidence cut
+
+**Fallback**:
+A kind of evidence a **locate** serves by its picks alone, with no **found**,
+where every found rule missed its floor and the picks held theirs (GitHub
+#1019, an arm registered before the study's runs): its answer always names a
+segment, as the 27B's head vote does. Qwen4-35B-A3B's trellis file serves
+its records so.
+_Avoid_: unmeasured route
+
 **Segment**:
 One place a **locate** can answer with: a line of a string state, split on `\n`
 exactly (a `\r` stays part of its line), or an element of an array, `within` an

@@ -104,7 +104,7 @@ answer.
 | Model | What it answers |
 |---|---|
 | Qwen3.8-27B | every question |
-| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, a `point` read off its attention heads on an image of at least its file's size and by the digit chain on a smaller one ([below](#pointing-from-the-heads-on-qwen4-35b-a3b)), and a `box` by the digit chain, on a text `state` and on an image; a `locate` over logs and records ([its own](#a-locate-on-qwen4-35b-a3b)) |
+| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, a `point` read off its attention heads on an image of at least its file's size and by the digit chain on a smaller one ([below](#pointing-from-the-heads-on-qwen4-35b-a3b)), and a `box` by the digit chain, on a text `state` and on an image; a `locate` over the kinds each file serves, logs on both standard files and records on the trellis file ([its own](#a-locate-on-qwen4-35b-a3b)) |
 | Qwen3.8-Flash-Next, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, and a `point` or `box` by the digit chain, on a text `state` and on an image |
 
 On Flash-Next no attention head is calibrated, so a `locate` is refused with
@@ -685,7 +685,7 @@ hash, as the 27B's are:
 | File | Log read whole (`"compression": "none"`) | Log folded (`template_fold`, a log's default) | Records | Prose |
 |---|---|---|---|---|
 | trellis (`qwen4_35b_a3b.ignis`) | to 10,500 lines; `found` by the undetermined option, cut 0.002995 | to 30,000 lines; `found` by the yes/no on the pick, cut 0.02763 | to 3,300 records; **no `found`** | refused |
-| NVFP4 (`qwen4_35b_a3b_nvfp4.ignis`) | to 10,500 lines; undetermined, cut 0.01173 | to 30,000 lines; undetermined, cut 0.01537 | to 3,300 records; undetermined, cut 0.1101 | refused |
+| NVFP4 (`qwen4_35b_a3b_nvfp4.ignis`) | to 10,500 lines; undetermined, cut 0.01173 | to 30,000 lines; undetermined, cut 0.01537 | refused | refused |
 | uncensored trellis | refused | refused | to 3,300 records; **no `found`** | refused |
 | uncensored NVFP4 | refused | to 30,000 lines; undetermined, cut 0.01537 | refused | refused |
 
@@ -703,7 +703,8 @@ the right paragraph was picked, but the pointers named the second half of a
 two-part answer too rarely (paragraph F1 0.64 and 0.66 against 0.75). Asked
 again through this endpoint on fresh questions, logs held every floor on both
 files and the trellis file's records theirs; the NVFP4 file's records missed
-two by one question each (43 of 48 right, 64 of 67 short arrays)
+two by one question each (43 of 48 right, 64 of 67 short arrays), so they are
+refused on that file although its study had passed them
 ([the check](../../findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)).
 
 **How `found` is read.** The 27B's "none" option rejected right picks on
@@ -737,13 +738,21 @@ for them. Every question over a text is read over the prefix its
 content-free baseline keeps in the host's retained slots, on by default, as
 the study read it. With `--reuse-retained-host 0` each question reads its
 whole prompt instead: about four times slower on logs of 10,500 lines, and a
-reading nobody measured, on which a check on fresh questions missed the
-records' floors
+reading under which a check on fresh questions held the logs' floors and
+missed the records'
 ([the check](../../findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)).
+So on such a load a `locate` over records is refused before any prefill
+(`locate_kind_unserved`, naming the logs it serves), and logs are answered.
+With the slots on, a records question that finds no prefix of its baseline's
+left to claim (its slot given up to other requests meanwhile, or none free)
+read its whole prompt, and answers with an error, `locate_prefix_lost`,
+rather than from that reading: retry it
+([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
 
 Refused before any prefill, `422`, on this model:
 
-- a kind the loaded file serves no way, prose on every file
+- a kind the loaded file serves no way, prose on every file and records on
+  the NVFP4 file, or records on a load without the host's retained slots
   (`locate_kind_unserved`, naming the kinds it serves and their lengths).
   `auto` resolves first: it reads a short log as prose more often than a
   long one (it judges by how many of the first 2,000 lines share a
@@ -751,16 +760,21 @@ Refused before any prefill, `422`, on this model:
 - a compression it does not serve that kind with: folded records, a log read
   whole on the uncensored NVFP4 file (`compression_unsupported`, naming what
   it serves);
-- a target with more lines or records than its kind is served to, or longer
-  than one window of 200,000 tokens (`locate_too_long`, naming the limit and
-  the field that moves it);
+- a target with more lines or records than its kind is served to
+  (`locate_too_long`, naming the limit and the field that moves it);
+- a text longer than the one window this model's heads read in, a folded
+  log's rows of one template included (`locate_too_long`): the window its
+  study measured, 200,000 tokens, or less where `model.max_context` leaves
+  less room beside the prompt. No field raises it, and raising a length field
+  past it does not either;
 - `"method": "vote"`: the head vote missed its floor here
   (`locate_vote_unserved`);
 - a `reasoning_effort` other than `none`, on the question or by the request:
   its `found` was chosen on unreasoned steps
   (`locate_uncalibrated_after_reasoning`).
 
-`undetermined` on a `locate` is refused as on every model.
+`undetermined` on a `locate` is refused as on every model. Each refusal has
+its [troubleshooting entry](../troubleshooting.md#a-locate-on-qwen4-35b-a3b-is-refused).
 
 **Configuration.** Each cut and length is a field of the model, unset by
 default, which takes the loaded file's value above: `model.locate_log_cut`,

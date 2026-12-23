@@ -578,21 +578,22 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
         return load_image_model(artifact, model, &config);
     };
     #[cfg(feature = "cuda")]
-    let (scheduler, reservations, max_context, adapted, vision, expert_context) = {
+    let (scheduler, reservations, max_context, adapted, vision, expert_context, retained_slots) = {
         let eos = eos.ok_or(LoadError::EosMissing)?;
         // GitHub #886: with the speed options the load said, which its reservations carry to the metrics.
         let (scheduler, reserved, shape, adapted, expert_context) =
             cuda_scheduler_for(&artifact, &model, family, eos, &config, item_bound, thinking_close, speed_options)?;
-        (scheduler, Some(reserved), shape.max_context, adapted, shape.vision, expert_context)
+        (scheduler, Some(reserved), shape.max_context, adapted, shape.vision, expert_context, shape.retained_slots())
     };
     #[cfg(not(feature = "cuda"))]
-    let (scheduler, reservations, max_context, adapted, vision, expert_context) = {
+    let (scheduler, reservations, max_context, adapted, vision, expert_context, retained_slots) = {
         let _ = (item_bound, thinking_close, eos, speed_options);
         tracing::warn!(
             name: "ignis.model.mock_compute",
             "built without --features cuda — MockCompute despite --model-artifact/IGNIS_MODEL_ARTIFACT (the templated text is real, the completions are not)"
         );
-        (mock_scheduler(&model, config.default_max_tokens), None, config.max_context, String::new(), config.vision, None)
+        let retained_slots = EngineShape::from(&config).for_family(family).retained_slots();
+        (mock_scheduler(&model, config.default_max_tokens), None, config.max_context, String::new(), config.vision, None, retained_slots)
     };
     let (provider, acquirer) = serve_vision(provider, processor, vision, &config, max_context);
     let (engine, driver) = start_engine(scheduler);
@@ -613,8 +614,9 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
     if let Some(acquirer) = acquirer {
         active = active.with_media(acquirer);
     }
-    // GitHub #1012: a `locate`'s cuts and lengths, where the load sets them.
-    active = active.with_locate_settings(config.locate.settings());
+    // GitHub #1012: a `locate`'s cuts and lengths, where the load sets them,
+    // and the kinds it serves with the retained slots it keeps.
+    active = active.with_locate_settings(config.locate.settings()).with_retained_slots(retained_slots);
     Ok(LoadedModel { model: active, reservations })
 }
 

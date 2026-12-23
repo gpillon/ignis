@@ -1210,6 +1210,26 @@ pub async fn collect_attention(
     }
 }
 
+/// [`collect_attention`], with the prompt tokens the request did not prefill
+/// ([`reused_prompt_tokens`]; 0 when none): a `locate`'s reading prompt is
+/// read on the prefix its content-free baseline kept, and one that claimed
+/// none read its whole prompt (GitHub #1012).
+pub async fn collect_attention_reused(
+    rx: &mut EventStream,
+    timeout: Duration,
+) -> Result<(Option<ignis_core::pointing::AttentionScores>, u32), CollectError> {
+    let deadline = crate::deadline::after(timeout);
+    let mut reused = 0;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SchedEvent::Done { attention, .. })) => return Ok((attention, reused)),
+            Ok(Some(other)) => reused = reused.max(reused_prompt_tokens(&other).unwrap_or(0)),
+            Ok(None) => return Err(CollectError::EngineGaveUp),
+            Err(_) => return Err(CollectError::DeadlinePassed(())),
+        }
+    }
+}
+
 /// Drain a **constrained decode** request's stream to its completion (GitHub #242) and
 /// return the trace it finished with: one draw per emitted token, in order.
 ///

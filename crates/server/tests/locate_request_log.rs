@@ -224,9 +224,8 @@ async fn a_reasoned_locate_logs_the_candidates_it_has_without_an_effort() {
 /// as GitHub #1019's finding keys it.
 fn qwen4_trellis() -> Server {
     let hex = "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508";
-    let bytes: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
     let compute = Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity {
-        artifact: ignis_core::identity::ArtifactHash::from_bytes(bytes.try_into().unwrap()),
+        artifact: ignis_core::identity::ArtifactHash::from_hex(hex).expect("a content hash"),
         ..ignis_core::BlobIdentity::UNSET
     }));
     let scheduler = ConcreteScheduler::with_config(SchedulerConfig { model: "test-model".into(), ..SchedulerConfig::default() }, compute);
@@ -237,7 +236,8 @@ fn qwen4_trellis() -> Server {
 /// GitHub #1012: a load says at start, for each kind, the route its file
 /// serves it by — the arm, the `found` rule and cut, the length — or that it
 /// is refused, and that the vote is not served; a setting the load read
-/// moves what it says.
+/// moves what it says, and a load that keeps no retained slot logs its
+/// records refused.
 #[tokio::test]
 async fn qwen4s_load_names_each_kinds_route_found_rule_and_length() {
     let sink = Arc::new(MemorySink::new());
@@ -250,6 +250,8 @@ async fn qwen4s_load_names_each_kinds_route_found_rule_and_length() {
         *model = model.clone().with_locate_settings(ignis_core::locate::LocateSettings { log_lines: Some(9_000), ..Default::default() })
     });
     ignis_server::decide::log_load_heads(&server.active());
+    server.update_active(|model| *model = model.clone().with_retained_slots(0));
+    ignis_server::decide::log_load_heads(&server.active());
     let events: Vec<Value> = sink
         .lines()
         .iter()
@@ -257,7 +259,7 @@ async fn qwen4s_load_names_each_kinds_route_found_rule_and_length() {
         .filter(|event| event["event_name"] == "ignis.decide.locate")
         .map(|event| event["attributes"].clone())
         .collect();
-    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events.len(), 3, "{events:?}");
     let at_start = &events[0];
     assert_eq!(at_start["available"], true, "{at_start}");
     assert_eq!(at_start["vote"], false, "{at_start}");
@@ -266,6 +268,7 @@ async fn qwen4s_load_names_each_kinds_route_found_rule_and_length() {
     assert_eq!(at_start["records"], "shortlist found=none segments=3300", "{at_start}");
     assert_eq!((at_start["prose"].as_str(), at_start["folded_records"].as_str()), (Some("refused"), Some("refused")), "{at_start}");
     assert_eq!(events[1]["log"], "shortlist found=undetermined cut=0.002994983996525924 segments=9000", "{:?}", events[1]);
+    assert_eq!((events[2]["records"].as_str(), events[2]["log"].as_str()), (Some("refused"), events[1]["log"].as_str()), "{:?}", events[2]);
 }
 
 /// A `locate` whose `found` is read by the undetermined option logs that

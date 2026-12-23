@@ -7153,7 +7153,7 @@ fn a_locates_cuts_and_lengths_are_unset_by_default_each_models_own_and_bounded()
         }
     );
     let settings = flags.locate.settings();
-    assert_eq!((settings.log_cut, settings.records_cut, settings.records), (Some(0.002994984), Some(1.0), Some(5_000)));
+    assert_eq!((settings.log_cut, settings.records_cut, settings.records_count), (Some(0.002994984), Some(1.0), Some(5_000)));
     let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_LOCATE_RECORDS_CUT", "0.25")])).expect("resolve"));
     assert_eq!(env.locate.records_cut, Some(250_000_000));
     let files = MemFiles::with(&[("c.yaml", "model:
