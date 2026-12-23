@@ -1010,6 +1010,9 @@ def wants_of(config):
         for key, c in chosen["found"].items():
             route, family = key.rsplit(":", 1)
             want[(route, family)] = (c["candidate"],)
+            if route == "choice/read":
+                # the short states' comparison asks the labelled choice alone's own rule
+                want[("choice/whole", family)] = (c["candidate"],)
         for family, step in chosen.get("last_step", {}).items():
             steps[family] = {step}
     else:
@@ -1139,7 +1142,7 @@ def by_length(family, rows, cut):
     return out
 
 
-def short_compare(results, plan, chosen, family, rows, rule, short_set):
+def short_compare(results, plan, chosen, family, rows, rule, short_set, with_found=True):
     """The short set's present questions of at most 256 segments: right by
     the shortlist, against right by the labelled `choice` alone over every
     segment (each with its own `found`)."""
@@ -1150,7 +1153,8 @@ def short_compare(results, plan, chosen, family, rows, rule, short_set):
     mine = {r["id"]: r for r in rows if r["set"] == short_set and r["absent"] is None}
     both = [i for i, r in alone.items() if r["absent"] is None and not r.get("unanswered") and i in mine]
     right = lambda r, cut: r["pick_right"] and r["found"] is not None and r["found"] >= cut
-    return (sum(right(mine[i], rule["cut"]) for i in both), sum(right(alone[i], alone_rule["cut"]) for i in both))
+    mine_cut = rule["cut"] if with_found else -math.inf
+    return (sum(right(mine[i], mine_cut) for i in both), sum(right(alone[i], alone_rule["cut"]) for i in both))
 
 
 def verdict(args):
@@ -1164,6 +1168,8 @@ def verdict(args):
     report = {}
     for route in plan:
         arm, how = route.split("/")[:2]
+        if how == "whole":
+            continue                      # the short states' comparison, read inside the shortlist's verdict
         for family in sorted({q["family"] for q in plan[route]}):
             key = f"{route.split('@')[0]}:{family}"
             rule = chosen["found"][key]
@@ -1190,7 +1196,7 @@ def verdict(args):
             if arm == "shortlist" and how == "read" and "choice/whole" in plan:
                 compare = short_compare(results, plan, chosen, family, rows, rule, short_set)
             v = R.judge_route(family, long_rows, short_rows, rule["cut"], recall=recall, compare=compare)
-            entry = {"verdict": v, "rule": rule, "served_length": max((r.get("segments") or 0) for r in long_rows),
+            entry = {"verdict": v, "rule": rule, "served_length": max(((r.get("segments") or 0) for r in long_rows), default=0),
                      "by_length": by_length(family, long_rows, rule["cut"])}
             if how == "fold":
                 sizes = [o for qid, got in results[route].items() for o in got.get("plain", {}).values()
@@ -1198,8 +1204,11 @@ def verdict(args):
                 entry["fold_size"] = {"templates": max((o["templates"] for o in sizes), default=0),
                                       "rows": max((o["rows"] for o in sizes), default=0)}
             if arm == "shortlist" and not v["pass"]:
+                fallback_compare = None
+                if how == "read" and "choice/whole" in plan:
+                    fallback_compare = short_compare(results, plan, chosen, family, rows, rule, short_set, False)
                 entry["fallback"] = R.judge_route(family, long_rows, short_rows, rule["cut"], with_found=False,
-                                                  recall=recall, compare=None)
+                                                  recall=recall, compare=fallback_compare)
                 entry["fallback_by_length"] = by_length(family, long_rows, -math.inf)
             report[key] = entry
     write_json(args.out, report)
