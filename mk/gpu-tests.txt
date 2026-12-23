@@ -298,6 +298,7 @@ measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
 measured crates/server/tests/qwen4_decide_gpu.rs                 135s
 measured crates/server/tests/qwen4_held_tools_gpu.rs             93s
 measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
+measured crates/server/tests/qwen4_locate_gpu.rs                 560s
 measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
 measured crates/server/tests/qwen4_solo_loan_gpu.rs              131s
 measured crates/server/tests/qwen4_structured_output_gpu.rs      98s

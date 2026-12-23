@@ -13,7 +13,7 @@
     [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md); the test,
     `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: Registered before its run: the served `locate` on both Qwen4-35B-A3B files, on fresh logs and records, against GitHub #1019's floors; the figures follow the run.
+- Summary: RTX 5090, fresh questions through the endpoint, default reuse: logs read whole and folded hold every floor on both files, trellis records too; NVFP4 records miss right by one (43/48) and short states by one (64/67).
 
 ## Question
 
@@ -86,13 +86,57 @@ same floors. Run 1's set is not read again.
 
   Loads 15 and 17 s; 869 and 705 s in all.
 
+- **Run 2** (2026-12-23, RTX 5090, the server's default reuse, run 2's set):
+
+  | File | Route | Right | Short states right | `found` kept | Absent flagged | Time |
+  |---|---|---|---|---|---|---|
+  | trellis | log read whole (undetermined, 0.002995) | 24/24 (+3) | 66/67 (+5) | 24/24 (+1) | removed 17/24 (+2), written 10/12 (+2) | 105 s |
+  | trellis | log folded (yes/no on the pick, 0.02763) | 30/30 (+4) | 67/67 (+6) | 30/30 (+1) | removed 22/30 (+4), written 14/15 (+4) | 80 s |
+  | trellis | records (no `found`) | 45/48 (+1) | 66/67 (+1) | -- | -- (24 of 24 absent named a record) | 86 s |
+  | NVFP4 | log read whole (undetermined, 0.01173) | 24/24 (+3) | 66/67 (+5) | 24/24 (+1) | removed 16/24 (+1), written 10/12 (+2) | 96 s |
+  | NVFP4 | log folded (undetermined, 0.01537) | 29/30 (+3) | 66/67 (+5) | 29/30 (+0) | removed 24/30 (+6), written 13/15 (+3) | 77 s |
+  | NVFP4 | records (undetermined, 0.1101) | **43/48 (-1) miss** | **64/67 (-1) miss** | 43/43 (+2) | 24/24 (+2) | 80 s |
+
+  Loads 15 and 17 s; 287 and 271 s in all.
+
 ## Finding
 
-To follow the run.
+Observed, by the floors registered before each run:
+
+- **Logs pass on both files, read whole and folded, in both runs.** Every
+  present log named its line (one folded NVFP4 question excepted in run 2,
+  whose pick was right and its `found` under the cut), and the absent ones
+  were flagged above the 27B's rates, the narrowest margin the NVFP4 file's
+  removed lines read whole (16 of 24, held by 1, in both runs).
+- **The trellis file's records, served with no `found`, pass in run 2**
+  (45 of 48, short states 66 of 67) and missed in run 1 on short states by
+  one (64 of 67). As registered, every absent record question named a
+  record.
+- **The NVFP4 file's records miss in both runs.** Run 2: 43 of 48 right
+  against 44, short states 64 of 67 against 65; every right pick kept its
+  segment (43 of 43) and every absent question was flagged (24 of 24): the
+  misses are picks. GitHub #1019 passed them at 90 of 96 and 65 of 67 (held
+  by 3 and by 0).
+- **With the host's retained slots off** (run 1) each question read its whole
+  prompt: three to four times slower on the logs read whole (410 s against
+  105 s on the same route), and the records missed more (the NVFP4 file 41 of
+  48 and 61 of 67). Inferred: the heads read over a whole prompt rank
+  differently from over the baseline's prefix, as GitHub #1019's check of the
+  shared prefix saw on per-head winners.
+
+What looked worth another look, observed: the NVFP4 records' wrong picks
+come from the last `choice` asked under the undetermined option, which adds
+an option to the prompt; the trellis file's records, asked the plain
+`choice`, picked right on 66 of the same 67 short states.
 
 ## Implications
 
-To follow the run.
+- Logs on both files and records on the trellis file hold on fresh questions
+  through the endpoint, at the server's default reuse.
+- The NVFP4 file's records missed two floors by one question each: a miss,
+  reported to the owner with the spec (GitHub #1017); nothing was moved.
+- An operator who turns the host's retained slots off gets a `locate` on this
+  model that nobody admitted: slower, and on records worse.
 
 ## Limits and unknowns
 

@@ -620,7 +620,11 @@ uncensored file serves, on its standard file's heads, rule and cut, what the
 same check passed on it: the trellis one's records 94 of 96, the NVFP4 one's
 folded logs 154 of 156, 109 of 156 and 39 of 52. Prose missed on every file:
 the right paragraph was picked, but the pointers named the second half of a
-two-part answer too rarely (paragraph F1 0.64 and 0.66 against 0.75).
+two-part answer too rarely (paragraph F1 0.64 and 0.66 against 0.75). Asked
+again through this endpoint on fresh questions, logs held every floor on both
+files and the trellis file's records theirs; the NVFP4 file's records missed
+two by one question each (43 of 48 right, 64 of 67 short arrays)
+([the check](../../findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)).
 
 **How `found` is read.** The 27B's "none" option rejected right picks on
 this model (a paraphrased record picked at 0.99999 and then answered "none"
@@ -649,7 +653,13 @@ Records are narrowed by the end heads and the sum heads together, a log by
 the end heads, each over the keys the attention read (past 2,051 keys this
 model's attention reads the keys its indexer lists, and a key it did not
 read weighs nothing). The rows are host memory: the load reserves nothing
-for them.
+for them. Every question over a text is read over the prefix its
+content-free baseline keeps in the host's retained slots, on by default, as
+the study read it. With `--reuse-retained-host 0` each question reads its
+whole prompt instead: about four times slower on logs of 10,500 lines, and a
+reading nobody measured, on which a check on fresh questions missed the
+records' floors
+([the check](../../findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)).
 
 Refused before any prefill, `422`, on this model:
 
