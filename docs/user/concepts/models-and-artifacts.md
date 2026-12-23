@@ -274,10 +274,12 @@ calls [tools](../api/chat-completions.md) in its own format. Its images go
 through its own vision tower, a part of its `.ignis` file
 ([Qwen4-35B-A3B's vision](../configuration/vision.md#qwen4-35b-a3b)). From
 0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer) too:
-the questions read from its logits and the ones drawn under a constraint, and
-a [`locate`](../api/decide.md#a-locate-on-qwen4-35b-a3b) over logs and
-records, not a `point` or `box` read off the attention heads (0.12.1
-answers `model_unsupported` to every decision), and serves
+the questions read from its logits and the ones drawn under a constraint, a
+`point` read off its attention heads on a large enough image
+([pointing from the heads](../api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b))
+and a [`locate`](../api/decide.md#a-locate-on-qwen4-35b-a3b) over logs and
+records, not a `box` read off the heads (0.12.1 answers `model_unsupported`
+to every decision), and serves
 [structured output](../api/structured-output.md) (`response_format`,
 `text.format`) and [held tools](../api/structured-output.md#held-tools-strict-true)
 (`strict: true`, `--model-tool-arguments held`), which 0.12.1 refuses. This is
