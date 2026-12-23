@@ -33,6 +33,10 @@ can be deleted as soon as they are reduced. The geometry (`layers`, `q_heads`,
              by size, the sizes it is served from, and the size to read next
              (GitHub #1018: largest first, the first miss ends the ladder).
                calibrate.py ladder <r.json> ... --out <ladder.json>
+  record     a calibration and a file's ladder -> the record the server reads
+             (GitHub #1011), keyed to the file's content hash, with each
+             reading's served size in image cells.
+               calibrate.py record --heads heads.json --ladder <ladder.json> --out <record.json>
 
 GitHub #1018 calibrates over every size at once: `choose` takes feature files
 of several grids, pools their scenes (one pointing head, one set) and keeps
@@ -84,6 +88,8 @@ SIDES = (4096, 3072, 2560, 2048, 1536, 1280)
 # The ends the 27B's floors were measured at; at a size between them a floor
 # is the higher of the two ends' rates, for each set and reading.
 FLOOR_ENDS = (1024, 4096)
+# Qwen4-35B-A3B's image cell: 16 px patches merged 2x2.
+CELL_PX = 32
 # The readings a `read` can judge, by their names on the command line.
 READINGS = {"set-point": "set point", "set-box": "set box", "pass-box": "set box in the point's pass",
             "head-point": "head point (buttons)"}
@@ -829,6 +835,52 @@ def ladder_cmd(args):
         Path(args.out).write_text(json.dumps(out, indent=1))
 
 
+def cells_of(side):
+    """An image `side` px square, in image cells (Qwen4-35B-A3B's 16 px patches merged 2x2: 32 px a cell)."""
+    return None if side is None else (int(side) // CELL_PX) ** 2
+
+
+def record(args):
+    """The calibration as it is recorded for the server (GitHub #1011): `choose`'s
+    output, keyed to a file's content hash (its own, or with `--content-hash` a
+    variant's that shares it), and the sizes its ladder served each reading
+    from, in image cells: with no `method`, by name, and the largest measured."""
+    cal = json.loads(Path(args.heads).read_text())
+    ladder = json.loads(Path(args.ladder).read_text())
+
+    def served(name):
+        rung = ladder.get(name)
+        if rung is None or rung["named"] is None:
+            return None
+        return {"default_cells": cells_of(rung["default"]), "named_cells": cells_of(rung["named"]),
+                "largest_cells": cells_of(max(int(side) for side in rung["verdicts"]))}
+
+    def scratch(path):
+        return path[path.index(".scratch/"):] if ".scratch/" in path else Path(path).name
+
+    out = {
+        "anchor": cal["anchor"],
+        "heads": cal["heads"],
+        "fallback_cells": cal["fallback_cells"],
+        "fallback_default": "the first and the last image cell on any grid not listed",
+        "artifact": args.artifact or cal.get("artifact", ""),
+        "artifact_content_hash": args.content_hash or cal.get("artifact_content_hash", ""),
+        "served": {"point": served(READINGS["set-point"]), "box": served(READINGS["pass-box"])},
+        "rule": {**cal["thresholds"], "fallback_share": es.FALLBACK_SHARE},
+        "spec": args.spec,
+        "selected_on": {"buttons": [scratch(p) for p in cal["calibrated_on"]["buttons"]],
+                        "rects": [scratch(p) for p in cal["calibrated_on"]["rects"]],
+                        "reading": cal["calibrated_on"]["reading"],
+                        "note": args.note},
+        "held_out": cal["cv"],
+    }
+    if args.content_hash:
+        out["calibrated_on_content_hash"] = cal.get("artifact_content_hash", "")
+    Path(args.out).write_bytes((json.dumps(out, indent=1, default=plain) + "\n").encode("utf-8"))
+    print(f"{out['artifact']} ({out['artifact_content_hash'][:8]}): point {out['served']['point']}, "
+          f"box {out['served']['box']} -> {args.out}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -869,6 +921,15 @@ def main():
     d.add_argument("reports", nargs="+", help="read's reports of one file, one size each")
     d.add_argument("--out")
     d.set_defaults(fn=ladder_cmd)
+    e = sub.add_parser("record")
+    e.add_argument("--heads", required=True, help="choose's output")
+    e.add_argument("--ladder", required=True, help="ladder's output for the file the record is for")
+    e.add_argument("--content-hash", help="a variant's content hash, sharing the calibration (the chooser's otherwise)")
+    e.add_argument("--artifact", help="that variant's file name")
+    e.add_argument("--spec", default="", help="the issue the calibration was chosen for")
+    e.add_argument("--note", default="", help="what the selection scenes were")
+    e.add_argument("--out", required=True)
+    e.set_defaults(fn=record)
     a = ap.parse_args()
     a.fn(a)
 

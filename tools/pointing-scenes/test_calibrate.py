@@ -353,6 +353,40 @@ class SizesStudyTest(unittest.TestCase):
         every = {side: beats for side in (4096, 3072, 2560, 2048, 1536, 1280)}
         self.assertEqual(ladder(every), {"default": 1280, "named": 1280, "next": None, "ended": None})
 
+    def test_the_record_keys_the_calibration_to_a_file_and_gives_its_served_sizes_in_image_cells(self):
+        heads = {"anchor": [19, 4], "anchor_index": 68, "heads": [[19, 4], [23, 1]], "head_indices": [68, 81],
+                 "thresholds": {"min_layer": 3, "min_selectivity": 0.7, "min_mass": 0.3},
+                 "fallback_cells": {"128x128": [0, 127, 16383]}, "artifact": "standard.ignis",
+                 "artifact_content_hash": "cd" * 32, "cv": {"head_held_out_hits": 5},
+                 "calibrated_on": {"buttons": ["H:/w/.scratch/1018/features/t/C4096B.npz"], "rects": [], "reading": "read"}}
+        # the point passed from 4,096 down to 2,560 px, missed at 2,048; the box missed at 4,096
+        ladder = {"set point": {"verdicts": {"4096": "PASS", "3072": "PASS", "2560": "PASS", "2048": "MISS"},
+                                "default": 2560, "named": 2560, "next": None, "ended": 2048},
+                  "set box in the point's pass": {"verdicts": {"4096": "MISS"}, "default": None, "named": None,
+                                                  "next": None, "ended": 4096}}
+        with tempfile.TemporaryDirectory() as d:
+            paths = {}
+            for name, value in (("heads", heads), ("ladder", ladder)):
+                paths[name] = os.path.join(d, f"{name}.json")
+                with open(paths[name], "w", encoding="utf-8") as f:
+                    json.dump(value, f)
+            out = os.path.join(d, "record.json")
+            run("record", "--heads", paths["heads"], "--ladder", paths["ladder"], "--spec", "GitHub #1018", "--out", out)
+            rec = read_json(out)
+            self.assertEqual(rec["artifact_content_hash"], "cd" * 32)
+            self.assertEqual(rec["anchor"], [19, 4])
+            self.assertEqual(rec["fallback_cells"], {"128x128": [0, 127, 16383]})
+            # 2,560 px is 80x80 cells, 4,096 px 128x128
+            self.assertEqual(rec["served"]["point"], {"default_cells": 6400, "named_cells": 6400, "largest_cells": 16384})
+            self.assertIsNone(rec["served"]["box"])
+            self.assertEqual(rec["selected_on"]["buttons"], [".scratch/1018/features/t/C4096B.npz"])
+            # a variant shares the calibration under its own hash, its own ladder giving its sizes
+            run("record", "--heads", paths["heads"], "--ladder", paths["ladder"], "--content-hash", "ef" * 32,
+                "--artifact", "variant.ignis", "--out", out)
+            rec = read_json(out)
+            self.assertEqual((rec["artifact"], rec["artifact_content_hash"]), ("variant.ignis", "ef" * 32))
+            self.assertEqual(rec["calibrated_on_content_hash"], "cd" * 32)
+
 
 if __name__ == "__main__":
     unittest.main()

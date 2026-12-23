@@ -224,6 +224,14 @@
  "fallback_default": "the first and the last image cell on any grid not listed",
  "artifact": "qwen4_35b_a3b_nvfp4.ignis",
  "artifact_content_hash": "a090c0140040e45d099bf668772e6a742db34bbdcbd5312dce57d9a3b8b957e5",
+ "served": {
+  "point": {
+   "default_cells": 4096,
+   "named_cells": 4096,
+   "largest_cells": 16384
+  },
+  "box": null
+ },
  "rule": {
   "min_layer": 3,
   "min_selectivity": 0.9,
