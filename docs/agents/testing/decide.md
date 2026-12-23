@@ -161,6 +161,22 @@ and the entailment set ([bench.md](bench.md#the-decisions-table-scripted-github-
 `ignis_bench::decisions::sets::TwinSet` reads the fixture for a GPU test of
 the server's.
 
+## The pointing scenes and the `locate` questions (GitHub #1021)
+
+The same scenario asks two more sets, `--sets pointing,locate`, once each
+(not under each `undetermined` and effort): `fixtures/pointing/acceptance/`,
+rectangles at 1,536, 2,048, 2,560 and 3,072 px under and over each served
+head size, and `fixtures/locate/acceptance.json`, logs, records and prose at
+several lengths, present and absent. They detect errors in what the server
+routes and refuses; the GPU tests (`qwen4_decide_heads_gpu.rs` for `point`)
+hold the floors. What each asks, the seeds, how to regenerate them and how to
+read the table against the GPU tests' counts:
+[bench.md](bench.md#the-decisions-table-scripted-github-999). Their shape and
+the scenario's reading of every answer and refusal, over a fake server, are
+`crates/bench/tests/bench_cpu/decisions.rs` (`the_scenes_read_by_size...`,
+`the_locate_questions_read...`, `the_tracked_scenes_and_locate_questions...`);
+the locate set's own promises, `python tools/locate-sets/test_acceptance_set.py`.
+
 ## The undetermined option's default (GitHub #1000)
 
 `decide_undetermined_gpu.rs` asks the 144 authored decisions and the twin

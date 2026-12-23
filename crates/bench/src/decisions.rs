@@ -46,6 +46,19 @@
 //! run's ([`Report::compare`]); `--from` reads a saved run again with no
 //! server ([`from_saved`]).
 //!
+//! **Pointing scenes and `locate` questions (GitHub #1021, spec #1017).**
+//! Two sets beside the three, `--sets pointing,locate` (both by default),
+//! asked once each, not under each `undetermined` and effort: a `point`
+//! answered from the heads refuses its own `hidden` and a `locate` keeps its
+//! own `found`. The pointing scenes are rectangles at four sizes, each asked
+//! with no `method`, with the chain and with the heads; the `locate`
+//! questions are logs, records and prose at several lengths, present and
+//! absent. The table says, for each file, which method answered by size and
+//! by kind, the heads' hits beside the chain's on the same scenes, `found` on
+//! the absent questions, each refusal's code (any code the server gives: a
+//! kind a file refuses reads refused, not an error) and the time of a
+//! question. See [`probes`].
+//!
 //! **What is not a figure.** A question the server refuses by a code that
 //! says it does not serve it (`undetermined_unnameable` for a constrained
 //! decode under `hidden` or `answer` on a model whose tokenizer splits
@@ -60,6 +73,7 @@
 //!
 //! Exit 0 ok, 1 a void scenario, 3 the model serves no decision.
 
+pub mod probes;
 pub mod sets;
 
 use std::collections::{BTreeMap, HashMap};
@@ -70,6 +84,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::HttpEndpoint;
+use probes::{LocateCase, LocateOutcome, LocateRecord, LocateRow, PointAsk, PointOutcome, PointRecord, PointRow, Scene};
 use sets::{Evidence, Expected, Item, Kind, Opt, Part, Question, Set, TwinOf, Which};
 
 /// The route asked.
@@ -534,7 +549,7 @@ impl Record {
         match (&self.set, &self.twin) {
             (Set::Authored, _) => Row::Authored,
             (Set::Entailment, _) => Row::Entailment,
-            (Set::Twins, twin) => Row::Twins(twin.as_ref().map_or(Part::Readout, |t| t.part)),
+            (_, twin) => Row::Twins(twin.as_ref().map_or(Part::Readout, |t| t.part)),
         }
     }
 
@@ -762,6 +777,10 @@ pub struct Report {
     pub separations: Vec<Separation>,
     pub calibration: Vec<Calibration>,
     pub order_weight: Vec<OrderWeight>,
+    /// The pointing scenes' table, one row a size (GitHub #1021).
+    pub point_rows: Vec<PointRow>,
+    /// The `locate` table, one row a kind, length and compression asked.
+    pub locate_rows: Vec<LocateRow>,
     /// The temperatures the readouts are read again at.
     pub temperatures: Vec<f64>,
     pub tempered: Vec<Tempered>,
@@ -774,6 +793,10 @@ pub struct Report {
     pub notes: Vec<String>,
     pub voids: Vec<String>,
     pub records: Vec<Record>,
+    /// Every ask of every pointing scene.
+    pub point_records: Vec<PointRecord>,
+    /// Every ask of every `locate` case.
+    pub locate_records: Vec<LocateRecord>,
 }
 
 /// What [`Report::load`] reads of a saved report: its run, not its
@@ -796,6 +819,10 @@ struct Saved {
     #[serde(default)]
     voids: Vec<String>,
     records: Vec<Record>,
+    #[serde(default)]
+    point_records: Vec<PointRecord>,
+    #[serde(default)]
+    locate_records: Vec<LocateRecord>,
 }
 
 fn median(values: &mut [f64]) -> Option<f64> {
@@ -922,7 +949,7 @@ impl Report {
                         order_weight.push(order_weight_of(effort, setting, row, &records, &reversed, self.box_iou));
                     }
                 }
-                for set in Set::ALL {
+                for set in Set::GRID {
                     let records: Vec<&Record> = declared.iter().copied().filter(|r| r.set == set).collect();
                     if records.is_empty() {
                         continue;
@@ -958,6 +985,8 @@ impl Report {
         self.order_weight = order_weight;
         self.tempered = tempered;
         self.fits = fits;
+        self.point_rows = probes::point_rows(&self.point_records);
+        self.locate_rows = probes::locate_rows(&self.locate_records);
     }
 
     pub fn fit_of(&self, effort: &str, setting: Setting) -> Option<&Fit> {
@@ -986,6 +1015,8 @@ impl Report {
             separations: Vec::new(),
             calibration: Vec::new(),
             order_weight: Vec::new(),
+            point_rows: Vec::new(),
+            locate_rows: Vec::new(),
             temperatures: Vec::new(),
             tempered: Vec::new(),
             fits: Vec::new(),
@@ -995,6 +1026,8 @@ impl Report {
             notes: saved.notes,
             voids: saved.voids,
             records: saved.records,
+            point_records: saved.point_records,
+            locate_records: saved.locate_records,
         })
     }
 
@@ -1007,7 +1040,7 @@ impl Report {
         let mut moves = Vec::new();
         for effort in &self.efforts {
             for &setting in &self.settings {
-                for set in Set::ALL {
+                for set in Set::GRID {
                     let mut moved =
                         Move { effort: effort.clone(), setting, set, compared: 0, changed: 0, moved: 0, mean_move: None, largest: Vec::new() };
                     let mut sizes = Vec::new();
@@ -1125,7 +1158,11 @@ impl Report {
 
     /// Whether every question was refused as a model that serves no decision.
     pub fn nothing_served(&self) -> bool {
-        !self.records.is_empty() && self.records.iter().all(|r| matches!(&r.outcome, Outcome::NotServed { code } if code == "model_unsupported"))
+        let any = !self.records.is_empty() || !self.point_records.is_empty() || !self.locate_records.is_empty();
+        let unsupported = |code: &str| code == "model_unsupported";
+        any && self.records.iter().all(|r| matches!(&r.outcome, Outcome::NotServed { code } if unsupported(code)))
+            && self.point_records.iter().all(|r| matches!(&r.outcome, PointOutcome::Refused { code } if unsupported(code)))
+            && self.locate_records.iter().all(|r| matches!(&r.outcome, LocateOutcome::Refused { code } if unsupported(code)))
     }
 
     pub fn exit_code(&self) -> u8 {
@@ -1187,6 +1224,8 @@ pub fn items(opts: &Options) -> Result<Vec<Item>, String> {
             Set::Authored => sets::authored(&opts.fixtures)?,
             Set::Entailment => sets::entailment(&opts.fixtures)?,
             Set::Twins => sets::twins(&opts.fixtures)?,
+            // Asked apart from the grid ([`probes`]).
+            Set::Pointing | Set::Locate => Vec::new(),
         });
     }
     Ok(items)
@@ -1214,6 +1253,80 @@ fn ask(ep: &HttpEndpoint, item: &Item, setting: Setting, effort: &str, reversed:
     })
 }
 
+/// Ask `body` once: its time as the client sees it and what came back.
+fn post(ep: &HttpEndpoint, body: String) -> Result<(f64, u16, Value), String> {
+    let started = Instant::now();
+    let (status, answer) = ep.post_text(DECIDE_PATH, body)?;
+    Ok((started.elapsed().as_secs_f64() * 1000.0, status, answer))
+}
+
+/// The pointing scenes and the `locate` cases (GitHub #1021), each ask once,
+/// into `report`. A request the server could not answer at all voids the
+/// run; a refusal, by any code, is a row of the table.
+fn run_probes(ep: &HttpEndpoint, opts: &Options, scenes: &[Scene], cases: &[LocateCase], mut cold: bool, report: &mut Report) {
+    // Nothing of the grid warmed the load: the first request pays, unmeasured.
+    let mut warm = |body: String| {
+        if std::mem::take(&mut cold) {
+            let _ = ep.post_text(DECIDE_PATH, body);
+        }
+    };
+    if let Some(first) = scenes.first() {
+        warm(probes::point_body(first, PointAsk::Chain));
+    } else if let Some(first) = cases.first() {
+        warm(probes::locate_body(first, None));
+    }
+    let mut first_of_size: Vec<u32> = Vec::new();
+    for scene in scenes {
+        let new_size = !first_of_size.contains(&scene.side);
+        first_of_size.push(scene.side);
+        eprintln!("decisions: pointing scene {}", scene.id);
+        for ask in PointAsk::ALL {
+            if ask == PointAsk::BoxHead && !new_size {
+                continue;
+            }
+            match post(ep, probes::point_body(scene, ask)) {
+                Ok((ms, status, answer)) => {
+                    let outcome = probes::classify_point(scene, ask, status, &answer, opts.box_iou);
+                    if let PointOutcome::Void { message } = &outcome {
+                        report.voids.push(format!("pointing {} {ask:?}: {message}", scene.id));
+                    }
+                    report.point_records.push(PointRecord { scene: scene.id.clone(), side: scene.side, cells: scene.cells, ask, ms, outcome });
+                }
+                Err(e) => {
+                    report.voids.push(format!("pointing {}: {e}", scene.id));
+                    return;
+                }
+            }
+        }
+    }
+    for case in cases {
+        eprintln!("decisions: locate {}", case.id);
+        for &compression in probes::variants(&case.family) {
+            match post(ep, probes::locate_body(case, compression)) {
+                Ok((ms, status, answer)) => {
+                    let outcome = probes::classify_locate(case, status, &answer);
+                    if let LocateOutcome::Void { message } = &outcome {
+                        report.voids.push(format!("locate {} {}: {message}", case.id, compression.unwrap_or("default")));
+                    }
+                    report.locate_records.push(LocateRecord {
+                        id: case.id.clone(),
+                        family: case.family.clone(),
+                        segments: case.segments,
+                        absent: case.absent,
+                        asked_compression: compression.map(str::to_string),
+                        ms,
+                        outcome,
+                    });
+                }
+                Err(e) => {
+                    report.voids.push(format!("locate {}: {e}", case.id));
+                    return;
+                }
+            }
+        }
+    }
+}
+
 pub fn run(opts: &Options) -> Result<Report, String> {
     // Read before the run, so a file that does not load costs no run.
     let earlier = opts.against.as_deref().map(Report::load).transpose()?;
@@ -1222,6 +1335,8 @@ pub fn run(opts: &Options) -> Result<Report, String> {
     let config = ep.get_json("/v1/config").ok();
     let read = |pointer: &str| config.as_ref().and_then(|c| c.pointer(pointer)).and_then(Value::as_str).map(str::to_string);
     let items = items(opts)?;
+    let scenes = if opts.sets.contains(&Set::Pointing) { probes::scenes(&opts.fixtures)? } else { Vec::new() };
+    let cases = if opts.sets.contains(&Set::Locate) { probes::locate_cases(&opts.fixtures)? } else { Vec::new() };
     let mut report = Report {
         schema: SCHEMA,
         endpoint: crate::small_card::redact_url(&ep.base_url),
@@ -1229,7 +1344,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         model,
         wording: read("/decide/undetermined_wording"),
         default_undetermined: read("/decide/undetermined"),
-        sets: opts.sets.iter().map(|&set| SetSize { set, questions: items.iter().filter(|i| i.set == set).count() }).collect(),
+        sets: opts.sets.iter().filter(|set| Set::GRID.contains(set)).map(|&set| SetSize { set, questions: items.iter().filter(|i| i.set == set).count() }).collect(),
         settings: opts.settings.clone(),
         efforts: opts.efforts.clone(),
         orders: opts.orders,
@@ -1239,6 +1354,8 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         separations: Vec::new(),
         calibration: Vec::new(),
         order_weight: Vec::new(),
+        point_rows: Vec::new(),
+        locate_rows: Vec::new(),
         temperatures: opts.temperatures.clone(),
         tempered: Vec::new(),
         fits: Vec::new(),
@@ -1248,12 +1365,21 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         notes: Vec::new(),
         voids: Vec::new(),
         records: Vec::new(),
+        point_records: Vec::new(),
+        locate_records: Vec::new(),
     };
+    for (set, size) in [(Set::Pointing, scenes.len()), (Set::Locate, cases.len())] {
+        if opts.sets.contains(&set) {
+            report.sets.push(SetSize { set, questions: size });
+        }
+    }
     // The first decision of a load pays for what the next ones reuse: its time is not read.
     if let Some(first) = items.first() {
         ep.post_text(DECIDE_PATH, request_body(first, Setting::Off, NO_EFFORT, false))?;
     }
-    'run: for effort in &opts.efforts {
+    let mut gone = false;
+    // Only the sets of the grid are asked under each effort and value.
+    'run: for effort in opts.efforts.iter().filter(|_| !items.is_empty()) {
         for &setting in &opts.settings {
             eprintln!("decisions: effort {effort}, undetermined {}", setting.as_str());
             for item in &items {
@@ -1269,12 +1395,16 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                         // The server is gone: what was asked so far is reported, void.
                         Err(e) => {
                             report.voids.push(format!("{} {}: {e}", item.set.as_str(), item.id));
+                            gone = true;
                             break 'run;
                         }
                     }
                 }
             }
         }
+    }
+    if !gone {
+        run_probes(&ep, opts, &scenes, &cases, items.is_empty(), &mut report);
     }
     for effort in opts.efforts.iter().filter(|e| e.as_str() != NO_EFFORT) {
         let readouts: Vec<&Record> = report
@@ -1329,6 +1459,86 @@ fn not_served(code: &Option<String>) -> String {
     format!("not served ({})", code.as_deref().unwrap_or("refused"))
 }
 
+/// What one kind of ask came to at one size: the methods that answered with the hits, or the refusals' codes.
+fn asks(summary: &probes::AskSummary) -> String {
+    if summary.asked == 0 {
+        return "-".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if summary.hits.of > 0 {
+        let methods: Vec<String> = summary.methods.iter().map(|(m, n)| if summary.methods.len() > 1 { format!("{m} {n}") } else { m.clone() }).collect();
+        parts.push(format!("{} {}", methods.join("+"), tally(summary.hits)));
+    }
+    for (code, n) in &summary.refusals {
+        parts.push(format!("refused {code}{}", if *n < summary.asked { format!(" x{n}") } else { String::new() }));
+    }
+    if summary.failed > 0 {
+        parts.push(format!("{} error", summary.failed));
+    }
+    parts.join(", ")
+}
+
+fn render_pointing(report: &Report, out: &mut String) {
+    if report.point_rows.is_empty() {
+        return;
+    }
+    out.push_str(
+        "\n== pointing scenes: a `point` on a coloured rectangle by its colour, `undetermined` off; default = no `method`, chain = `\"method\": \"chain\"`, head = `\"method\": \"head\"`; hits = point inside the rectangle\n",
+    );
+    out.push_str("side  cells  scenes  default answered by (hits)  chain (hits)  heads vs chain, same scenes  forced head  box head  ms default / chain / head\n");
+    for row in &report.point_rows {
+        let same = if row.heads_hits.of == 0 { "-".to_string() } else { format!("{} vs {}", tally(row.heads_hits), tally(row.chain_on_same)) };
+        out.push_str(&format!(
+            "{:>4}  {:>5}  {:>6}  {:<27}  {:<12}  {:<27}  {:<11}  {:<8}  {} / {} / {}\n",
+            row.side,
+            row.cells,
+            row.scenes,
+            asks(&row.default),
+            asks(&row.chain),
+            same,
+            asks(&row.head),
+            asks(&row.box_head),
+            num(row.default.ms_median, 0),
+            num(row.chain.ms_median, 0),
+            num(row.head.ms_median, 0),
+        ));
+    }
+}
+
+/// A list of `found` values, three decimals.
+fn founds(values: &[f64]) -> String {
+    if values.is_empty() { "-".to_string() } else { values.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(" ") }
+}
+
+fn render_locate(report: &Report, out: &mut String) {
+    if report.locate_rows.is_empty() {
+        return;
+    }
+    out.push_str(
+        "\n== locate questions: a present question is right when it names the target segment, an absent one when it names nothing; `asked` is the compression written on the request (default = the server's)\n",
+    );
+    out.push_str("kind     segments  asked      answered by (method/compression)  present right  found present  absent right  found absent  no found  refused  ms\n");
+    for row in &report.locate_rows {
+        let answered: Vec<String> = row.answers.iter().map(|(a, n)| format!("{a} x{n}")).collect();
+        let refused: Vec<String> = row.refusals.iter().map(|(code, n)| format!("{code} x{n}")).collect();
+        out.push_str(&format!(
+            "{:<8} {:>8}  {:<9}  {:<32}  {:>13}  {:>13}  {:>12}  {:>12}  {:>8}  {}{}  {}\n",
+            row.family,
+            row.segments,
+            row.asked_compression.as_deref().unwrap_or("default"),
+            if answered.is_empty() { "-".to_string() } else { answered.join(", ") },
+            tally(row.present),
+            founds(&row.found_present),
+            tally(row.absent),
+            founds(&row.found_absent),
+            row.no_found,
+            if refused.is_empty() { "-".to_string() } else { refused.join(", ") },
+            if row.failed > 0 { format!(", {} error", row.failed) } else { String::new() },
+            num(row.ms_median, 0),
+        ));
+    }
+}
+
 pub fn render(report: &Report) -> String {
     let mut out = format!(
         "decisions, run `{}`: {}, undetermined wording {}, server default {}, {}\n",
@@ -1350,7 +1560,8 @@ pub fn render(report: &Report) -> String {
         out.push_str("\nthis model serves no decision (model_unsupported): no figure.\n");
         return out;
     }
-    for effort in &report.efforts {
+    let grid = !report.records.is_empty();
+    for effort in report.efforts.iter().filter(|_| grid) {
         out.push_str(&format!("\n== reasoning effort {effort}\n"));
         out.push_str(&format!(
             "\nright answers: settled questions answered right; unsettled twins with an undetermined share over {} and, under answer, given no value\n",
@@ -1472,6 +1683,8 @@ pub fn render(report: &Report) -> String {
             }
         }
     }
+    render_pointing(report, &mut out);
+    render_locate(report, &mut out);
     if let Some(earlier) = &report.against {
         out.push_str(&format!(
             "\nagainst `{earlier}`: each answer the earlier run gave, its log-odds against the rest then and now, the same question asked the same way\n"

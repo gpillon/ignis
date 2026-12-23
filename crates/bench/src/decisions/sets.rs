@@ -151,16 +151,26 @@ pub enum Set {
     Authored,
     Entailment,
     Twins,
+    /// GitHub #1021: pointing scenes at several sizes ([`super::probes`]).
+    Pointing,
+    /// GitHub #1021: `locate` questions over logs, records and prose.
+    Locate,
 }
 
 impl Set {
-    pub const ALL: [Set; 3] = [Set::Authored, Set::Entailment, Set::Twins];
+    /// Every set the scenario asks.
+    pub const ALL: [Set; 5] = [Set::Authored, Set::Entailment, Set::Twins, Set::Pointing, Set::Locate];
+    /// The sets asked under each `undetermined` and effort, as a table of
+    /// answers read from their shares.
+    pub const GRID: [Set; 3] = [Set::Authored, Set::Entailment, Set::Twins];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Authored => "authored",
             Self::Entailment => "entailment",
             Self::Twins => "twins",
+            Self::Pointing => "pointing",
+            Self::Locate => "locate",
         }
     }
 
