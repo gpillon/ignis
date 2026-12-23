@@ -483,19 +483,7 @@ async fn on_flash_next_a_reasoned_readout_is_read_after_its_reasoning() {
 /// tokens (a scripted one is `ok</think>`), whose calibration admits its heads after a reasoning — the
 /// pointing head and set for a `point` and a `box`, and the vote — or not.
 fn heads(compute: Arc<MockCompute>, admitted: bool) -> Server {
-    use crate::support::media::processor;
-    use ignis_server::media::{MediaAcquirer, MediaPolicy};
-    let limits = ignis_artifact::vision::ProcessorOptions {
-        min_pixels: 32 * 32,
-        max_pixels: 1 << 20,
-        max_encoded_media_bytes: 1 << 20,
-        max_decoded_pixels: 1 << 20,
-        max_raw_patches: 1 << 16,
-        max_vision_tokens: 1 << 14,
-    };
-    let server = limited(compute, 3)
-        .with_request_timeout(std::time::Duration::from_secs(10))
-        .with_media(Arc::new(MediaAcquirer::new(Arc::new(processor(limits.clone())), limits, MediaPolicy::new(false, 1 << 20))));
+    let server = seeing(compute);
     server.update_active(|model| {
         model.calibration = model.calibration.map(|calibration| ignis_core::pointing::Calibration {
             point_after_reasoning: admitted,
@@ -508,6 +496,23 @@ fn heads(compute: Arc<MockCompute>, admitted: bool) -> Server {
     });
     assert!(server.active().calibration.is_some() && server.active().locate.is_some(), "the served hash is calibrated");
     server
+}
+
+/// A load that takes images, its reasonings limited to three tokens.
+fn seeing(compute: Arc<MockCompute>) -> Server {
+    use crate::support::media::processor;
+    use ignis_server::media::{MediaAcquirer, MediaPolicy};
+    let limits = ignis_artifact::vision::ProcessorOptions {
+        min_pixels: 32 * 32,
+        max_pixels: 1 << 20,
+        max_encoded_media_bytes: 1 << 20,
+        max_decoded_pixels: 1 << 20,
+        max_raw_patches: 1 << 16,
+        max_vision_tokens: 1 << 14,
+    };
+    limited(compute, 3)
+        .with_request_timeout(std::time::Duration::from_secs(10))
+        .with_media(Arc::new(MediaAcquirer::new(Arc::new(processor(limits.clone())), limits, MediaPolicy::new(false, 1 << 20))))
 }
 
 /// `questions` over a 640x360 image, at `effort`, the reasoning's text asked
@@ -570,6 +575,48 @@ async fn where_the_heads_are_not_admitted_after_a_reasoning_a_point_takes_the_ch
         assert!(response["error"]["message"].as_str().is_some_and(|m| m.contains(instead)), "{response}");
         assert!(compute.prefill_calls().is_empty(), "and cost no prefill");
     }
+}
+
+/// GitHub #1011: Qwen4-35B-A3B's calibrations admit no head after a
+/// reasoning (GitHub #993: the heads miss there). On its trellis file, the
+/// image within its size (moved to 100 cells), a reasoned `point` with no
+/// `method` is the chain's, and one asked of the heads by name is refused
+/// before any prefill; unreasoned, the heads answer.
+#[tokio::test]
+async fn on_qwen4_a_reasoned_point_is_the_chains_and_the_heads_asked_by_name_are_refused() {
+    let trellis = "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508";
+    let mut bytes = [0u8; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&trellis[2 * i..2 * i + 2], 16).expect("a hex byte");
+    }
+    let qwen4 = || {
+        Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity {
+            artifact: ignis_core::ArtifactHash::from_bytes(bytes),
+            ..ignis_core::BlobIdentity::UNSET
+        }))
+    };
+    let on_qwen4 = |compute: Arc<MockCompute>| {
+        let server = seeing(compute).with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b).with_head_cells(Some(100), None);
+        let calibration = server.active().calibration.expect("the trellis file's");
+        assert!(!calibration.point_after_reasoning && !calibration.box_after_reasoning);
+        server
+    };
+    let point = r#""p":{"type":"point","instructions":"The blue button."}"#;
+    let compute = qwen4();
+    compute.script(0, &encode("ok</think>"));
+    let (status, response) = decide(&on_qwen4(compute.clone()).app(), &over_image(point, "low")).await;
+    assert_eq!((status, &response["answers"]["p"]["method"]), (200, &JsonValue::from("chain")), "{response}");
+    assert!(generated(&compute, 0), "it reasoned first");
+    assert!(attention(&compute, 1).is_none(), "and its read reads no heads");
+
+    let (status, response) = decide(&on_qwen4(qwen4()).app(), &over_image(point, "none")).await;
+    assert_eq!((status, &response["answers"]["p"]["method"]), (200, &JsonValue::from("head")), "unreasoned: {response}");
+
+    let compute = qwen4();
+    let named = over_image(r#""p":{"type":"point","instructions":"The blue button.","method":"head"}"#, "low");
+    let (status, response) = decide(&on_qwen4(compute.clone()).app(), &named).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("heads_uncalibrated_after_reasoning")), "{response}");
+    assert!(compute.prefill_calls().is_empty(), "and cost no prefill");
 }
 
 /// Where the calibration admits the heads after a reasoning, a `point` with

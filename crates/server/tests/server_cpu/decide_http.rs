@@ -2701,6 +2701,292 @@ async fn a_head_box_over_a_text_state_is_the_chains_error_and_costs_nothing() {
     assert!(compute.prefill_calls().is_empty(), "no span to read, so nothing was submitted");
 }
 
+// ── Qwen4-35B-A3B's heads by the image's size (GitHub #1011) ────────────
+//
+// The mock reports one of Qwen4-35B-A3B's files' content hashes, so the
+// server's own lookup finds that file's calibration, as a real load does:
+// its heads answer a `point` from its size in image cells (merged image
+// tokens) up to 16,384, and no `box`. The seeing server's processor holds an
+// image to 1,024 cells, under every file's size; a size field moves it.
+
+/// Qwen4-35B-A3B's trellis and NVFP4 files' content hashes (GitHub #1018).
+const QWEN4_TRELLIS: &str = "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508";
+const QWEN4_NVFP4: &str = "a090c0140040e45d099bf668772e6a742db34bbdcbd5312dce57d9a3b8b957e5";
+
+fn artifact_of(hex: &str) -> ignis_core::ArtifactHash {
+    let mut bytes = [0u8; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("a hex byte");
+    }
+    ignis_core::ArtifactHash::from_bytes(bytes)
+}
+
+fn qwen4_compute(file: &str) -> Arc<MockCompute> {
+    Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity {
+        artifact: artifact_of(file),
+        ..ignis_core::BlobIdentity::UNSET
+    }))
+}
+
+/// A Qwen4-35B-A3B load of `compute`'s file that takes images to 1,024
+/// cells, with no size field set.
+fn qwen4_server(compute: Arc<MockCompute>) -> Server {
+    let server = seeing_server(compute).with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b);
+    assert!(server.active().calibration.is_some(), "the file's hash finds its calibration");
+    server
+}
+
+/// [`qwen4_server`] whose processor takes a 2,048 px square, 4,096 cells.
+fn qwen4_server_to_2048(compute: Arc<MockCompute>) -> Server {
+    use ignis_server::media::{MediaAcquirer, MediaPolicy};
+    use support::media::processor;
+    let limits = ignis_artifact::vision::ProcessorOptions {
+        min_pixels: 32 * 32,
+        max_pixels: 1 << 22,
+        max_encoded_media_bytes: 1 << 22,
+        max_decoded_pixels: 1 << 22,
+        max_raw_patches: 1 << 18,
+        max_vision_tokens: 1 << 16,
+    };
+    server(compute)
+        .with_request_timeout(std::time::Duration::from_secs(30))
+        .with_media(Arc::new(MediaAcquirer::new(Arc::new(processor(limits.clone())), limits, MediaPolicy::new(false, 1 << 22))))
+        .with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b)
+}
+
+/// On the NVFP4 file, whose size is 4,096 image cells: a `point` with no
+/// `method` on a 2,048 px square, 64 x 64 = 4,096 cells, is read off the
+/// file's heads in one pass with the 27B's answer — its method, the region
+/// and its share, the extent — after zero decode rounds; on a 2,016 px one,
+/// 63 x 63 = 3,969 cells, the digit chain answers, and reads no head.
+#[tokio::test]
+async fn on_qwen4_a_point_on_an_image_of_its_files_size_is_read_off_the_heads_and_a_smaller_one_by_the_chain() {
+    let compute = qwen4_compute(QWEN4_NVFP4);
+    let server = qwen4_server_to_2048(compute.clone());
+    let app = server.app();
+    let (status, response) = decide(&app, &point_over_image(2048, 2048, r#""where":{"type":"point","instructions":"the blue button"}"#)).await;
+    assert_eq!(status, 200, "{response}");
+    let answer = &response["answers"]["where"];
+    assert_eq!(answer["method"], "head", "{answer}");
+    assert!(answer["region"]["share"].is_f64() && answer["region"]["cells"].is_u64(), "{answer}");
+    for corner in ["x0", "y0", "x1", "y1"] {
+        assert!(answer["extent"][corner].is_i64(), "{corner}: {answer}");
+    }
+    assert!(answer.get("digits").is_none(), "{answer}");
+    assert!(compute.decode_calls().is_empty(), "zero decode rounds ran");
+    let HeadJob { query, rows, cols } = head_job(&compute);
+    assert_eq!((rows, cols), (64, 64), "a 2,048 px square is 4,096 image cells");
+    assert_eq!((query.head.gqa_ordinal, query.head.query_head), (3, 3), "the NVFP4 file's pointing head, L15.h3");
+    assert_eq!(query.set.as_ref().map(|set| set.heads.len()), Some(45), "and its head set");
+    assert_eq!(query.set.as_ref().map(|set| set.excluded().to_vec()), Some(vec![0, 1, 63, 4095]), "with that grid's fallback cells");
+
+    let before = compute.prefill_calls().len();
+    let (status, response) = decide(&app, &point_over_image(2016, 2016, r#""where":{"type":"point","instructions":"the blue button"}"#)).await;
+    assert_eq!(status, 200, "{response}");
+    let answer = &response["answers"]["where"];
+    assert_eq!(answer["method"], "chain", "3,969 cells, under the file's 4,096: {answer}");
+    assert_eq!(answer["digits"]["x"].as_array().map(Vec::len), Some(3), "{answer}");
+    assert!(answer.get("region").is_none() && answer.get("extent").is_none(), "{answer}");
+    assert!(compute.prefill_calls()[before..].iter().flatten().all(|job| job.attention.is_none()), "and reads no head");
+}
+
+/// On the trellis file, whose size is 6,400 cells: a 640 x 360 image, 220
+/// cells, takes the chain with no `method` and by name; asked of the heads
+/// by name, it is refused before any prefill by a code of its own that
+/// names the file's size and the image's cells.
+#[tokio::test]
+async fn on_qwen4_the_heads_asked_by_name_on_an_image_under_the_files_size_are_refused_naming_both() {
+    let compute = qwen4_compute(QWEN4_TRELLIS);
+    let app = qwen4_server(compute.clone()).app();
+    let (status, response) = decide(&app, &point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button","method":"head"}"#)).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("image_outside_head_size")), "{response}");
+    let message = response["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("220") && message.contains("6,400") && message.contains("16,384"), "{message}");
+    assert!(compute.prefill_calls().is_empty(), "refused before any prefill");
+    for method in ["", r#","method":"chain""#] {
+        let body = point_over_image(640, 360, &format!(r#""where":{{"type":"point","instructions":"the button"{method}}}"#));
+        let (status, response) = decide(&app, &body).await;
+        assert_eq!((status, &response["answers"]["where"]["method"]), (200, &json!("chain")), "{method}: {response}");
+    }
+    assert!(compute.prefill_calls().iter().flatten().all(|job| job.attention.is_none()), "no head read");
+}
+
+/// A size field set on the load (`model.point_head_cells`) moves the file's
+/// size: at 100 cells the 640 x 360 image's 220 are the heads'. And past the
+/// largest image the calibration measured, the chain answers again, the
+/// heads by name refused.
+#[tokio::test]
+async fn on_qwen4_a_size_field_moves_the_size_and_past_the_largest_image_measured_the_chain_answers() {
+    let compute = qwen4_compute(QWEN4_TRELLIS);
+    let app = qwen4_server(compute.clone()).with_head_cells(Some(100), None).app();
+    let body = point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button"}"#);
+    let (status, response) = decide(&app, &body).await;
+    assert_eq!((status, &response["answers"]["where"]["method"]), (200, &json!("head")), "{response}");
+    assert!(response["answers"]["where"]["extent"].is_object(), "{response}");
+
+    let compute = qwen4_compute(QWEN4_TRELLIS);
+    let server = qwen4_server(compute.clone());
+    server.update_active(|model| {
+        model.calibration = model.calibration.map(|calibration| ignis_core::pointing::Calibration {
+            point_served: Some(ignis_core::pointing::Served { default_cells: Some(100), named_cells: 100, largest_cells: Some(200) }),
+            ..calibration
+        });
+    });
+    let app = server.app();
+    let (status, response) = decide(&app, &body).await;
+    assert_eq!((status, &response["answers"]["where"]["method"]), (200, &json!("chain")), "220 cells, past 200: {response}");
+    let named = point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button","method":"head"}"#);
+    let (status, response) = decide(&app, &named).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("image_outside_head_size")), "{response}");
+}
+
+/// No file serves a head `box`: with no `method` it is the chain's even on an
+/// image the heads answer a `point` on, and asked of the heads by name it is
+/// refused as on a file with no calibration for it. Its size field set, the
+/// box is read in the point's pass from that size, as a later calibration
+/// that passed one would serve it.
+#[tokio::test]
+async fn on_qwen4_a_box_is_the_chains_unless_its_size_field_serves_it() {
+    let compute = qwen4_compute(QWEN4_TRELLIS);
+    let app = qwen4_server(compute.clone()).with_head_cells(Some(100), None).app();
+    let (status, response) = decide(&app, &point_over_image(640, 360, r#""frame":{"type":"box","instructions":"the button"}"#)).await;
+    assert_eq!((status, &response["answers"]["frame"]["method"]), (200, &json!("chain")), "{response}");
+    let before = compute.prefill_calls().len();
+    let (status, response) = decide(&app, &point_over_image(640, 360, r#""frame":{"type":"box","instructions":"the button","method":"head"}"#)).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("pointing_head_unavailable")), "{response}");
+    assert_eq!(compute.prefill_calls().len(), before, "refused before any prefill");
+
+    let compute = qwen4_compute(QWEN4_TRELLIS);
+    let app = qwen4_server(compute.clone()).with_head_cells(None, Some(100)).app();
+    for method in ["", r#","method":"head""#] {
+        let body = point_over_image(640, 360, &format!(r#""frame":{{"type":"box","instructions":"the button"{method}}}"#));
+        let (status, response) = decide(&app, &body).await;
+        let answer = &response["answers"]["frame"];
+        assert_eq!((status, &answer["method"]), (200, &json!("head")), "{method}: {response}");
+        assert!(answer["pixels"]["x0"].is_i64() && answer.get("digits").is_none(), "{answer}");
+    }
+}
+
+/// A size field does nothing on a file with no calibration: a `point` there
+/// is the chain's at every size, and the heads asked by name are refused as
+/// before.
+#[tokio::test]
+async fn a_size_field_on_a_file_with_no_calibration_does_nothing() {
+    let compute = Arc::new(MockCompute::new());
+    let server = seeing_server(compute.clone())
+        .with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b)
+        .with_head_cells(Some(100), Some(100));
+    assert_eq!(server.active().calibration, None);
+    let app = server.app();
+    let (status, response) = decide(&app, &point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button"}"#)).await;
+    assert_eq!((status, &response["answers"]["where"]["method"]), (200, &json!("chain")), "{response}");
+    for kind in ["point", "box"] {
+        let body = point_over_image(640, 360, &format!(r#""where":{{"type":"{kind}","instructions":"the button","method":"head"}}"#));
+        let (status, response) = decide(&app, &body).await;
+        assert_eq!((status, response["error"]["code"].as_str()), (422, Some("pointing_head_unavailable")), "{kind}: {response}");
+    }
+}
+
+/// The undetermined option on a question the heads answer is refused as on
+/// the 27B, and the request's value passes it by; on an image under the
+/// file's size the chain answers that question, and carries the option.
+#[tokio::test]
+async fn on_qwen4_the_undetermined_option_follows_the_method_the_image_gets() {
+    let own = r#""where":{"type":"point","instructions":"the button","undetermined":"hidden"}"#;
+    let compute = qwen4_compute(QWEN4_TRELLIS);
+    let app = qwen4_server(compute.clone()).with_head_cells(Some(100), None).app();
+    let (status, response) = decide(&app, &point_over_image(640, 360, own)).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("undetermined_unsupported")), "{response}");
+    assert!(compute.prefill_calls().is_empty(), "refused before any prefill");
+    let requested = point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button"}"#)
+        .replacen(r#""questions""#, r#""undetermined":"hidden","questions""#, 1);
+    let (status, response) = decide(&app, &requested).await;
+    let answer = &response["answers"]["where"];
+    assert_eq!((status, &answer["method"]), (200, &json!("head")), "{response}");
+    assert!(answer.get("undetermined").is_none(), "the heads read no \"no value\": {answer}");
+
+    let compute = qwen4_compute(QWEN4_TRELLIS);
+    let app = qwen4_server(compute.clone()).app();
+    let (status, response) = decide(&app, &point_over_image(640, 360, own)).await;
+    let answer = &response["answers"]["where"];
+    assert_eq!((status, &answer["method"]), (200, &json!("chain")), "220 cells, under 6,400: {response}");
+    assert!(answer["undetermined"].is_f64(), "the chain's \"no value\" share: {answer}");
+}
+
+/// What the attention past 2,051 keys gives Qwen4-35B-A3B's readout: `-inf`
+/// for a key its indexer did not list. The mock's map with every key but the
+/// peak and one in five so: on a Qwen4-35B-A3B file the heads still answer,
+/// the region's share taken over the keys read alone; the 27B's reading
+/// refuses the same map as one the leaf did not produce whole, as before.
+#[tokio::test]
+async fn on_qwen4_a_key_the_attention_did_not_read_carries_no_mass() {
+    struct Unlisted(MockCompute);
+    impl ignis_core::Compute for Unlisted {
+        fn prefill_step(
+            &self,
+            jobs: &[ignis_core::PrefillJob],
+        ) -> Result<Vec<ignis_core::PrefillOutcome>, ignis_core::ComputeError> {
+            let mut outcomes = self.0.prefill_step(jobs)?;
+            for outcome in outcomes.iter_mut() {
+                if let Some(attention) = outcome.attention.as_mut() {
+                    let peak = MockCompute::attention_peak(attention.scores.len() as u32);
+                    let scores: Vec<f32> = attention
+                        .scores
+                        .iter()
+                        .enumerate()
+                        .map(|(key, &score)| if key == peak || key % 5 == 0 { score } else { f32::NEG_INFINITY })
+                        .collect();
+                    attention.scores = scores.into();
+                }
+            }
+            Ok(outcomes)
+        }
+
+        fn blob_identity(&self) -> ignis_core::BlobIdentity {
+            self.0.blob_identity()
+        }
+
+        fn decode_step(
+            &self,
+            jobs: &[ignis_core::DecodeJob],
+        ) -> Result<Vec<ignis_core::DecodeOutcome>, ignis_core::ComputeError> {
+            self.0.decode_step(jobs)
+        }
+
+        fn release(&self, request: ignis_core::RequestId) {
+            self.0.release(request);
+        }
+    }
+    let seeing =|hash: ignis_core::ArtifactHash, family| {
+        use ignis_server::media::{MediaAcquirer, MediaPolicy};
+        use support::media::processor;
+        let compute = Unlisted(MockCompute::with_blob_identity(ignis_core::BlobIdentity { artifact: hash, ..ignis_core::BlobIdentity::UNSET }));
+        let limits = vision_limits();
+        server_over(Arc::new(compute))
+            .with_request_timeout(std::time::Duration::from_secs(10))
+            .with_media(Arc::new(MediaAcquirer::new(Arc::new(processor(limits.clone())), limits, MediaPolicy::new(false, 1 << 20))))
+            .with_family(family)
+            .with_head_cells(Some(100), None)
+    };
+    let body = point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button"}"#);
+    let qwen4 = seeing(artifact_of(QWEN4_TRELLIS), ignis_core::compute::ModelFamily::Qwen4_35bA3b);
+    let (status, response) = decide(&qwen4.app(), &body).await;
+    let answer = &response["answers"]["where"];
+    assert_eq!((status, &answer["method"]), (200, &json!("head")), "{response}");
+    // 220 keys: the 44 multiples of 5 and the peak, 73, are read.
+    let peak = MockCompute::attention_peak(220);
+    let read = (0..220).filter(|&key| key == peak || key % 5 == 0).count();
+    assert_eq!(read, 45);
+    let gap = f64::from(MockCompute::ATTENTION_PEAK_SCORE - MockCompute::ATTENTION_BACKGROUND_SCORE);
+    let share = 1.0 / (1.0 + (read as f64 - 1.0) * (-gap).exp());
+    assert!((answer["region"]["share"].as_f64().expect("a share") - share).abs() < 1e-9, "{answer}");
+
+    let served = ignis_core::pointing::calibrated_artifacts().next().expect("the 27B's file");
+    let the_27b = seeing(served, ignis_core::compute::ModelFamily::Qwen38_27b);
+    let (status, response) = decide(&the_27b.app(), &body).await;
+    assert_eq!((status, &response["answers"]["where"]["code"]), (200, &json!("attention_malformed")), "{response}");
+}
+
 // ── locate (GitHub #275, spec 18 phase B) ────────────────────────────────
 
 /// Six items of three words each. The placeholder template's tokens are the

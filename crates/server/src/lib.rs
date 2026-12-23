@@ -555,6 +555,13 @@ impl Server {
         self
     }
 
+    /// Answer a `point` and a `box` off the heads from these sizes, in image
+    /// cells (see [`ActiveModel::with_head_cells`], GitHub #1011).
+    pub fn with_head_cells(self, point: Option<u32>, boxed: Option<u32>) -> Self {
+        self.update_active(|model| *model = model.clone().with_head_cells(point, boxed));
+        self
+    }
+
     /// The content-part check every endpoint runs before admission (GitHub
     /// #175, #179): an image is refused on a load without vision, a video on
     /// every one, naming the model (GitHub #827), and on a model with no

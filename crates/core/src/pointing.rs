@@ -63,6 +63,33 @@ pub(crate) const SERVED_NVFP4_27B: [u8; 32] = [
     0xc3, 0x2d, 0x2f, 0xae, 0x30, 0xda, 0x8b, 0x09, 0xd8, 0x45, 0x0e, 0x83, 0xb6, 0x54, 0x25, 0x13,
 ];
 
+/// Qwen4-35B-A3B's trellis file (`qwen4_35b_a3b.ignis`)'s content hash
+/// (GitHub #1018), as [`SERVED_NVFP4_27B`] is the 27B's.
+pub(crate) const QWEN4_TRELLIS: [u8; 32] = [
+    0xc6, 0xe6, 0x45, 0x47, 0x4d, 0x9e, 0x5c, 0x20, 0xc1, 0x27, 0xcb, 0x49, 0x7c, 0x43, 0xd7, 0x0d,
+    0xab, 0x47, 0xae, 0x52, 0x11, 0x75, 0x22, 0x97, 0xb6, 0x54, 0x6b, 0xe6, 0x83, 0xd4, 0x05, 0x08,
+];
+
+/// Qwen4-35B-A3B's NVFP4 file (`qwen4_35b_a3b_nvfp4.ignis`)'s content hash.
+pub(crate) const QWEN4_NVFP4: [u8; 32] = [
+    0xa0, 0x90, 0xc0, 0x14, 0x00, 0x40, 0xe4, 0x5d, 0x09, 0x9b, 0xf6, 0x68, 0x77, 0x2e, 0x6a, 0x74,
+    0x2d, 0xb3, 0x4b, 0xbd, 0xcb, 0xd5, 0x31, 0x2d, 0xce, 0x57, 0xd9, 0xa3, 0xb8, 0xb9, 0x57, 0xe5,
+];
+
+/// Qwen4-35B-A3B's uncensored trellis file
+/// (`qwen4_35b_a3b_abliterated.ignis`)'s content hash.
+pub(crate) const QWEN4_UNCENSORED_TRELLIS: [u8; 32] = [
+    0xc0, 0x5f, 0xa6, 0x15, 0xd8, 0xe3, 0x60, 0xac, 0x80, 0xba, 0x7a, 0x65, 0xf4, 0x89, 0xce, 0x5c,
+    0x6e, 0xea, 0x96, 0xf8, 0xe9, 0xf4, 0x94, 0xe9, 0x06, 0x33, 0xf4, 0x09, 0xf8, 0x34, 0x65, 0x4e,
+];
+
+/// Qwen4-35B-A3B's uncensored NVFP4 file
+/// (`qwen4_35b_a3b_abliterated_nvfp4.ignis`)'s content hash.
+pub(crate) const QWEN4_UNCENSORED_NVFP4: [u8; 32] = [
+    0x6a, 0xa9, 0x21, 0x6c, 0x2d, 0xa8, 0x1e, 0xa1, 0x3c, 0x19, 0x68, 0xc9, 0x30, 0xb6, 0x2f, 0x18,
+    0x81, 0x93, 0x51, 0xab, 0xa7, 0xbe, 0x4a, 0xa8, 0xff, 0x7d, 0xa3, 0x94, 0xa2, 0x00, 0x45, 0x3f,
+];
+
 /// A **head set** (spec 14, ADR 0038): the heads read together beside the
 /// pointing head, one cell each, and the **fallback cells** their argmax
 /// skips.
@@ -116,9 +143,10 @@ impl HeadSet {
 /// A head at backbone layer `layer`, query head `head` — the findings'
 /// `L<layer>.h<head>`, which is how the head set was recorded. A layer that
 /// is not a GQA layer (`4k + 3`) fails the build rather than rounding to a
-/// neighbour.
+/// neighbour. Qwen4-35B-A3B's attention layers sit where the 27B's GQA
+/// layers do, so its ordinal is counted the same way (GitHub #1020).
 pub(crate) const fn layer_head(layer: u32, head: u32) -> PointingHead {
-    assert!(layer % 4 == 3, "the 27B's GQA layers are 3, 7, ..., 63");
+    assert!(layer % 4 == 3, "the 27B's GQA layers are 3, 7, ..., 63, Qwen4-35B-A3B's attention layers 3, 7, ..., 39");
     PointingHead {
         gqa_ordinal: (layer - 3) / 4,
         query_head: head,
@@ -238,6 +266,197 @@ const SERVED_NVFP4_27B_SET: HeadSet = HeadSet {
     }],
 };
 
+/// Qwen4-35B-A3B's trellis file's head set (GitHub #1018): 60 heads of
+/// attention layers 15 to 35, chosen by the 27B's selection rule and its
+/// folds on the calibration scenes of six sizes pooled (`calibrate.py
+/// choose`), and recorded with their fallback cells per grid in
+/// `tools/pointing-scenes/pointing-heads-qwen4-c6e64547.json`. Its
+/// uncensored file reads the same set.
+const QWEN4_TRELLIS_SET: HeadSet = HeadSet {
+    heads: &[
+        layer_head(15, 1),
+        layer_head(15, 3),
+        layer_head(15, 4),
+        layer_head(15, 5),
+        layer_head(15, 9),
+        layer_head(15, 10),
+        layer_head(19, 4),
+        layer_head(19, 10),
+        layer_head(19, 12),
+        layer_head(19, 13),
+        layer_head(19, 14),
+        layer_head(19, 15),
+        layer_head(23, 0),
+        layer_head(23, 1),
+        layer_head(23, 2),
+        layer_head(23, 3),
+        layer_head(23, 4),
+        layer_head(23, 5),
+        layer_head(23, 6),
+        layer_head(23, 7),
+        layer_head(23, 8),
+        layer_head(23, 9),
+        layer_head(23, 10),
+        layer_head(23, 13),
+        layer_head(23, 14),
+        layer_head(23, 15),
+        layer_head(27, 0),
+        layer_head(27, 1),
+        layer_head(27, 2),
+        layer_head(27, 3),
+        layer_head(27, 4),
+        layer_head(27, 5),
+        layer_head(27, 6),
+        layer_head(27, 7),
+        layer_head(27, 8),
+        layer_head(27, 9),
+        layer_head(27, 10),
+        layer_head(27, 11),
+        layer_head(27, 12),
+        layer_head(27, 13),
+        layer_head(27, 14),
+        layer_head(27, 15),
+        layer_head(31, 0),
+        layer_head(31, 1),
+        layer_head(31, 2),
+        layer_head(31, 3),
+        layer_head(31, 4),
+        layer_head(31, 5),
+        layer_head(31, 6),
+        layer_head(31, 7),
+        layer_head(31, 9),
+        layer_head(31, 10),
+        layer_head(31, 11),
+        layer_head(31, 13),
+        layer_head(31, 14),
+        layer_head(31, 15),
+        layer_head(35, 1),
+        layer_head(35, 5),
+        layer_head(35, 7),
+        layer_head(35, 8),
+    ],
+    // The first and the last cell of each grid the calibration read, and
+    // the cells its blank priors put at least 5% of every head's peaks on.
+    fallback: &[
+        GridCells {
+            rows: 128,
+            cols: 128,
+            cells: &[0, 127, 16383],
+        },
+        GridCells {
+            rows: 96,
+            cols: 96,
+            cells: &[0, 1, 95, 9215],
+        },
+        GridCells {
+            rows: 80,
+            cols: 80,
+            cells: &[0, 1, 79, 6399],
+        },
+        GridCells {
+            rows: 64,
+            cols: 64,
+            cells: &[0, 1, 63, 4095],
+        },
+        GridCells {
+            rows: 48,
+            cols: 48,
+            cells: &[0, 1, 40, 47, 2303],
+        },
+        GridCells {
+            rows: 40,
+            cols: 40,
+            cells: &[0, 1, 33, 39, 1599],
+        },
+    ],
+};
+
+/// Qwen4-35B-A3B's NVFP4 file's head set (GitHub #1018): 45 heads of
+/// attention layers 15 to 35, chosen as the trellis file's were, recorded in
+/// `tools/pointing-scenes/pointing-heads-qwen4-a090c014.json`. Its
+/// uncensored file reads the same set.
+const QWEN4_NVFP4_SET: HeadSet = HeadSet {
+    heads: &[
+        layer_head(15, 3),
+        layer_head(15, 9),
+        layer_head(15, 10),
+        layer_head(15, 12),
+        layer_head(19, 14),
+        layer_head(23, 0),
+        layer_head(23, 2),
+        layer_head(23, 3),
+        layer_head(23, 4),
+        layer_head(23, 5),
+        layer_head(23, 6),
+        layer_head(23, 7),
+        layer_head(23, 8),
+        layer_head(23, 10),
+        layer_head(23, 13),
+        layer_head(27, 0),
+        layer_head(27, 1),
+        layer_head(27, 2),
+        layer_head(27, 3),
+        layer_head(27, 4),
+        layer_head(27, 5),
+        layer_head(27, 6),
+        layer_head(27, 7),
+        layer_head(27, 8),
+        layer_head(27, 9),
+        layer_head(27, 10),
+        layer_head(27, 11),
+        layer_head(27, 12),
+        layer_head(27, 13),
+        layer_head(27, 15),
+        layer_head(31, 0),
+        layer_head(31, 1),
+        layer_head(31, 2),
+        layer_head(31, 3),
+        layer_head(31, 4),
+        layer_head(31, 5),
+        layer_head(31, 6),
+        layer_head(31, 7),
+        layer_head(31, 9),
+        layer_head(31, 13),
+        layer_head(31, 14),
+        layer_head(31, 15),
+        layer_head(35, 5),
+        layer_head(35, 7),
+        layer_head(35, 8),
+    ],
+    fallback: &[
+        GridCells {
+            rows: 128,
+            cols: 128,
+            cells: &[0, 127, 16383],
+        },
+        GridCells {
+            rows: 96,
+            cols: 96,
+            cells: &[0, 95, 9215],
+        },
+        GridCells {
+            rows: 80,
+            cols: 80,
+            cells: &[0, 1, 79, 6399],
+        },
+        GridCells {
+            rows: 64,
+            cols: 64,
+            cells: &[0, 1, 63, 4095],
+        },
+        GridCells {
+            rows: 48,
+            cols: 48,
+            cells: &[0, 1, 47, 2303],
+        },
+        GridCells {
+            rows: 40,
+            cols: 40,
+            cells: &[0, 1, 39, 1599],
+        },
+    ],
+};
+
 /// What one artifact is calibrated with: the pointing head, and the head set
 /// read beside it when one was chosen (spec 14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,11 +475,108 @@ pub struct Calibration {
     pub point_after_reasoning: bool,
     /// The same for a head `box`, on the floors its box was admitted on.
     pub box_after_reasoning: bool,
+    /// The images a `point` is read off the heads on (GitHub #1011), or
+    /// `None` where it never is: a `point` then answers by the digit chain,
+    /// and one asked of the heads by name is refused.
+    pub point_served: Option<Served>,
+    /// The same for a head `box`, read in the `point`'s pass; `None` on a
+    /// load with no head set, and where the box missed its floors.
+    pub box_served: Option<Served>,
+    /// How a key the attention did not read is read (GitHub #1011, #1020).
+    pub unread: UnreadKeys,
+}
+
+impl Calibration {
+    /// This calibration with its sizes moved by the load's configuration
+    /// (GitHub #1011, `model.point_head_cells` and `model.box_head_cells`):
+    /// a field set is the size its reading is answered from, by default and
+    /// by name, in place of the calibrated one; unset, the calibrated size
+    /// stays. A reading served by name alone stays so, and a `box` the
+    /// calibration does not serve is served from the field's size, by
+    /// default and by name, up to the largest image the `point` was measured
+    /// on.
+    pub fn with_head_cells(self, point: Option<u32>, boxed: Option<u32>) -> Self {
+        let moved = |served: Option<Served>, cells: Option<u32>, largest: Option<u32>| match (served, cells) {
+            (served, None) => served,
+            (Some(served), Some(cells)) => Some(Served {
+                default_cells: served.default_cells.map(|_| cells),
+                named_cells: cells,
+                ..served
+            }),
+            (None, Some(cells)) => Some(Served { default_cells: Some(cells), named_cells: cells, largest_cells: largest }),
+        };
+        let largest = self.point_served.and_then(|served| served.largest_cells);
+        Self {
+            point_served: moved(self.point_served, point, largest),
+            box_served: moved(self.box_served, boxed, largest),
+            ..self
+        }
+    }
+}
+
+/// The images a reading of the heads answers on (GitHub #1011), in **image
+/// cells**: the merged image tokens of the image's grid, `rows * cols` once
+/// the image is prepared — a 2,560 px square is 80 x 80 = 6,400. As a
+/// calibration records them (`served` in
+/// `tools/pointing-scenes/pointing-heads-*.json`): the size a reading is
+/// answered from, by default and by name, and the largest image measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Served {
+    /// The fewest image cells a question with no `method` is answered from
+    /// the heads on: the smallest size from which the reading beat the
+    /// digit chain at every size measured (GitHub #1018's rule). `None`
+    /// where such a question always takes the chain.
+    pub default_cells: Option<u32>,
+    /// The fewest image cells a question that names the heads is answered
+    /// on: the smallest size from which the reading passed at every size,
+    /// by beating the chain or by its share alone.
+    pub named_cells: u32,
+    /// The most image cells either is answered on: the largest image the
+    /// reading was measured on. `None` where no size bounds it (the 27B's,
+    /// admitted at 1,024 px and 4,096 px alike).
+    pub largest_cells: Option<u32>,
+}
+
+impl Served {
+    /// Every image, by default and by name: the 27B's `point`.
+    pub const EVERY_IMAGE: Self = Self {
+        default_cells: Some(0),
+        named_cells: 0,
+        largest_cells: None,
+    };
+
+    /// Whether the heads answer an image of `cells` image cells, for a
+    /// question that `named` them or one with no `method`: from its size,
+    /// inclusive, up to the largest image measured, inclusive.
+    pub fn answers(&self, cells: u32, named: bool) -> bool {
+        let from = match named {
+            true => Some(self.named_cells),
+            false => self.default_cells,
+        };
+        from.is_some_and(|from| cells >= from) && self.largest_cells.is_none_or(|largest| cells <= largest)
+    }
+}
+
+/// How a calibration's maps read a key the attention did not read (GitHub
+/// #1011, #1020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadKeys {
+    /// There is none to read: the 27B's attention reads every key, so a map
+    /// holding a score that is not finite is one the leaf did not produce
+    /// whole, and no answer.
+    Refused,
+    /// Past 2,051 keys, Qwen4-35B-A3B's attention reads only the keys its
+    /// indexer lists, and the readout gives a key it did not list `-inf`.
+    /// That key carries no mass: the reading over the keys the attention
+    /// read, the one its calibration was chosen and judged on (GitHub
+    /// #1018). A score that is not a number or is `+inf`, or a map with no
+    /// key read, is still no map.
+    NoMass,
 }
 
 /// The calibration table: artifact content hash → the heads that point.
 ///
-/// One entry today. L39.h10 was chosen on the served artifact by
+/// The 27B's first: L39.h10 was chosen on the served artifact by
 /// cross-validation over labelled synthetic scenes (every fold of every arm
 /// picked it) and checked on sets it was never chosen on
 /// (`docs/findings/2026-09-21-one-attention-head-points.md`,
@@ -269,21 +585,70 @@ pub struct Calibration {
 /// Recalibrating for a new artifact is the procedure in
 /// `tools/pointing-scenes/README.md`, run with
 /// `crates/server/tests/attention_head_point_gpu.rs`.
-const CALIBRATED: &[([u8; 32], Calibration)] = &[(
-    SERVED_NVFP4_27B,
-    Calibration {
-        head: PointingHead {
-            gqa_ordinal: 9,
-            query_head: 10,
+///
+/// Then Qwen4-35B-A3B's four files (GitHub #1018,
+/// `docs/findings/2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md`),
+/// each as its record in `tools/pointing-scenes/pointing-heads-qwen4-*.json`
+/// says: its pointing head and head set, the sizes its `point` passed from,
+/// no `box` (the head box missed the buttons' floor on every file), and no
+/// reading after a reasoning (GitHub #993: the heads miss there). Each
+/// uncensored file reads its standard file's heads, from the size its own
+/// check passed from.
+const CALIBRATED: &[([u8; 32], Calibration)] = &[
+    (
+        SERVED_NVFP4_27B,
+        Calibration {
+            head: PointingHead {
+                gqa_ordinal: 9,
+                query_head: 10,
+            },
+            set: Some(&SERVED_NVFP4_27B_SET),
+            // GitHub #1003: measured on spec 15's scenes F1-F4 at `medium`
+            // (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`):
+            // the point held every floor; the head box fell short on F1.
+            point_after_reasoning: true,
+            box_after_reasoning: false,
+            // Admitted at 1,024 px and 4,096 px alike: every image. Its box
+            // by name alone, the chain by default (spec 14 § Acceptance 6).
+            point_served: Some(Served::EVERY_IMAGE),
+            box_served: Some(Served {
+                default_cells: None,
+                ..Served::EVERY_IMAGE
+            }),
+            unread: UnreadKeys::Refused,
         },
-        set: Some(&SERVED_NVFP4_27B_SET),
-        // GitHub #1003: measured on spec 15's scenes F1-F4 at `medium`
-        // (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`):
-        // the point held every floor; the head box fell short on F1.
-        point_after_reasoning: true,
+    ),
+    (QWEN4_TRELLIS, qwen4(layer_head(19, 4), &QWEN4_TRELLIS_SET, 6_400)),
+    (QWEN4_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 4_096)),
+    (QWEN4_UNCENSORED_TRELLIS, qwen4(layer_head(19, 4), &QWEN4_TRELLIS_SET, 6_400)),
+    // Its own check missed at 2,048 px (228 of 240 buttons against 230),
+    // so it serves one size above its standard file.
+    (QWEN4_UNCENSORED_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 6_400)),
+];
+
+/// The largest image Qwen4-35B-A3B's heads were measured on: 4,096 px
+/// square, 128 x 128 image cells (GitHub #1018).
+const QWEN4_LARGEST_CELLS: u32 = 16_384;
+
+/// A Qwen4-35B-A3B calibration (GitHub #1018): `head` and `set`, a `point`
+/// served from `cells` image cells by default and by name up to
+/// [`QWEN4_LARGEST_CELLS`], no `box`, nothing after a reasoning, and a key
+/// the attention did not read carrying no mass.
+const fn qwen4(head: PointingHead, set: &'static HeadSet, cells: u32) -> Calibration {
+    Calibration {
+        head,
+        set: Some(set),
+        point_after_reasoning: false,
         box_after_reasoning: false,
-    },
-)];
+        point_served: Some(Served {
+            default_cells: Some(cells),
+            named_cells: cells,
+            largest_cells: Some(QWEN4_LARGEST_CELLS),
+        }),
+        box_served: None,
+        unread: UnreadKeys::NoMass,
+    }
+}
 
 /// The calibration recorded for `artifact`, or `None` when nobody
 /// calibrated it — and then `point` answers with the digit chain.
@@ -561,10 +926,25 @@ impl HeadReading {
 /// `None` when `scores` is not the grid's size, is empty, or holds a
 /// non-finite score: a map the leaf did not produce whole is not a map.
 pub fn read_head_map(scores: &[f32], rows: usize, cols: usize) -> Option<HeadReading> {
+    read_head_map_with(scores, rows, cols, UnreadKeys::Refused)
+}
+
+/// [`read_head_map`], a key the attention did not read taken as `unread`
+/// says (GitHub #1011): under [`UnreadKeys::NoMass`] a `-inf` score is a
+/// key whose mass is zero — it is never in the region, and the share is the
+/// region's part of the softmax over the keys read — and the map needs one
+/// key read.
+pub fn read_head_map_with(scores: &[f32], rows: usize, cols: usize, unread: UnreadKeys) -> Option<HeadReading> {
     if scores.is_empty() || rows.checked_mul(cols)? != scores.len() {
         return None;
     }
-    if scores.iter().any(|s| !s.is_finite()) {
+    let whole = match unread {
+        UnreadKeys::Refused => scores.iter().all(|s| s.is_finite()),
+        UnreadKeys::NoMass => {
+            scores.iter().all(|&s| s.is_finite() || s == f32::NEG_INFINITY) && scores.iter().any(|s| s.is_finite())
+        }
+    };
+    if !whole {
         return None;
     }
     let top = scores.iter().fold(f64::NEG_INFINITY, |a, &s| a.max(f64::from(s)));
@@ -763,7 +1143,27 @@ pub fn read_anchored(
     width: u32,
     height: u32,
 ) -> Option<AnchoredReading> {
-    let anchor = read_head_map(anchor_scores, rows, cols)?;
+    read_anchored_with(anchor_scores, set_argmax, set_peak, set_neighbours, rows, cols, width, height, UnreadKeys::Refused)
+}
+
+/// [`read_anchored`], the anchor's map read as [`read_head_map_with`] reads
+/// it under `unread` (GitHub #1011). The set's peaks need nothing more: the
+/// leaf never peaks a head on a key the attention did not read, and gives
+/// such a key as a neighbour `None`, which [`sub_cell_offset`] reads as no
+/// offset on that axis.
+#[allow(clippy::too_many_arguments)]
+pub fn read_anchored_with(
+    anchor_scores: &[f32],
+    set_argmax: &[u32],
+    set_peak: &[f32],
+    set_neighbours: &[Option<f32>],
+    rows: usize,
+    cols: usize,
+    width: u32,
+    height: u32,
+    unread: UnreadKeys,
+) -> Option<AnchoredReading> {
+    let anchor = read_head_map_with(anchor_scores, rows, cols, unread)?;
     if set_argmax.is_empty() || set_argmax.iter().any(|&cell| cell as usize >= rows * cols) {
         return None;
     }

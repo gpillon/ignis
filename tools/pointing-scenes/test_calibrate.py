@@ -358,7 +358,7 @@ class SizesStudyTest(unittest.TestCase):
                  "thresholds": {"min_layer": 3, "min_selectivity": 0.7, "min_mass": 0.3},
                  "fallback_cells": {"128x128": [0, 127, 16383]}, "artifact": "standard.ignis",
                  "artifact_content_hash": "cd" * 32, "cv": {"head_held_out_hits": 5},
-                 "calibrated_on": {"buttons": ["H:/w/.scratch/1018/features/t/C4096B.npz"], "rects": [], "reading": "read"}}
+                 "calibrated_on": {"buttons": ["w/.scratch/1018/features/t/C4096B.npz"], "rects": [], "reading": "read"}}
         # the point passed from 4,096 down to 2,560 px, missed at 2,048; the box missed at 4,096
         ladder = {"set point": {"verdicts": {"4096": "PASS", "3072": "PASS", "2560": "PASS", "2048": "MISS"},
                                 "default": 2560, "named": 2560, "next": None, "ended": 2048},

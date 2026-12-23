@@ -257,6 +257,17 @@ so its experts come from two places
 - **Its own weights id**, as the trellis file has, so state retained under
   another file of the model is never reused by this one.
 
+From 0.12.2, on [`/v1/decide`](../api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)
+each file reads its standard file's attention heads, under its own content
+hash, for a `point` on an image from 6,400 image cells (a 2,560 px square) up
+to 16,384: read with them on the fresh scenes the standard files were judged
+on, each held the same floors and beat its own digit chain at 2,560, 3,072
+and 4,096 px. The NVFP4 file missed at 2,048 px (228 of 240 buttons against
+230), where the model's NVFP4 file passes, so it answers from 6,400 cells
+where that one answers from 4,096
+([the study](../../findings/2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md)).
+A `box` is the digit chain's, and a `locate` is refused.
+
 ### What was checked
 
 - **The trellis file's conversion checks.** Its mean rate is 3.00 bits per weight, the

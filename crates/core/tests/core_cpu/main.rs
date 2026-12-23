@@ -80,6 +80,7 @@ mod ngram_hashing;
 mod ngram_hot_budget;
 mod overtake;
 mod pages_only_link;
+mod pointing_by_size;
 mod prefill_sequence;
 mod prefix_reuse;
 mod prompt_checkpoint;

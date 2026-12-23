@@ -593,7 +593,11 @@ pub struct Question {
     ///
     /// Absent, a `point` is `head` on a load calibrated for it and `chain`
     /// otherwise, and a `box` is [`BOX_DEFAULT_METHOD`]; every point and box
-    /// answer says which ran. A head `point` is read off the **head set**
+    /// answer says which ran. Where a file's heads answer from a size
+    /// (GitHub #1011: Qwen4-35B-A3B's, from 4,096 or 6,400 image cells up to
+    /// 16,384, `model.point_head_cells`), an image outside it is the chain's,
+    /// and `head` asked by name over it is refused
+    /// (`image_outside_head_size`). A head `point` is read off the **head set**
     /// where the load has one — the object's centre, with its extent — and
     /// off the pointing head alone where it has only that. A head `box` needs
     /// the head set, and is refused without one rather than answered by the
@@ -945,6 +949,17 @@ pub struct LoadMethods {
     pub box_methods: &'static str,
     /// How a `box` with no `method` is answered.
     pub box_default: &'static str,
+    /// The image size a `point` is read off the heads from, in image cells
+    /// (GitHub #1011), and `None` where the heads answer every image or
+    /// none.
+    pub point_cells: Option<u32>,
+    /// The largest image they read it on, in image cells, `None` where no
+    /// size bounds it.
+    pub point_largest_cells: Option<u32>,
+    /// The same two for a head `box`.
+    pub box_cells: Option<u32>,
+    /// See [`LoadMethods::box_cells`].
+    pub box_largest_cells: Option<u32>,
     /// The sentence the event says it with.
     pub summary: &'static str,
 }
@@ -959,36 +974,72 @@ pub fn locate_summary(calibration: Option<ignis_core::locate::LocateCalibration>
 }
 
 /// [`LoadMethods`] for a load with `calibration`, with or without vision.
+///
+/// GitHub #1011: a calibration whose heads answer from a size (Qwen4-35B-A3B's)
+/// names it, and its largest image, in image cells; one whose `box` is not
+/// served from the heads (no head set, or a box that missed its floors)
+/// answers a `box` with the chain alone.
 pub fn load_methods(calibration: Option<ignis_core::pointing::Calibration>, vision: bool) -> LoadMethods {
     let set = calibration.is_some_and(|calibration| calibration.set.is_some());
-    let box_default = match set {
-        true => BOX_DEFAULT_METHOD.label(),
-        false => SpatialMethod::Chain.label(),
+    let point_served = calibration.and_then(|calibration| calibration.point_served);
+    let box_served = calibration.filter(|_| set).and_then(|calibration| calibration.box_served);
+    let box_default = match box_served.is_some_and(|served| served.default_cells.is_some()) {
+        true => SpatialMethod::Head.label(),
+        false => BOX_DEFAULT_METHOD.label(),
+    };
+    // A size of 0 is every image: the 27B's, which names none.
+    let from = |served: ignis_core::pointing::Served| served.default_cells.unwrap_or(served.named_cells);
+    let point_cells = point_served.map(from).filter(|&cells| cells > 0);
+    let box_cells = box_served.map(from).filter(|&cells| cells > 0);
+    let sized = LoadMethods {
+        point: "chain",
+        box_methods: "chain",
+        box_default,
+        point_cells,
+        point_largest_cells: point_served.and_then(|served| served.largest_cells),
+        box_cells,
+        box_largest_cells: box_served.and_then(|served| served.largest_cells),
+        summary: "",
     };
     match (vision, calibration, set) {
         (false, _, _) => LoadMethods {
             point: "none",
             box_methods: "none",
             box_default: "none",
+            point_cells: None,
+            point_largest_cells: None,
+            box_cells: None,
+            box_largest_cells: None,
             summary: "loaded without --vision-enabled: `point` and `box` have no image to answer on",
+        },
+        (true, Some(_), true) if point_cells.is_some() || sized.point_largest_cells.is_some() => LoadMethods {
+            point: "head_set",
+            box_methods: match box_served {
+                Some(_) => "chain,head",
+                None => "chain",
+            },
+            summary: match box_served {
+                Some(_) => "`point` and `box` answer in one pass off the calibrated head set, anchored on the pointing head, on an image from `point_cells` and `box_cells` up to their largest image cells, and by the digit chain on any other",
+                None => "`point` answers in one pass off the calibrated head set, anchored on the pointing head, on an image from `point_cells` up to `point_largest_cells` image cells, and by the digit chain on any other; `box` answers with the digit chain",
+            },
+            ..sized
         },
         (true, Some(_), true) => LoadMethods {
             point: "head_set",
             box_methods: "chain,head",
-            box_default,
             summary: "`point` answers in one pass off the calibrated head set, anchored on the pointing head; `box` accepts `head`",
+            ..sized
         },
         (true, Some(_), false) => LoadMethods {
             point: "head",
-            box_methods: "chain",
-            box_default,
+            box_default: SpatialMethod::Chain.label(),
             summary: "`point` answers in one pass off the calibrated pointing head; no head set, so `box` answers with the chain",
+            ..sized
         },
         (true, None, _) => LoadMethods {
-            point: "chain",
-            box_methods: "chain",
-            box_default,
+            box_default: SpatialMethod::Chain.label(),
             summary: "no calibrated pointing head for this artifact: `point` and `box` answer with the digit chain",
+            ..sized
         },
     }
 }
@@ -1013,6 +1064,10 @@ pub fn log_load_heads(model: &crate::ActiveModel) {
         box_default = methods.box_default,
         head = model.calibration.map(|calibration| calibration.head.to_string()),
         set_heads = model.calibration.and_then(|calibration| calibration.set).map(|set| set.heads.len()),
+        point_cells = methods.point_cells,
+        point_largest_cells = methods.point_largest_cells,
+        box_cells = methods.box_cells,
+        box_largest_cells = methods.box_largest_cells,
         artifact = %engine.artifact(),
         "{}",
         methods.summary
@@ -1470,18 +1525,17 @@ fn prepare_one(
     }
     let head = head_reading(id, question, pointing)?;
     let primitive = question.kind.primitive().label();
+    // GitHub #1011: a question with no `method` whose heads answer from a
+    // size may still be the chain's, which reads the option: it is refused
+    // once its image says the heads answer it ([`head_size`]).
+    let deferred = question.method.is_none()
+        && head.and_then(|calibration| served_for(calibration, question.kind)).is_some_and(has_size);
     // GitHub #1001: the heads read no "no value". Asked of a head point or
     // box on the question, the option is refused; the request's and the
     // server's pass it by, as they pass a `locate`.
     let setting = match (head, setting) {
-        (Some(_), Undetermined::Hidden | Undetermined::Answer) if question.undetermined.is_some() => {
-            return Err(Refusal::new(
-                "undetermined_unsupported",
-                format!(
-                    "question {id:?} is a {primitive} the attention heads answer, which read no \"no value\", so {:?} cannot be honoured; ask it with \"method\": \"chain\", or with \"undetermined\": \"off\"",
-                    setting.as_str()
-                ),
-            ));
+        (Some(_), Undetermined::Hidden | Undetermined::Answer) if question.undetermined.is_some() && !deferred => {
+            return Err(heads_read_no_value(id, primitive, setting));
         }
         (Some(_), _) => Undetermined::Off,
         (None, setting) => setting,
@@ -1724,16 +1778,26 @@ fn prepare_locate(id: &str, question: &Question) -> Result<PreparedQuestion, Ref
 /// `head` is refused on a load that cannot answer it — a `point` needs a
 /// pointing head, a `box` a head set — rather than silently served by the
 /// chain the caller explicitly did not ask for.
+///
+/// GitHub #1011: what a calibration serves is its own to say. A reading it
+/// does not serve from the heads (`point_served`, `box_served`: no
+/// Qwen4-35B-A3B file serves a box) is refused by name as on a load with no
+/// calibration for it, and one it serves by name alone is the chain's by
+/// default. A reading served from a size is answered here as the heads',
+/// and [`head_size`] gives it to the chain, or refuses it, once its image's
+/// cells are known.
 fn head_reading(
     id: &str,
     question: &Question,
     pointing: Option<ignis_core::pointing::Calibration>,
 ) -> Result<Option<ignis_core::pointing::Calibration>, Refusal> {
-    let with_set = pointing.filter(|calibration| calibration.set.is_some());
+    let point = pointing.filter(|calibration| calibration.point_served.is_some());
+    let with_set = pointing.filter(|calibration| calibration.set.is_some() && calibration.box_served.is_some());
+    let by_default = |served: Option<ignis_core::pointing::Served>| served.is_some_and(|served| served.default_cells.is_some());
     let Some(method) = question.method.as_deref() else {
         return Ok(match question.kind {
-            QuestionKind::Point => pointing,
-            QuestionKind::Box => with_set.filter(|_| BOX_DEFAULT_METHOD == SpatialMethod::Head),
+            QuestionKind::Point => point.filter(|calibration| by_default(calibration.point_served)),
+            QuestionKind::Box => with_set.filter(|calibration| by_default(calibration.box_served)),
             _ => None,
         });
     };
@@ -1752,11 +1816,11 @@ fn head_reading(
             Refusal::new(
                 "pointing_head_unavailable",
                 format!(
-                    "question {id:?} asks for a box with `\"method\": \"head\"`, and the loaded artifact has no calibrated head set to read a box off; ask for \"chain\", or omit `method` to be answered by the chain"
+                    "question {id:?} asks for a box with `\"method\": \"head\"`, and the loaded artifact has no calibrated head set to read a box off, or none whose box was admitted; ask for \"chain\", or omit `method` to be answered by the chain"
                 ),
             )
         }),
-        "head" => pointing.map(Some).ok_or_else(|| {
+        "head" => point.map(Some).ok_or_else(|| {
             Refusal::new(
                 "pointing_head_unavailable",
                 format!(
@@ -1771,6 +1835,96 @@ fn head_reading(
             ),
         )),
     }
+}
+
+/// The undetermined option asked of a question the heads answer (GitHub
+/// #1001): they read no "no value".
+fn heads_read_no_value(id: &str, primitive: &str, setting: Undetermined) -> Refusal {
+    Refusal::new(
+        "undetermined_unsupported",
+        format!(
+            "question {id:?} is a {primitive} the attention heads answer, which read no \"no value\", so {:?} cannot be honoured; ask it with \"method\": \"chain\", or with \"undetermined\": \"off\"",
+            setting.as_str()
+        ),
+    )
+}
+
+/// The images `calibration` reads a `kind` off its heads on (GitHub #1011).
+fn served_for(calibration: ignis_core::pointing::Calibration, kind: QuestionKind) -> Option<ignis_core::pointing::Served> {
+    match kind {
+        QuestionKind::Box => calibration.box_served,
+        _ => calibration.point_served,
+    }
+}
+
+/// Whether an image's size decides a reading at all (GitHub #1011): not
+/// where the heads answer every image (the 27B's `point`).
+fn has_size(served: ignis_core::pointing::Served) -> bool {
+    served.default_cells != Some(0) || served.named_cells != 0 || served.largest_cells.is_some()
+}
+
+/// A count of image cells as the guide writes one: `6,400`.
+fn cells_text(cells: u32) -> String {
+    let digits = cells.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+/// GitHub #1011: whether a head question over an image of `cells` image
+/// cells is read off the heads (`Ok(true)`) or, asked with no `method`, by
+/// the digit chain (`Ok(false)`) — the image under the size the loaded
+/// file's heads answer from (its calibrated size, or `model.point_head_cells`
+/// / `model.box_head_cells`), or past the largest image they were measured
+/// on. Asked of the heads by name, such an image is refused before any
+/// prefill (`image_outside_head_size`), naming both; and a question with no
+/// `method` the heads do answer is refused the undetermined option it asked
+/// for itself, as [`prepare`] refuses it where no size decides.
+fn head_size(
+    id: &str,
+    asked: &Question,
+    question: &PreparedQuestion,
+    calibration: ignis_core::pointing::Calibration,
+    cells: usize,
+) -> Result<bool, Refusal> {
+    let Some(served) = served_for(calibration, question.kind) else {
+        return Ok(true);
+    };
+    let named = asked.method.is_some();
+    let cells = u32::try_from(cells).unwrap_or(u32::MAX);
+    let primitive = question.kind.primitive().label();
+    if served.answers(cells, named) {
+        let own = asked.undetermined.as_deref().map(|text| parse_undetermined(text, &format!("question {id:?}"))).transpose()?;
+        return match own {
+            Some(setting @ (Undetermined::Hidden | Undetermined::Answer)) if !named && has_size(served) => {
+                Err(heads_read_no_value(id, primitive, setting))
+            }
+            _ => Ok(true),
+        };
+    }
+    if !named {
+        return Ok(false);
+    }
+    let field = match question.kind {
+        QuestionKind::Box => "model.box_head_cells",
+        _ => "model.point_head_cells",
+    };
+    let range = match served.largest_cells {
+        Some(largest) => format!("from {} up to {} image cells", cells_text(served.named_cells), cells_text(largest)),
+        None => format!("from {} image cells", cells_text(served.named_cells)),
+    };
+    Err(Refusal::new(
+        "image_outside_head_size",
+        format!(
+            "question {id:?} asks for a {primitive} with `\"method\": \"head\"` over an image of {} image cells, and the loaded artifact's heads answer a {primitive} on an image {range} (its head size, `{field}`); send an image of that size, ask for \"chain\", or omit `method` to be answered by the chain",
+            cells_text(cells)
+        ),
+    ))
 }
 
 /// Validate and plan a `scalar` question (GitHub #255, spec 10).
@@ -2631,7 +2785,10 @@ pub fn head_answer_for(
             ),
         )
     };
-    let Some(reading) = ignis_core::pointing::read_head_map(scores, grid.0, grid.1) else {
+    // GitHub #1011: past 2,051 keys Qwen4-35B-A3B's readout gives a key its
+    // attention did not read `-inf`, which its calibration reads as no mass.
+    let unread = question.head.map_or(ignis_core::pointing::UnreadKeys::Refused, |calibration| calibration.unread);
+    let Some(reading) = ignis_core::pointing::read_head_map_with(scores, grid.0, grid.1, unread) else {
         return malformed();
     };
     let (width, height) = pixels;
@@ -2649,8 +2806,8 @@ pub fn head_answer_for(
     );
     let anchored = match (set, asked_set) {
         ((Some(argmax), Some(peak), Some(around)), true) => {
-            match ignis_core::pointing::read_anchored(
-                scores, argmax, peak, around, grid.0, grid.1, width, height,
+            match ignis_core::pointing::read_anchored_with(
+                scores, argmax, peak, around, grid.0, grid.1, width, height, unread,
             ) {
                 Some(anchored) => Some(anchored),
                 None => return malformed(),
@@ -3093,7 +3250,7 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
         (status = 200, description = "One answer per question, under the ids the caller chose.", body = DecideResponse),
         (status = 400, description = "The loaded model serves no `/v1/decide` (`model_unsupported`), naming it: a model with no readouts. Every text model has them: the 27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next.", body = crate::api::ApiError),
         (status = 401, description = "The server was started with `--server-api-key` and the request carried no matching bearer token.", body = crate::api::ApiError),
-        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate`, or `hidden` or `answer` on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `point` or `box` asked of the heads by name or on a `locate` by the vote where the loaded artifact's calibration does not admit its heads after a reasoning (`heads_uncalibrated_after_reasoning`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
+        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set or none admitted), or `head` asked of a `point` or `box` over an image outside the size the loaded file's heads answer from, in image cells (`image_outside_head_size`), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate`, or `hidden` or `answer` on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `point` or `box` asked of the heads by name or on a `locate` by the vote where the loaded artifact's calibration does not admit its heads after a reasoning (`heads_uncalibrated_after_reasoning`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
             body = crate::api::ApiError),
         (status = 409, description = "The model that would serve the decision is the image model: the one loaded, with no `model` naming a text model to switch to, or the one `model` names (`model_kind_mismatch`).", body = crate::api::ApiError),
         (status = 503, description = "The engine is at capacity and the request was not admitted; or a model switch is under way (`model_switching`, with `Retry-After`); or the model was unloaded, while idle or on request, and loading it again failed (`model_load_failed`); or the server began to stop while the request waited for a switch or a load (`server_stopping`, with `Retry-After`).", body = crate::api::ApiError),
@@ -3393,6 +3550,9 @@ async fn serve(
     // its prompt up to the end of the state, so they claim the fan-out's head,
     // which covers every one of those ends, and their run ends are its keys.
     let mut systems = std::collections::BTreeSet::new();
+    // GitHub #1011: the questions the size of their image gave to the chain,
+    // each prepared as the chain's, put in place once every one is rendered.
+    let mut to_the_chain: Vec<(usize, PreparedQuestion)> = Vec::new();
     for (slot, question) in prepared.iter().enumerate() {
         match (locate, &evidence, resolved_kinds[slot], question.locate) {
             (Some(calibration), Evidence::Json(state), Some((kind, compression)), Some(ask)) => match ask.method {
@@ -3426,10 +3586,28 @@ async fn serve(
                 // which covers every end.
                 let first_of_kind = systems.insert(question.prompt_kind().system_text(question.digits));
                 let part_ends = first_of_kind && matches!(evidence, Evidence::Parts(_));
-                main.push((slot, render(server, &evidence, question, model.clone(), part_ends).await?));
+                let mut ready = render(server, &evidence, question, model.clone(), part_ends).await?;
+                // GitHub #1011: a file's heads answer from a size, counted in
+                // the cells of the image as prepared, which only the render
+                // knows. A question its image gives to the chain is the
+                // chain's question, prepared as on a load with no heads — its
+                // undetermined option included — and rendered as one.
+                if let (Some(calibration), Some((rows, cols))) = (question.head, ready.grid) {
+                    let (id, asked) = &request.questions.entries()[slot];
+                    if !head_size(id, asked, question, calibration, rows * cols)? {
+                        let chain = prepare_one(id, asked, &server.active().alphabet, &encode, None, &undetermined)?;
+                        let chain = PreparedQuestion { temperature, reasoning: question.reasoning, ..chain };
+                        ready = render(server, &evidence, &chain, model.clone(), part_ends).await?;
+                        to_the_chain.push((slot, chain));
+                    }
+                }
+                main.push((slot, ready));
                 plans.push(None);
             }
         }
+    }
+    for (slot, chain) in to_the_chain {
+        prepared[slot] = chain;
     }
     let asked_questions = prepared.len();
     main.extend(baselines.into_iter().enumerate().map(|(b, baseline)| (asked_questions + b, baseline.ready)));

@@ -554,6 +554,12 @@ pub struct Config {
     /// thousandths (`--model-decision-temperature`, GitHub #1004): 1,000 is
     /// the model's own.
     pub decision_temperature_milli: u32,
+    /// The image size `/v1/decide` reads a `point` off the attention heads
+    /// from, in image cells (`--model-point-head-cells`, GitHub #1011):
+    /// `None` keeps the loaded file's calibrated size.
+    pub point_head_cells: Option<u32>,
+    /// The same for a head `box` (`--model-box-head-cells`, GitHub #1011).
+    pub box_head_cells: Option<u32>,
     /// The maximum per-sequence context, in tokens (the largest prompt +
     /// generation budget a single request may reserve).
     pub max_context: u32,
@@ -1742,6 +1748,8 @@ fn derive(
         overtake_share_percent: s.model.overtake_share,
         overtake_max_passes: s.model.overtake_max_passes,
         decision_temperature_milli: s.model.decision_temperature,
+        point_head_cells: s.model.point_head_cells,
+        box_head_cells: s.model.box_head_cells,
         max_context: s.model.max_context,
         default_max_tokens: s.model.default_max_tokens,
         kv_format: s.model.kv_format,

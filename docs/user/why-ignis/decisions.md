@@ -77,6 +77,7 @@ cutting ahead of them. The request and response are in [Decisions](../api/decide
 | `locate` on logs of 100K, 200K and about 1M tokens: 21 of 23 (91.3%) against a floor of 85% registered in advance; median 2.6 s, p90 6.2 s | one cluster capture | [Zero-decode locate, very long logs and prose](../../findings/2026-09-28-zero-decode-locate-very-long-logs-and-prose.md) |
 | `locate` on prose: 88.0% overall, but 7 of 12 (58.3%) at 1M tokens, which failed its per-group floor | same | same |
 | On Qwen4-35B-A3B, from 0.12.2: 128 (trellis file) and 130 (NVFP4 file) of the 144 authored decisions right against the 27B's 139, the mass above 0.9995 on 142 and 136 of them, 33 to 42 ms a decision, 27 of 27 numbers read | served endpoint, RTX 5090, both files | [Qwen4-35B-A3B answers `/v1/decide`](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md) |
+| On Qwen4-35B-A3B, from 0.12.2: a `point` from the heads inside 230 to 237 of 240 fresh buttons and 237 to 240 of 240 rectangles at every size its files serve, 2,560 px (trellis file) and 2,048 px (NVFP4 file) to 4,096 px, against the digit chain's 209 to 221 buttons on the same scenes | served files, RTX 5090, the heads read as a served readout reads them | [Qwen4-35B-A3B's pointing heads by image size](../../findings/2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md) |
 | Answers at 0.9 or more and wrong, read under `hidden`: Qwen4-35B-A3B 8 of 121 (NVFP4 file) and 10 of 130 (trellis file), 2 of 75 and 2 of 103 at a temperature of 2.5; the 27B none of 106, and none of 118 at 0.75; the options' order turns 17 to 33 of Qwen4-35B-A3B's 144 answers and 2 to 7 of the 27B's | 144 authored decisions, served endpoint with its defaults, RTX 5090 | [What each model's confidence is worth](../../findings/2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md) |
 
 :::caution[What these numbers are not]
@@ -119,7 +120,9 @@ the stronger evidence.
 - The wire shape is a third party's, and the [Decisions](../api/decide.md) page
   says so.
 - The 27B answers every question. Qwen4-35B-A3B and Flash-Next answer, from
-  0.12.2, all but `locate` and a `point` or `box` read off the attention heads
+  0.12.2, all but `locate` and a `box` read off the attention heads, and on
+  Flash-Next a `point` read off them; Qwen4-35B-A3B's heads answer a `point`
+  on an image of at least its file's size
   ([which models answer](../api/decide.md#which-models-answer)).
 
 ## Read more
