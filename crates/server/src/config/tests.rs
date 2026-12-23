@@ -710,6 +710,29 @@ fn the_decision_temperature_is_1_by_default_each_models_own_and_refused_out_of_i
 }
 
 #[test]
+fn the_head_sizes_are_unset_by_default_each_models_own_and_counted_in_image_cells() {
+    // GitHub #1011: unset, the loaded file's calibration says.
+    let unset = config(&[]);
+    assert_eq!((unset.point_head_cells, unset.box_head_cells), (None, None));
+    let set = config(&["--model-point-head-cells", "4096", "--model-box-head-cells", "9216"]);
+    assert_eq!((set.point_head_cells, set.box_head_cells), (Some(4_096), Some(9_216)));
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_POINT_HEAD_CELLS", "6400")])).expect("resolve"));
+    assert_eq!(env.point_head_cells, Some(6_400));
+    let files = MemFiles::with(&[("c.yaml", "model:
+  qwen435ba3b:
+    point_head_cells: 2304
+")]);
+    let file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
+    assert_eq!(file.point_head_cells, None, "the general value");
+    assert_eq!(file.for_family(ModelFamily::Qwen4_35bA3b).unwrap().point_head_cells, Some(2_304), "Qwen4-35B-A3B's own");
+    assert_eq!(file.for_family(ModelFamily::Qwen38_27b).unwrap().point_head_cells, None, "the 27B's untouched");
+    for bad in ["0", "-1", "many", "2.5"] {
+        let err = refused(&["--model-point-head-cells", bad]);
+        assert!(err.contains("--model-point-head-cells") && err.contains(bad), "{bad}: {err}");
+    }
+}
+
+#[test]
 fn an_unaligned_prefill_chunk_is_a_usage_error() {
     // The alignment rule is the reference's own; an unaligned width is
     // rejected before any loader work, not at the first long prompt.

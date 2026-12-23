@@ -272,6 +272,16 @@ impl ActiveModel {
         self
     }
 
+    /// Move the sizes this load's heads answer a `point` and a `box` from
+    /// (GitHub #1011): the load's `model.point_head_cells` and
+    /// `model.box_head_cells`, in image cells, each in place of its
+    /// calibrated size where set ([`ignis_core::pointing::Calibration::with_head_cells`]).
+    /// On a load with no calibration they do nothing.
+    pub fn with_head_cells(mut self, point: Option<u32>, boxed: Option<u32>) -> Self {
+        self.calibration = self.calibration.map(|calibration| calibration.with_head_cells(point, boxed));
+        self
+    }
+
     /// Acquire image parts with `acquirer` (a `--vision-enabled` load, GitHub #179).
     pub fn with_media(mut self, acquirer: Arc<MediaAcquirer>) -> Self {
         self.media = Some(acquirer);

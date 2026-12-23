@@ -951,6 +951,19 @@ tool's `strict`, send that tool `strict: false`; where it is `tools`, the
 server runs with `--model-tool-arguments held`: set it to `as-sent`
 ([Holding every tool](api/structured-output.md#holding-every-tool)).
 
+### `422 image_outside_head_size` on a `point` asked with `"method": "head"`
+
+From 0.12.2. The loaded file's attention heads answer a `point` from a size,
+in image cells, and the image is under it or past the largest image they were
+measured on; the message names both. On Qwen4-35B-A3B the heads answer from
+6,400 cells (a 2,560 px square) on its trellis file and 4,096 (2,048 px) on
+its NVFP4 file, up to 16,384. Send the image at a larger size, ask for
+`"method": "chain"`, or leave `method` out: on an image the heads do not
+answer, the digit chain does. The Playground's Decide tab shrinks an image to
+1,568 px on its longest side, under every Qwen4-35B-A3B file's size, so there
+a `point` is the chain's
+([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).
+
 ### WARN `ignis.structured.vocabulary_unreadable`
 
 "the tokenizer's vocabulary cannot be read as bytes: structured output is

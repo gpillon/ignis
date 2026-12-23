@@ -296,6 +296,7 @@ measured crates/server/tests/mtp_serving_gpu.rs                  111s
 measured crates/server/tests/openai_http_gpu.rs                  63s
 measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
 measured crates/server/tests/qwen4_decide_gpu.rs                 135s
+measured crates/server/tests/qwen4_decide_heads_gpu.rs           2011s
 measured crates/server/tests/qwen4_held_tools_gpu.rs             93s
 measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
 measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
@@ -536,6 +537,7 @@ full crates/server/tests/qwen4_acceptance_gpu.rs fn qwen4 bench
 exempt crates/server/tests/qwen4_attention_head_locate_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 exempt crates/server/tests/qwen4_attention_head_point_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 quick crates/server/tests/qwen4_decide_gpu.rs decide qwen4 fn
+full crates/server/tests/qwen4_decide_heads_gpu.rs decide qwen4 vision
 quick crates/server/tests/qwen4_held_tools_gpu.rs sampling serving qwen4 fn
 quick crates/server/tests/qwen4_int8_plan_gpu.rs qwen4 load fn
 quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe

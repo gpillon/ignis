@@ -53,6 +53,15 @@ becomes a record, anything else text. Loading a file into an empty decision
 adds a `locate` question for it. An image can carry words beside it; a point
 or a box answers in the pixels of the first image.
 
+The tab sends an image at most 1,568 px on its longest side, so at most
+2,401 image cells. From 0.12.2 Qwen4-35B-A3B's attention heads answer a
+`point` from 4,096 or 6,400 cells, by file
+([pointing from the heads](../api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)):
+on that model the image example's point and box, and every point the tab
+sends, are answered by the digit chain, and a point asked with method head is
+refused `image_outside_head_size`. Its heads answer through the route, on a
+larger image. On the 27B the example's point is the heads', as before.
+
 ## The questions
 
 Each card is one question: its **type**, what the model should decide, the

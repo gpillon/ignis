@@ -368,6 +368,30 @@ Both are recorded under their own content hash with their own served size
 (`tools/pointing-scenes/pointing-heads-qwen4-c05fa615.json`,
 `pointing-heads-qwen4-6aa9216c.json`, written by `calibrate.py record`).
 
+### Held through the route on scenes no study read (GitHub #1011)
+
+Once #1011 served the `point`, its GPU test
+(`crates/server/tests/qwen4_decide_heads_gpu.rs`) asked new scenes, seeds
+202612231101 to 202612231106, registered with the bars in the test before
+its run, through `/v1/decide` on the two served files, with #1020's served
+readout: at one size above each standard file's served size, a `point` with
+no `method` beside the same `point` by the chain under `"undetermined":
+"off"`, the prompt the chain was read on here; at one size below, a `point`
+with no `method`. The bars are this study's floors and rule. 2026-12-23, RTX
+5090, the card held by the test alone:
+
+| file, size | set | n | point: heads / chain (floor) | held by: floor / chain |
+|---|---|---|---|---|
+| trellis, 3,072 px | buttons | 240 | 231 / 209 (230) | +1 / +22 |
+| | rectangles | 240 | 239 / 233 (216) | +23 / +6 |
+| NVFP4, 2,560 px | buttons | 240 | 237 / 219 (230) | +7 / +18 |
+| | rectangles | 240 | 240 / 236 (216) | +24 / +4 |
+
+Both pass. Below the served size every answer named the chain (trellis
+2,048 px, 56 of 60 buttons inside; NVFP4 1,536 px, 54 of 60), and the heads
+asked by name there were refused. The trellis file's buttons cleared their
+floor by one scene again, as at 3,072 and 4,096 px above.
+
 ## Finding
 
 Observed, against the bars written before the run:

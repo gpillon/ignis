@@ -80,6 +80,10 @@
 # IGNIS_QWEN4_TEXTS ?= /path/to/fixtures/qwen4-taps
 # IGNIS_QWEN4_DFLASH2_REFERENCE ?= /path/to/fixtures/qwen4-dflash2/fp64-oracle.json
 # IGNIS_QWEN4_TRACES ?= /path/to/fixtures/qwen4-routing-traces
+# Qwen4-35B-A3B's fresh pointing scenes (#1011): the directory holding the
+# sets crates/server/tests/qwen4_decide_heads_gpu.rs names, each made by
+# tools/pointing-scenes/scenes.py or rectangles.py with the seed it names.
+# IGNIS_QWEN4_POINT_SCENES ?= /path/to/fixtures/qwen4-point-scenes
 # IGNIS_SPEECH_STUDY ?= /path/to/fixtures/speech-study
 # The reference engine's checkout (ninfer, at the commit kernel/vendor pins):
 # the vendoring tool's source check, the converters' comparisons and the

@@ -1042,6 +1042,27 @@ fn a_load_says_how_point_and_box_will_be_answered() {
     for calibration in [Some(served), Some(head_only), None] {
         assert_eq!(said(calibration, false), ("none", "none", "none"), "no vision, no image to answer on");
     }
+    // The 27B's heads answer every image: the load names no size.
+    let m = load_methods(Some(served), true);
+    assert_eq!((m.point_cells, m.point_largest_cells, m.box_cells), (None, None, None));
+}
+
+/// GitHub #1011: a Qwen4-35B-A3B file's load says its heads answer a `point`
+/// from its size to the largest image measured, in image cells, and that a
+/// `box` is the chain's; its box field set, the box's size too.
+#[test]
+fn a_qwen4_load_names_the_size_its_heads_answer_from() {
+    use ignis_server::decide::load_methods;
+    let trellis = ignis_core::pointing::calibrated_artifacts()
+        .filter_map(ignis_core::pointing::calibration)
+        .find(|calibration| calibration.unread == ignis_core::pointing::UnreadKeys::NoMass)
+        .expect("a Qwen4-35B-A3B file is calibrated");
+    let m = load_methods(Some(trellis), true);
+    assert_eq!((m.point, m.box_methods, m.box_default), ("head_set", "chain", "chain"));
+    assert_eq!((m.point_cells, m.point_largest_cells, m.box_cells), (trellis.point_served.and_then(|s| s.default_cells), Some(16_384), None));
+    assert!(m.summary.contains("image cells") && m.summary.contains("digit chain"), "{}", m.summary);
+    let boxed = load_methods(Some(trellis.with_head_cells(None, Some(9_216))), true);
+    assert_eq!((boxed.box_methods, boxed.box_default, boxed.box_cells), ("chain,head", "head", Some(9_216)));
 }
 
 // ── the scalar (GitHub #255, spec 10) ────────────────────────────────────
