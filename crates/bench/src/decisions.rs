@@ -549,7 +549,10 @@ impl Record {
         match (&self.set, &self.twin) {
             (Set::Authored, _) => Row::Authored,
             (Set::Entailment, _) => Row::Entailment,
-            (_, twin) => Row::Twins(twin.as_ref().map_or(Part::Readout, |t| t.part)),
+            (Set::Twins, twin) => Row::Twins(twin.as_ref().map_or(Part::Readout, |t| t.part)),
+            // GitHub #1021: those two sets keep records of their own
+            // (`probes`), so no grid record is of them.
+            (Set::Pointing | Set::Locate, _) => unreachable!("a grid record is of one of the grid's sets: {:?}", self.set),
         }
     }
 
@@ -1273,7 +1276,7 @@ fn run_probes(ep: &HttpEndpoint, opts: &Options, scenes: &[Scene], cases: &[Loca
     if let Some(first) = scenes.first() {
         warm(probes::point_body(first, PointAsk::Chain));
     } else if let Some(first) = cases.first() {
-        warm(probes::locate_body(first, None));
+        warm(probes::locate_body(first, probes::asks(&first.family)[0]));
     }
     let mut first_of_size: Vec<u32> = Vec::new();
     for scene in scenes {
@@ -1301,19 +1304,20 @@ fn run_probes(ep: &HttpEndpoint, opts: &Options, scenes: &[Scene], cases: &[Loca
     }
     for case in cases {
         eprintln!("decisions: locate {}", case.id);
-        for &compression in probes::variants(&case.family) {
-            match post(ep, probes::locate_body(case, compression)) {
+        for &ask in probes::asks(&case.family) {
+            match post(ep, probes::locate_body(case, ask)) {
                 Ok((ms, status, answer)) => {
                     let outcome = probes::classify_locate(case, status, &answer);
                     if let LocateOutcome::Void { message } = &outcome {
-                        report.voids.push(format!("locate {} {}: {message}", case.id, compression.unwrap_or("default")));
+                        report.voids.push(format!("locate {} {}: {message}", case.id, probes::asked_label(ask.kind, ask.compression)));
                     }
                     report.locate_records.push(LocateRecord {
                         id: case.id.clone(),
                         family: case.family.clone(),
                         segments: case.segments,
                         absent: case.absent,
-                        asked_compression: compression.map(str::to_string),
+                        asked_kind: ask.kind.map(str::to_string),
+                        asked_compression: ask.compression.map(str::to_string),
                         ms,
                         outcome,
                     });
@@ -1515,17 +1519,17 @@ fn render_locate(report: &Report, out: &mut String) {
         return;
     }
     out.push_str(
-        "\n== locate questions: a present question is right when it names the target segment, an absent one when it names nothing; `asked` is the compression written on the request (default = the server's)\n",
+        "\n== locate questions: a present question is right when it names the target segment, an absent one when it names nothing; `asked` is the kind and compression written on the request (auto = no kind, `auto` resolves it; default = the server's compression); `answered by` the kind, method and compression each answer names\n",
     );
-    out.push_str("kind     segments  asked      answered by (method/compression)  present right  found present  absent right  found absent  no found  refused  ms\n");
+    out.push_str("set      segments  asked                answered by (kind/method/compression)  present right  found present  absent right  found absent  no found  refused  ms\n");
     for row in &report.locate_rows {
         let answered: Vec<String> = row.answers.iter().map(|(a, n)| format!("{a} x{n}")).collect();
         let refused: Vec<String> = row.refusals.iter().map(|(code, n)| format!("{code} x{n}")).collect();
         out.push_str(&format!(
-            "{:<8} {:>8}  {:<9}  {:<32}  {:>13}  {:>13}  {:>12}  {:>12}  {:>8}  {}{}  {}\n",
+            "{:<8} {:>8}  {:<19}  {:<37}  {:>13}  {:>13}  {:>12}  {:>12}  {:>8}  {}{}  {}\n",
             row.family,
             row.segments,
-            row.asked_compression.as_deref().unwrap_or("default"),
+            probes::asked_label(row.asked_kind.as_deref(), row.asked_compression.as_deref()),
             if answered.is_empty() { "-".to_string() } else { answered.join(", ") },
             tally(row.present),
             founds(&row.found_present),

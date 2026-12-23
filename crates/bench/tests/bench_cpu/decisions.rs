@@ -38,6 +38,8 @@ struct Fake {
     refuse_locate: Vec<(&'static str, Option<&'static str>, &'static str)>,
     /// A `records` locate answers with no `found`, as the trellis file's fallback does.
     records_no_found: bool,
+    /// A log asked with no `kind` resolves to prose, as `auto` reads a short log.
+    auto_reads_logs_as_prose: bool,
     /// Every `locate` fails with a 500.
     locate_500: bool,
     bodies: Mutex<Vec<String>>,
@@ -168,6 +170,11 @@ fn locate(fake: &Fake, id: &str, question: &Value, state: &Value) -> Response {
         _ => "logs",
     };
     let compression = question["compression"].as_str();
+    // The kind the answer resolves: the one named, or `auto`'s reading.
+    let family = match question["kind"].as_str() {
+        None if family == "logs" && fake.auto_reads_logs_as_prose => "prose",
+        _ => family,
+    };
     if let Some((_, _, code)) = fake.refuse_locate.iter().find(|(f, c, _)| *f == family && (c.is_none() || *c == compression)) {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, code);
     }
@@ -179,7 +186,7 @@ fn locate(fake: &Fake, id: &str, question: &Value, state: &Value) -> Response {
         (false, false) => json!(target),
     };
     let mut answer = json!({
-        "type": "locate", "kind": family.trim_end_matches('s'), "method": "shortlist",
+        "type": "locate", "kind": if family == "logs" { "log" } else { family }, "method": "shortlist",
         "compression": compression.unwrap_or(if family == "logs" { "template_fold" } else { "none" }),
         "segment": segment, "confidence": 0.9, "ranking": [], "pointers": [],
     });
@@ -608,7 +615,7 @@ fn probe_fixtures(name: &str) -> std::path::PathBuf {
     let log = "09:21 INFO a\n09:21 ERROR b\n09:22 INFO c";
     let case = |id: &str, family: &str, absent: bool, segments: usize, instruction: &str, state: Value| {
         let targets: Vec<usize> = if absent { Vec::new() } else { vec![said(instruction, "t").map_or(0, |t| t.parse().unwrap())] };
-        json!({ "id": id, "family": family, "split": "lexical", "absent": absent, "segments": segments, "instruction": instruction, "state": state, "targets": targets })
+        json!({ "id": id, "family": family, "absent": absent, "segments": segments, "instruction": instruction, "state": state, "targets": targets })
     };
     let records = json!([{ "id": 1 }, { "id": 2 }]);
     let cases = json!({ "cases": [
@@ -664,38 +671,50 @@ fn the_scenes_read_by_size_the_method_that_answered_and_the_heads_hits_beside_th
 }
 
 #[test]
-fn the_locate_questions_read_the_method_found_on_the_absent_and_each_refusals_code() {
+fn the_locate_questions_read_the_kind_resolved_the_found_on_the_absent_and_each_refusals_code() {
     let server = FakeServer::start(Fake {
         refuse_locate: vec![("prose", None, "kind_unserved"), ("records", Some("template_fold"), "compression_unsupported")],
         records_no_found: true,
+        auto_reads_logs_as_prose: true,
         ..Fake::default()
     });
     let report = decisions::run(&probe_options(&server, "locate")).unwrap();
     assert_eq!(report.exit_code(), 0, "{:?}", report.voids);
-    let row = |family: &str, compression: Option<&str>| {
-        report.locate_rows.iter().find(|r| r.family == family && r.asked_compression.as_deref() == compression).unwrap_or_else(|| panic!("{family} {compression:?}"))
+    let row = |family: &str, kind: Option<&str>, compression: Option<&str>| {
+        report
+            .locate_rows
+            .iter()
+            .find(|r| r.family == family && r.asked_kind.as_deref() == kind && r.asked_compression.as_deref() == compression)
+            .unwrap_or_else(|| panic!("{family} {kind:?} {compression:?}"))
     };
-    let logs = row("logs", None);
+    let logs = row("logs", Some("log"), None);
     assert_eq!((logs.segments, logs.present, logs.absent), (3, t(1, 1), t(1, 1)));
-    assert_eq!(logs.answers.get("shortlist/template_fold"), Some(&2));
+    assert_eq!(logs.answers.get("log/shortlist/template_fold"), Some(&2));
     assert_eq!((logs.found_present.clone(), logs.found_absent.clone(), logs.no_found), (vec![0.95], vec![0.2], 0));
-    assert_eq!(row("logs", Some("none")).answers.get("shortlist/none"), Some(&2), "the compression asked comes back as served");
+    assert_eq!(row("logs", Some("log"), Some("none")).answers.get("log/shortlist/none"), Some(&2), "the compression asked comes back as served");
+    // Asked with no kind, the short log reads as prose and is refused as prose
+    // is: the row names `auto`, and the refusal is the kind's, not the log's.
+    let auto = row("logs", None, None);
+    assert_eq!((auto.refusals.get("kind_unserved"), auto.present.of), (Some(&2), 0));
     // Records: the target named wrong, no `found` carried; the folded ask refused by its code.
-    let records = row("records", None);
+    let records = row("records", Some("records"), None);
     assert_eq!((records.present, records.absent, records.no_found, records.found_absent.len()), (t(0, 1), t(1, 1), 2, 0));
-    assert_eq!(row("records", Some("template_fold")).refusals.get("compression_unsupported"), Some(&2));
+    assert_eq!(records.answers.get("records/shortlist/none"), Some(&2), "the kind resolved, as the answer names it");
+    assert_eq!(row("records", Some("records"), Some("template_fold")).refusals.get("compression_unsupported"), Some(&2));
+    assert_eq!(row("records", None, None).answers.get("records/shortlist/none"), Some(&2));
     // Prose refused as a kind: a row, not an error.
-    let prose = row("prose", None);
+    let prose = row("prose", Some("prose"), None);
     assert_eq!((prose.refusals.get("kind_unserved"), prose.present.of, prose.failed), (Some(&2), 0, 0));
     assert!(report.voids.is_empty());
     let text = decisions::render(&report);
-    for needle in ["== locate questions", "shortlist/template_fold x2", "kind_unserved x2", "compression_unsupported x2", "0.200", "0.950"] {
+    for needle in ["== locate questions", "log/shortlist/template_fold x2", "auto default", "log none", "kind_unserved x2", "compression_unsupported x2", "0.200", "0.950"] {
         assert!(text.contains(needle), "{needle}:\n{text}");
     }
-    // The compression asked rides on the request, and the default leaves it out.
+    // The kind and the compression asked ride on the request, and `auto` and
+    // the default leave them out.
     let bodies = server.bodies();
-    assert!(bodies.iter().any(|b| b.contains(r#""compression":"none""#)) && bodies.iter().any(|b| b.contains(r#""compression":"template_fold""#)));
-    assert!(bodies.iter().any(|b| b.contains(r#""type":"locate""#) && !b.contains("compression")));
+    assert!(bodies.iter().any(|b| b.contains(r#""kind":"log","compression":"none""#)) && bodies.iter().any(|b| b.contains(r#""compression":"template_fold""#)));
+    assert!(bodies.iter().any(|b| b.contains(r#""type":"locate""#) && !b.contains("compression") && !b.contains(r#""kind""#)));
 }
 
 #[test]
@@ -731,7 +750,6 @@ fn what_the_server_answers_is_read_as_an_outcome_whatever_its_code() {
     let case = probes::LocateCase {
         id: "x".into(),
         family: "logs".into(),
-        split: "lexical".into(),
         absent: true,
         segments: 3,
         instruction: "i".into(),
@@ -791,10 +809,13 @@ fn the_tracked_scenes_and_locate_questions_load_and_straddle_the_served_sizes() 
             other => panic!("{}: a state of {other}", case.id),
         };
         assert_eq!(segments, case.segments, "{}", case.id);
-        for compression in probes::variants(&case.family) {
-            let body: Value = serde_json::from_str(&probes::locate_body(case, *compression)).unwrap();
+        let asks = probes::asks(&case.family);
+        assert_eq!(asks.iter().filter(|ask| ask.kind.is_none()).count(), 1, "{}: one ask by `auto`", case.id);
+        for ask in asks {
+            let body: Value = serde_json::from_str(&probes::locate_body(case, *ask)).unwrap();
             assert_eq!(body["questions"]["q"]["type"], "locate");
-            assert_eq!(body["questions"]["q"].get("compression").and_then(Value::as_str), *compression);
+            assert_eq!(body["questions"]["q"].get("kind").and_then(Value::as_str), ask.kind);
+            assert_eq!(body["questions"]["q"].get("compression").and_then(Value::as_str), ask.compression);
         }
     }
 }

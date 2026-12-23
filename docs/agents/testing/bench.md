@@ -517,16 +517,19 @@ make stop
     written by `python tools/locate-sets/acceptance_set.py --out <that file>`
     (seed 20261223, the study generators' lexical and paraphrase words, a seed
     no study set used, and prose from `fixtures/locate/shortlist.json`): a log
-    at 60, 250 and 1,000 lines, records at 20, 80 and 300, and a 29-line prose,
-    each present and absent. Every question is asked by the server's defaults
-    and by the other compression of its kind (a log read whole,
-    `"compression": "none"`; records folded, `"template_fold"`). The table has
-    one row a kind, length and compression asked: the `method/compression`
-    the answers named, **present** (named the target segment), **found
-    present**, **absent** (named nothing), **found absent** (the `found` of each
-    absent question: 0.5 and over names a segment), `no found` (answers with no
-    `found`, the records' fallback on the trellis file), each refusal's code,
-    and the median time. A kind or compression a file does not serve reads
+    at 60, 250 and 1,000 lines, records at 20, 80 and 300, and prose at one
+    length, 29 lines, each present and absent; `test_acceptance_set.py` holds
+    the committed file to the generator's output. Every question is asked with
+    its `kind` named, under the server's default compression and under the
+    other compression of its kind (a log read whole, `"compression": "none"`;
+    records folded, `"template_fold"`), and once with no `kind`, as `auto`
+    reads it (`asked` then says `auto`). The table has one row a set, length
+    and ask: the `kind/method/compression` the answers named (the kind `auto`
+    resolved, where none was asked), **present** (named the target segment),
+    **found present**, **absent** (named nothing), **found absent** (the
+    `found` of each absent question), `no found` (answers with no `found`, the
+    records' fallback on the trellis file), each refusal's code, and the
+    median time. A kind or compression a file does not serve reads
     `refused <code>`, whatever the code is: the scenario never lists them.
   - *Reading it against the GPU tests.* On the files served at the spec's end:
     a head `point` answers from 6,400 cells on the trellis file and the
@@ -537,12 +540,21 @@ make stop
     rate (231 of 240 buttons at 3,072 px on the trellis file, 237 of 240 at
     2,560 on NVFP4): all three, or two of three where the chain's rate is
     also low; fewer is worth the GPU test's own run. `locate` on a Qwen4 file
-    reads by the shortlist on logs and records at these lengths, `found`
-    present well over the cut and `found` absent under it where the file
-    carries one (the trellis records carry none), prose refused; the 27B
-    serves every kind. A refusal where a kind is served, a method or a
-    compression other than the file's, or an absent question named, is the
-    error the scenario is there to find.
+    reads by the shortlist at these lengths: logs on both standard files
+    (and folded logs alone on the uncensored NVFP4 file), records on the
+    trellis files only (the NVFP4 file's are refused `locate_kind_unserved`,
+    as is prose everywhere). Read `found` against the file's own cut, not
+    0.5: on Qwen4 a cut is 0.003 to 0.03 on logs, so a present question's
+    `found` sits over it and an absent one's under it, and a row's figures
+    near 0.01 are no sign of trouble (the guide's table gives each cut,
+    `docs/user/api/decide.md`, "A `locate` on Qwen4-35B-A3B"); the trellis
+    records carry none and always name a record. On the 27B every kind is
+    served and the cut is 0.5. An `auto` row that resolves a short log to
+    prose, and so reads `refused locate_kind_unserved` on Qwen4, is `auto`'s
+    known reading of a log of a few dozen lines, not an error: the row asked
+    with `"kind": "log"` beside it is the route's. A refusal where a kind is
+    served and named, a method or a compression other than the file's, or an
+    absent question named, is the error the scenario is there to find.
 - **The GPU lock.** The server holds it, as for `bench-overtake`; the bench
   takes none. `make gpu-status` first, one run on the card at a time.
 

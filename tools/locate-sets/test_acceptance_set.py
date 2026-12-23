@@ -1,8 +1,12 @@
-"""The decisions scenario's `locate` set promises what it says (`python tools/locate-sets/test_acceptance_set.py`)."""
+"""The decisions scenario's `locate` set promises what it says, and the committed file is its output (`python tools/locate-sets/test_acceptance_set.py`)."""
 
+import os
 import unittest
 
 import acceptance_set
+
+COMMITTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates", "server", "tests", "fixtures",
+                         "locate", "acceptance.json")
 
 
 class AcceptanceSetTest(unittest.TestCase):
@@ -23,6 +27,11 @@ class AcceptanceSetTest(unittest.TestCase):
             self.assertEqual(n, c["segments"], c["id"])
             self.assertEqual(c["targets"] == [], c["absent"], c["id"])
             self.assertTrue(all(0 <= t < n for t in c["targets"]), c["id"])
+
+    def test_the_committed_file_is_what_the_generator_writes(self):
+        with open(COMMITTED, encoding="utf-8", newline="") as f:
+            committed = f.read()
+        self.assertEqual(committed, acceptance_set.text(), "write it again: acceptance_set.py --out " + COMMITTED)
 
     def test_the_same_seed_writes_the_same_cases(self):
         self.assertEqual(self.cases, acceptance_set.cases())

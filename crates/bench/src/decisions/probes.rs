@@ -25,11 +25,12 @@
 //!
 //! **`locate` questions** (`locate/acceptance.json`, `tools/locate-sets/
 //! acceptance_set.py`): a log at 60, 250 and 1,000 lines, records at 20, 80
-//! and 300, and a 29-line prose, each asked present and absent, by the
-//! server's defaults and by the other compression each kind has (a log read
-//! whole, records folded). A present question is right when the segment named
-//! is the target; an absent one when nothing is named, and the table gives
-//! the `found` each carries.
+//! and 300, and prose at one length, 29 lines, each asked present and absent,
+//! with its `kind` named by the server's default compression and by the other
+//! compression each kind has (a log read whole, records folded), and once with
+//! no `kind`, as `auto` reads it. A present question is right when the
+//! segment named is the target; an absent one when nothing is named, and the
+//! table gives the kind each answer resolved and the `found` each carries.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -38,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::sets::{Expected, Kind};
-use super::{is_right, quoted, read_answer, Tally};
+use super::{is_right, median, quoted, read_answer, Tally};
 
 /// The pointing scenes, under the fixtures directory: one directory a side.
 pub const POINT_DIR: &str = "pointing/acceptance";
@@ -48,13 +49,37 @@ pub const LOCATE_FILE: &str = "locate/acceptance.json";
 pub const QUESTION_ID: &str = "q";
 /// An image cell, in pixels of the image as the server prepares it.
 pub const CELL_PIXELS: u32 = 32;
-/// The compression a kind is asked with beside the server's default; `None` is the default.
-pub fn variants(family: &str) -> &'static [Option<&'static str>] {
+/// How one `locate` is asked: the `kind` and `compression` written on the
+/// request, `None` each where it leaves them out (`auto`, and the server's
+/// default compression).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocateAsk {
+    pub kind: Option<&'static str>,
+    pub compression: Option<&'static str>,
+}
+
+/// How a set's question is asked: its kind named under the server's default
+/// compression and under the other one the kind has, then `auto` once.
+pub fn asks(family: &str) -> &'static [LocateAsk] {
+    const AUTO: LocateAsk = LocateAsk { kind: None, compression: None };
+    const LOGS: [LocateAsk; 3] =
+        [LocateAsk { kind: Some("log"), compression: None }, LocateAsk { kind: Some("log"), compression: Some("none") }, AUTO];
+    const RECORDS: [LocateAsk; 3] = [
+        LocateAsk { kind: Some("records"), compression: None },
+        LocateAsk { kind: Some("records"), compression: Some("template_fold") },
+        AUTO,
+    ];
+    const PROSE: [LocateAsk; 2] = [LocateAsk { kind: Some("prose"), compression: None }, AUTO];
     match family {
-        "logs" => &[None, Some("none")],
-        "records" => &[None, Some("template_fold")],
-        _ => &[None],
+        "logs" => &LOGS,
+        "records" => &RECORDS,
+        _ => &PROSE,
     }
+}
+
+/// How the table writes an ask: `log default`, `records template_fold`, `auto default`.
+pub fn asked_label(kind: Option<&str>, compression: Option<&str>) -> String {
+    format!("{} {}", kind.unwrap_or("auto"), compression.unwrap_or("default"))
 }
 
 // ── pointing ─────────────────────────────────────────────────────────────
@@ -114,8 +139,10 @@ struct SceneManifest {
 struct SceneRow {
     id: String,
     image: String,
-    /// The target's box, under the name the harness gave it.
-    blue_box: [f64; 4],
+    /// The target's box: the red rectangle's here, under the key the
+    /// buttons' harness named for its blue button.
+    #[serde(rename = "blue_box")]
+    target_box: [f64; 4],
     instruction: String,
 }
 
@@ -142,7 +169,7 @@ pub fn scenes(fixtures: &Path) -> Result<Vec<Scene>, String> {
                 side: manifest.side,
                 cells: (manifest.side / CELL_PIXELS) * (manifest.side / CELL_PIXELS),
                 image: crate::ttft::png_data_uri(&bytes),
-                region: row.blue_box,
+                region: row.target_box,
                 instruction: row.instruction,
             });
         }
@@ -252,11 +279,6 @@ pub struct PointRow {
     pub chain_on_same: Tally,
 }
 
-fn median(values: &mut [f64]) -> Option<f64> {
-    values.sort_by(f64::total_cmp);
-    values.get(values.len() / 2).copied()
-}
-
 fn summarize_asks(records: &[&PointRecord]) -> AskSummary {
     let mut summary = AskSummary { asked: records.len(), ..AskSummary::default() };
     let mut ms = Vec::new();
@@ -264,8 +286,7 @@ fn summarize_asks(records: &[&PointRecord]) -> AskSummary {
         match &record.outcome {
             PointOutcome::Answered { method, hit, .. } => {
                 *summary.methods.entry(method.clone()).or_default() += 1;
-                summary.hits.hits += usize::from(*hit);
-                summary.hits.of += 1;
+                summary.hits.add(*hit);
                 ms.push(record.ms);
             }
             PointOutcome::Refused { code } => *summary.refusals.entry(code.clone()).or_default() += 1,
@@ -295,10 +316,8 @@ pub fn point_rows(records: &[PointRecord]) -> Vec<PointRow> {
                 let chain = asked(PointAsk::Chain).into_iter().find(|r| r.scene == default.scene);
                 let Some(PointOutcome::Answered { hit: chain_hit, .. }) = chain.map(|r| &r.outcome) else { continue };
                 if method == "head" {
-                    heads_hits.hits += usize::from(*hit);
-                    heads_hits.of += 1;
-                    chain_on_same.hits += usize::from(*chain_hit);
-                    chain_on_same.of += 1;
+                    heads_hits.add(*hit);
+                    chain_on_same.add(*chain_hit);
                 }
             }
             PointRow {
@@ -324,7 +343,6 @@ pub struct LocateCase {
     pub id: String,
     /// `logs`, `records` or `prose`.
     pub family: String,
-    pub split: String,
     pub absent: bool,
     pub segments: usize,
     pub instruction: String,
@@ -352,11 +370,12 @@ pub fn locate_cases(fixtures: &Path) -> Result<Vec<LocateCase>, String> {
     Ok(file.cases)
 }
 
-/// The `/v1/decide` body that asks `case` with `compression` (`None`: the server's default).
-pub fn locate_body(case: &LocateCase, compression: Option<&str>) -> String {
-    let compression = compression.map_or(String::new(), |c| format!(r#","compression":"{c}""#));
+/// The `/v1/decide` body that asks `case` as `ask` says.
+pub fn locate_body(case: &LocateCase, ask: LocateAsk) -> String {
+    let kind = ask.kind.map_or(String::new(), |k| format!(r#","kind":"{k}""#));
+    let compression = ask.compression.map_or(String::new(), |c| format!(r#","compression":"{c}""#));
     format!(
-        r#"{{"state":{},"questions":{{"{QUESTION_ID}":{{"type":"locate","instructions":{}{compression}}}}}}}"#,
+        r#"{{"state":{},"questions":{{"{QUESTION_ID}":{{"type":"locate","instructions":{}{kind}{compression}}}}}}}"#,
         case.state,
         quoted(&case.instruction),
     )
@@ -423,17 +442,22 @@ pub struct LocateRecord {
     pub family: String,
     pub segments: usize,
     pub absent: bool,
+    /// The kind asked for; `None`: `auto`.
+    #[serde(default)]
+    pub asked_kind: Option<String>,
     /// The compression asked for; `None`: the server's default.
     pub asked_compression: Option<String>,
     pub ms: f64,
     pub outcome: LocateOutcome,
 }
 
-/// One row of the `locate` table: a kind at a length under one compression asked.
+/// One row of the `locate` table: a set's questions at a length, asked one way.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LocateRow {
     pub family: String,
     pub segments: usize,
+    /// The kind asked for; `None`: `auto`.
+    pub asked_kind: Option<String>,
     pub asked_compression: Option<String>,
     /// Present questions named right, of those answered.
     pub present: Tally,
@@ -445,24 +469,28 @@ pub struct LocateRow {
     pub found_absent: Vec<f64>,
     /// Answers that carried no `found`.
     pub no_found: usize,
-    /// Answers by `method/compression` as the answer names them.
+    /// Answers by `kind/method/compression` as the answer names them: the
+    /// kind `auto` resolved, where none was asked.
     pub answers: BTreeMap<String, usize>,
     pub refusals: BTreeMap<String, usize>,
     pub failed: usize,
     pub ms_median: Option<f64>,
 }
 
-/// The `locate` table's rows: by kind, length, then compression asked.
+/// The `locate` table's rows: by set, length, then kind and compression asked.
 pub fn locate_rows(records: &[LocateRecord]) -> Vec<LocateRow> {
-    let mut keys: Vec<(String, usize, Option<String>)> =
-        records.iter().map(|r| (r.family.clone(), r.segments, r.asked_compression.clone())).collect();
+    let mut keys: Vec<(String, usize, Option<String>, Option<String>)> = records
+        .iter()
+        .map(|r| (r.family.clone(), r.segments, r.asked_kind.clone(), r.asked_compression.clone()))
+        .collect();
     keys.sort();
     keys.dedup();
     keys.into_iter()
-        .map(|(family, segments, asked)| {
+        .map(|(family, segments, kind, asked)| {
             let mut row = LocateRow {
                 family: family.clone(),
                 segments,
+                asked_kind: kind.clone(),
                 asked_compression: asked.clone(),
                 present: Tally::default(),
                 found_present: Vec::new(),
@@ -475,14 +503,15 @@ pub fn locate_rows(records: &[LocateRecord]) -> Vec<LocateRow> {
                 ms_median: None,
             };
             let mut ms = Vec::new();
-            for record in records.iter().filter(|r| r.family == family && r.segments == segments && r.asked_compression == asked) {
+            let of_row =
+                |r: &&LocateRecord| r.family == family && r.segments == segments && r.asked_kind == kind && r.asked_compression == asked;
+            for record in records.iter().filter(of_row) {
                 match &record.outcome {
-                    LocateOutcome::Answered { method, compression, found, right, .. } => {
-                        *row.answers.entry(format!("{method}/{compression}")).or_default() += 1;
+                    LocateOutcome::Answered { kind, method, compression, found, right, .. } => {
+                        *row.answers.entry(format!("{kind}/{method}/{compression}")).or_default() += 1;
                         let (tally, founds) =
                             if record.absent { (&mut row.absent, &mut row.found_absent) } else { (&mut row.present, &mut row.found_present) };
-                        tally.hits += usize::from(*right);
-                        tally.of += 1;
+                        tally.add(*right);
                         match found {
                             Some(found) => founds.push(*found),
                             None => row.no_found += 1,

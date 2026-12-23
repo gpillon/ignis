@@ -71,18 +71,23 @@ def cases(seed=SEED, shortlist=SHORTLIST):
     return out
 
 
+def text(seed=SEED):
+    """The file `--out` writes for `seed`, as written."""
+    body = {"source": f"tools/locate-sets/acceptance_set.py --seed {seed}: logs and records by the study "
+                      "generators under a seed of their own, prose from fixtures/locate/shortlist.json",
+            "seed": seed, "cases": cases(seed)}
+    return json.dumps(body, ensure_ascii=False, indent=0) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=SEED)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    body = {"source": f"tools/locate-sets/acceptance_set.py --seed {args.seed}: logs and records by the study "
-                      "generators under a seed of their own, prose from fixtures/locate/shortlist.json",
-            "seed": args.seed, "cases": cases(args.seed)}
+    written = text(args.seed)
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(body, f, ensure_ascii=False, indent=0)
-        f.write("\n")
-    print(f"wrote {len(body['cases'])} cases to {args.out}")
+        f.write(written)
+    print(f"wrote {len(json.loads(written)['cases'])} cases to {args.out}")
 
 
 if __name__ == "__main__":
