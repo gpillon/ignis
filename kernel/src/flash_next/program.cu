@@ -28,6 +28,7 @@
 
 #include "dflash2.h"
 
+#include "attention_readout.h"
 #include "bind.h"
 #include "embed_head.h"
 #include "fusion.h"
@@ -1132,8 +1133,8 @@ std::string multimodal_refusal(const ignis_model &model, const ignis_prefill_opt
 
 // What a Flash-Next prefill's options may ask for: the chunked route at the engine's policy, the
 // span's n-gram rows (or, `deferred`, none: GitHub #837), its permitted draw's probability and the
-// span-logits readout, and (GitHub #557, multimodal_refusal's to admit) a multimodal span's inputs --
-// no attention readout.
+// span-logits readout, (GitHub #557, multimodal_refusal's to admit) a multimodal span's inputs, and
+// (GitHub #1020, readout::arm's to admit) an attention readout.
 std::string prefill_options_refusal(const ignis_prefill_options *options, bool &span_logits_ok, bool deferred) {
   if (options == nullptr) return "a Flash-Next prefill needs its options: the span's n-gram rows";
   if (options->size != sizeof(ignis_prefill_options)) {
@@ -1142,10 +1143,6 @@ std::string prefill_options_refusal(const ignis_prefill_options *options, bool &
   if (options->route != IGNIS_PREFILL_ROUTE_CHUNKED) return "Flash-Next runs the chunked route only";
   if (options->compute_policy != IGNIS_PREFILL_COMPUTE_POLICY_ENGINE_DEFAULT) {
     return "Flash-Next has no NVFP4 projection for a compute policy to choose";
-  }
-  if ((options->attention_gqa_ordinal >= 0 && options->out_attention_scores != nullptr) ||
-      options->attention_set_count != 0 || options->out_attention_set_rows != nullptr) {
-    return "Qwen3.8-Flash-Next serves no attention readouts";
   }
   // GitHub #620: the readout of the hiddens the 27B's MTP head reads.
   if (options->out_span_hidden != nullptr) return "out_span_hidden is the 27B's MTP head's readout";
@@ -2125,6 +2122,25 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
   // pick, gqa_layer.cu), every other span its positions, as before -- and the media columns its
   // placeholder rows take.
   if (const std::string why = multimodal_refusal(*model, *options, num_tokens); !why.empty()) return refuse(why);
+  // GitHub #1020: the attention readout, read at the span's last position into the load's page-locked
+  // staging, made at the first prefill that arms one; a prefill that names none arms nothing.
+  readout::Armed attention;
+  if (const std::string why = readout::arm(g, attention_layers(fn), fn.max_context_tokens, *options,
+                                           static_cast<int64_t>(start_position + num_tokens) - 1, &attention);
+      !why.empty()) {
+    return refuse(why);
+  }
+  const bool reads_attention = readout::names_readout(*options);
+  if (reads_attention) {
+    if (fn.readout_staging == nullptr) {
+      try {
+        fn.readout_staging = std::make_unique<ninfer::PinnedHostBuffer>(readout::staging_bytes(g, attention_layers(fn)));
+      } catch (const std::exception &e) {
+        return refuse(std::string("the attention readout's staging: ") + e.what());
+      }
+    }
+    attention.staging = static_cast<uint8_t *>(fn.readout_staging->data());
+  }
   const bool multimodal = options->mrope_positions != nullptr;
   const bool shifted = !multimodal && seq->rope_delta != 0;
   if (shifted && !fn.vision()) return refuse("a sequence with a rope delta on a load without vision");
@@ -2237,7 +2253,10 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     const auto position = static_cast<int32_t>(seq->position);
     // GitHub #974: a chunk whose rows the drafter's window keeps is tapped, and runs eagerly: its taps
     // are no part of a graph's Key. One wholly below them is the chunk of a load without the drafter.
-    const bool graphable = span_graphable && tap_from >= static_cast<uint64_t>(position) + static_cast<uint64_t>(chunk);
+    // GitHub #1020: so does the chunk an attention readout reads, whose copies are the host's.
+    const bool readout_chunk = last && reads_attention;
+    const bool graphable = span_graphable && !readout_chunk &&
+                           tap_from >= static_cast<uint64_t>(position) + static_cast<uint64_t>(chunk);
     std::string error;
     int32_t successor = -1;
     // GitHub #1006: where the draw's scores are kept, on a held request's last span; none elsewhere.
@@ -2261,6 +2280,7 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
         return false;
       }
       Batch batch = prompt_batch(position, chunk);
+      if (readout_chunk) batch.readout = &attention;
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's
       // run_program_chunk, step.cu). GitHub #558 (ADR 0087): the axes and the media rows are
@@ -2607,6 +2627,8 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       // GitHub #1006: and its scores kept for a repair, or none (a span that does not draw, a request
       // with no grammar).
       seq->kept = kept;
+      // GitHub #1020: the attention readout's scores, from the staging its layers copied to.
+      if (reads_attention) readout::finish(attention);
       if (out_logits != nullptr) {
         for (std::size_t v = 0; v < vocab; ++v) out_logits[v] = bf16_to_f32(host_logits[v]);
       }

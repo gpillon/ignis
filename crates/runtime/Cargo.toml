@@ -29,6 +29,11 @@ serde_json = { workspace = true }
 # the production `CudaLeaf` (`src/cuda_leaf.rs`) owns the materialized
 # artifact + device context its model load reads from.
 cuda = ["ignis-core/cuda", "ignis-artifact/cuda"]
+# Test-only: forwards the core's attention-score taps (`ignis_core::attn_tap`,
+# `ignis_core::fn_attn_tap`), the oracle `tests/qwen4_attention_readout_gpu.rs`
+# holds Qwen4-35B-A3B's attention readout to through this crate's leaf (GitHub
+# #1020). Never enabled in a production build; gates no library code.
+attn-tap = ["ignis-core/attn-tap"]
 
 # The DFlash2 acceptance replay of recorded agent turns (GitHub #267, #340):
 # teacher-forced verify rounds, with the drafter's proposals and the target's

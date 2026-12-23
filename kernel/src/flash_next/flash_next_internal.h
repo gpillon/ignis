@@ -598,6 +598,12 @@ struct FeatureTaps {
   const int32_t *layers = nullptr;  // HOST [taps]
 };
 
+// GitHub #1020: a span's attention readout (attention_readout.h), which its last chunk's attention layers
+// score into.
+namespace readout {
+struct Armed;
+}
+
 struct Batch {
   int32_t lanes = 0;   // sequences in the call
   int32_t tokens = 0;  // consecutive tokens per sequence; rows = lanes * tokens
@@ -669,6 +675,10 @@ struct Batch {
   // chunk's of the trunk unless the load's IGNIS_PREFILL_PRODUCER_CODES=0 says otherwise
   // (FlashNextModel::producer_codes); false on every other call. The same bytes either way.
   bool producer_codes = false;
+  // HOST: GitHub #1020, the span's attention readout on the chunk that holds its last position
+  // (attention_readout.h), which each armed attention layer scores into after its attention; null on
+  // every other call, which then runs as it ran.
+  readout::Armed *readout = nullptr;
   int32_t rows() const { return lanes * tokens; }
 };
 
