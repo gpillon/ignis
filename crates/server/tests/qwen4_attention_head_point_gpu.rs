@@ -56,6 +56,15 @@
 //! The dumps are written scene by scene, their `.json` rewritten after each,
 //! so a part cut short keeps the scenes it finished.
 //!
+//! **The sizes study's knobs** (GitHub #1018, from what image size the heads
+//! beat the chain): `IGNIS_POINT_READINGS=read` writes the `read` dump alone
+//! (`every`, or both, the default), the one reading a served readout makes;
+//! `IGNIS_POINT_ARTIFACT=<path>` dumps that file instead of
+//! `qwen4_test_artifact()` (an uncensored file read with its standard file's
+//! calibration), `IGNIS_TEST_QWEN4_EXPERTS` still naming its experts' class.
+//! Every `.json` names the file's content hash, the key a calibration is
+//! recorded under.
+//!
 //! Nothing is asserted about where the heads point; what is asserted is the
 //! measurement: the image's span from two sources, every head scored.
 //!
@@ -155,10 +164,15 @@ struct Reasoning {
     budget: usize,
 }
 
-/// One kind's two dumps (`read`, `every`), written scene by scene.
+/// The two readings a dump may hold: the keys the attention read, and every
+/// key.
+const READINGS: [&str; 2] = ["read", "every"];
+
+/// One kind's dumps, one per reading written (`read`, `every`), scene by
+/// scene.
 struct Dump {
     stem: String,
-    bins: [std::fs::File; 2],
+    bins: Vec<(&'static str, std::fs::File)>,
     rows: Vec<serde_json::Value>,
     first_render: Option<String>,
 }
@@ -382,12 +396,25 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
             .map(|v| v.parse().unwrap_or_else(|e| panic!("IGNIS_POINT_REASONING_BUDGET={v}: {e}")))
             .unwrap_or(DEFAULT_REASONING_BUDGET),
     });
+    let readings: Vec<&'static str> = match std::env::var("IGNIS_POINT_READINGS") {
+        Err(_) => READINGS.to_vec(),
+        Ok(v) => v
+            .split(',')
+            .map(|name| {
+                *READINGS
+                    .iter()
+                    .find(|&&reading| reading == name)
+                    .unwrap_or_else(|| panic!("IGNIS_POINT_READINGS takes read and every, not {name:?}"))
+            })
+            .collect(),
+    };
 
-    let path = qwen4_test_artifact();
+    let path = std::env::var_os("IGNIS_POINT_ARTIFACT").map_or_else(qwen4_test_artifact, PathBuf::from);
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
         return;
     }
     let reader = Reader::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    let content_hash: String = reader.content_hash().iter().map(|byte| format!("{byte:02x}")).collect();
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let geometry = ignis_artifact::flash_next::FlashNextGeometry::of(&reader).expect("the geometry");
     let layers: Vec<usize> = (0..geometry.layers).filter(|&l| geometry.is_attention_layer(l)).collect();
@@ -456,9 +483,10 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
         }
     };
     eprintln!(
-        "qwen4 attention head point: set {set_name} (scenes {skip}..{}), KV {kv_name}, chunk {chunk}, {}",
+        "qwen4 attention head point: set {set_name} (scenes {skip}..{}), KV {kv_name}, chunk {chunk}, {}, {} ({content_hash}), readings {readings:?}",
         skip + scenes.len(),
-        effort_line
+        effort_line,
+        path.display()
     );
 
     // ── the dumps, one per kind and reading, written scene by scene ──────
@@ -476,10 +504,14 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
         .iter()
         .map(|&ask| {
             let stem = format!("{stem}{reasoned}{}{part}", ask.suffix());
-            let bins = ["", "-every"].map(|reading| {
-                let bin = out_dir.join(format!("{stem}{reading}.bin"));
-                std::fs::File::create(&bin).unwrap_or_else(|e| panic!("create {}: {e}", bin.display()))
-            });
+            let bins = readings
+                .iter()
+                .map(|&reading| {
+                    let suffix = if reading == "read" { "" } else { "-every" };
+                    let bin = out_dir.join(format!("{stem}{suffix}.bin"));
+                    (reading, std::fs::File::create(&bin).unwrap_or_else(|e| panic!("create {}: {e}", bin.display())))
+                })
+                .collect();
             (ask, Dump { stem, bins, rows: Vec::new(), first_render: None })
         })
         .collect();
@@ -567,8 +599,9 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
                 engine.tapped_prompt(&tokens, Some(prefill), &tap).unwrap_or_else(|e| panic!("{what}: the armed prefill: {e}"));
             assert!(scores.seen.iter().all(|&s| s), "{what}: a layer never scored the query");
             assert!(scores.every.iter().all(|s| s.is_finite()), "{what}: an image key unscored");
-            for (bin, reading) in dump.bins.iter_mut().zip([&scores.read, &scores.every]) {
-                bin.write_all(&f16_le(reading, &what)).unwrap_or_else(|e| panic!("{what}: write the dump: {e}"));
+            for (reading, bin) in dump.bins.iter_mut() {
+                let scored = if *reading == "read" { &scores.read } else { &scores.every };
+                bin.write_all(&f16_le(scored, &what)).unwrap_or_else(|e| panic!("{what}: write the dump: {e}"));
             }
 
             // ── the chain, continued from the same prefill ───────────────
@@ -600,7 +633,7 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
             }));
 
             // ── the dumps' metadata, rewritten after every scene ─────────
-            for reading in ["read", "every"] {
+            for &reading in &readings {
                 let stem = match reading {
                     "read" => dump.stem.clone(),
                     _ => format!("{}-every", dump.stem),
@@ -609,6 +642,7 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
                     "set": set_name,
                     "model": "qwen4-35b-a3b",
                     "artifact": path.file_name().and_then(|n| n.to_str()),
+                    "content_hash": content_hash,
                     "render": "served",
                     "ask": match ask { Ask::Point => "point", Ask::Box => "box" },
                     "reasoning": reasoning.as_ref().map(|r| serde_json::json!({ "effort": r.effort.as_str(), "budget": r.budget })),
