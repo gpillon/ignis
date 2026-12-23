@@ -1,10 +1,28 @@
 import type { SpeechStatus } from "../api/model.ts";
+import type { ReasoningEffort } from "../api/request.ts";
 import { useDictation } from "../speech/useDictation.ts";
-import { caption } from "../ui/classes.ts";
+import { caption, fieldLook } from "../ui/classes.ts";
 import { IconPlus } from "../ui/icons.tsx";
 import { EvidenceEditor } from "./EvidenceEditor.tsx";
 import { jsonString } from "./json.ts";
-import { type Draft, evidenceContext, type Fault, type Primitive, PRIMITIVES, type Question, questionContext, type Spare } from "./model.ts";
+import {
+  chooseRequest,
+  DEFAULT_UNDETERMINED,
+  type Draft,
+  evidenceContext,
+  type Fault,
+  offeredEfforts,
+  type Primitive,
+  PRIMITIVES,
+  type Question,
+  questionContext,
+  REASONING_BLURB,
+  reasonsAnywhere,
+  type Spare,
+  UNDETERMINED,
+  UNDETERMINED_BLURB,
+  type Undetermined,
+} from "./model.ts";
 import { QuestionCard } from "./QuestionCard.tsx";
 
 // The bench (GitHub #247): the right-hand column where a decision is written,
@@ -34,6 +52,7 @@ export function Bench({
   loading,
   dictating = false,
   open,
+  efforts,
   onEdit,
   onSpare,
   onFiles,
@@ -57,6 +76,8 @@ export function Bench({
   /** A field is being dictated into: Decide waits until the words have landed (Q4). */
   dictating?: boolean;
   open: boolean;
+  /** The loaded model's reasoning efforts, where it names them, for a reasoned decision's (GitHub #1002). */
+  efforts?: ReasoningEffort[];
   onEdit: (draft: Draft) => void;
   onSpare: (spare: Spare) => void;
   onFiles: (files: File[]) => void;
@@ -95,6 +116,8 @@ export function Bench({
           dictation={evidenceDictation}
         />
 
+        <RequestRow draft={draft} efforts={efforts} onEdit={onEdit} />
+
         <section>
           <div className="flex items-center justify-between gap-3">
             <h2 className="font-display text-[15px] font-semibold text-ink">
@@ -119,7 +142,7 @@ export function Bench({
           </div>
 
           {mode === "build" ? (
-            <Builder draft={draft} faults={faults} speech={speech} onEdit={onEdit} onAdd={onAdd} />
+            <Builder draft={draft} faults={faults} speech={speech} efforts={efforts} onEdit={onEdit} onAdd={onAdd} />
           ) : (
             <JsonEditor text={json} error={jsonError} faults={faults} onChange={onJson} />
           )}
@@ -171,16 +194,89 @@ export function Bench({
   );
 }
 
+/**
+ * What the request asks of every question (GitHub #998, #1002), between the
+ * evidence and the questions as the body writes it: the undetermined option
+ * and the effort a reasoned decision reasons at, each empty choice the
+ * default and sent as no field — the server's own undetermined setting, and
+ * no reasoning — and, once a question reasons, whether its answer carries the
+ * reasoning's text. A question's own, under its More, wins over these.
+ *
+ * The box stays on the page while it is ticked, whatever reasons: nothing the
+ * request sends is out of sight.
+ */
+function RequestRow({ draft, efforts, onEdit }: { draft: Draft; efforts?: ReasoningEffort[]; onEdit: (draft: Draft) => void }) {
+  const reasons = reasonsAnywhere(draft);
+  return (
+    <div role="group" aria-label="What the request asks of every question">
+      <div className="flex flex-wrap items-end gap-x-3 gap-y-2">
+        <label className="block">
+          <span className={`${caption} block`}>Undetermined</span>
+          <select
+            value={draft.undetermined ?? ""}
+            onChange={(e) => onEdit(chooseRequest(draft, "undetermined", e.target.value === "" ? undefined : (e.target.value as Undetermined)))}
+            name="request-undetermined"
+            aria-label="The undetermined option, for every question"
+            className={`${fieldLook} mt-1 block w-[9rem] font-display text-[13px]`}
+          >
+            <option value="">{DEFAULT_UNDETERMINED.label}</option>
+            {UNDETERMINED.map((value) => (
+              <option key={value} value={value}>
+                {value}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block">
+          <span className={`${caption} block`}>Reasoning</span>
+          <select
+            value={draft.reasoningEffort ?? ""}
+            onChange={(e) => onEdit(chooseRequest(draft, "reasoningEffort", e.target.value === "" ? undefined : (e.target.value as ReasoningEffort)))}
+            name="request-reasoning"
+            aria-label="The effort every question reasons at"
+            className={`${fieldLook} mt-1 block w-[7.5rem] font-display text-[13px]`}
+          >
+            <option value="">none</option>
+            {offeredEfforts(efforts, draft.reasoningEffort).map((effort) => (
+              <option key={effort} value={effort}>
+                {effort}
+              </option>
+            ))}
+          </select>
+        </label>
+        {(reasons || draft.includeReasoning) && (
+          <label className="flex items-center gap-2 pb-2 text-[13px] text-ink">
+            <input
+              type="checkbox"
+              name="request-include-reasoning"
+              checked={draft.includeReasoning ?? false}
+              onChange={(e) => onEdit(chooseRequest(draft, "includeReasoning", e.target.checked ? true : undefined))}
+              className="size-3.5 shrink-0 cursor-pointer accent-ember"
+            />
+            Show the reasoning
+          </label>
+        )}
+      </div>
+      <p className="mt-1.5 text-[12px] leading-snug text-ash">
+        {draft.undetermined ? UNDETERMINED_BLURB[draft.undetermined] : DEFAULT_UNDETERMINED.blurb}
+        {reasons && ` ${REASONING_BLURB}`}
+      </p>
+    </div>
+  );
+}
+
 function Builder({
   draft,
   faults,
   speech,
+  efforts,
   onEdit,
   onAdd,
 }: {
   draft: Draft;
   faults: Fault[];
   speech?: SpeechStatus;
+  efforts?: ReasoningEffort[];
   onEdit: (draft: Draft) => void;
   onAdd: (kind: Primitive) => void;
 }) {
@@ -202,6 +298,8 @@ function Builder({
             question={question}
             evidence={draft.evidence}
             faults={faults.filter((f) => f.uid === question.uid)}
+            inherited={{ undetermined: draft.undetermined, reasoningEffort: draft.reasoningEffort }}
+            efforts={efforts}
             first={index === 0}
             last={index === draft.questions.length - 1}
             onChange={(next) => replace(index, next)}

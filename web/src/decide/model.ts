@@ -9,7 +9,9 @@
 // JavaScript object cannot carry that order (`json.ts` says why). The body is
 // written through `writeOrdered` for the same reason.
 
+import { REASONING_EFFORTS, type ReasoningEffort } from "../api/request.ts";
 import type { PromptImage } from "../conversation/images.ts";
+import { UNNAMED_EFFORTS } from "../settings/defaults.ts";
 import { dictationContext } from "../speech/dictation.ts";
 import {
   asText,
@@ -146,6 +148,52 @@ export const DEFAULT_COMPRESSION = {
 };
 
 /**
+ * The undetermined option's settings (GitHub #998, `GLOSSARY.md`) —
+ * `decide.rs`'s `Undetermined` — on the request and on a question, the
+ * question's winning. Absent from both, the server's `decide.undetermined`
+ * applies, which the tab cannot read and so never names: its empty choice is
+ * the server's default, sent as no field.
+ */
+export const UNDETERMINED = ["hidden", "answer", "off"] as const;
+export type Undetermined = (typeof UNDETERMINED)[number];
+
+/** What each setting does, in the tab's own words. */
+export const UNDETERMINED_BLURB: Record<Undetermined, string> = {
+  hidden:
+    "One more option, “the evidence does not settle this”, takes its share and never wins: the probabilities are shares of the whole, and the answer says how much went to it.",
+  answer: "As hidden, and the option may win: a choice with no option chosen, a number, scalar, point or box with no value.",
+  off: "No such option: the prompt and the answer are the ones served before it, and a readout's probabilities add to 1.",
+};
+
+export const DEFAULT_UNDETERMINED = {
+  label: "server default",
+  blurb: "The server's own, hidden unless it is configured otherwise.",
+};
+
+/**
+ * What a reasoned decision does (GitHub #1002), beside an effort chosen: it is
+ * read exactly as an unreasoned one is, which is the whole point of it.
+ */
+export const REASONING_BLURB =
+  "Each question writes a reasoning first, up to the server's budget, and its answer is then read as an unreasoned one is, never parsed from the text. Its tokens are counted in the cost.";
+
+/** The efforts `decide.rs` takes, chat completions' own, and `off`, which it reads as `none`. */
+const KNOWN_EFFORTS: readonly string[] = [...REASONING_EFFORTS, "off"];
+
+/**
+ * The efforts a control offers beside `none` (GitHub #1002): the loaded
+ * model's own (`reasoning_efforts` of `GET /v1/models`), or the chat's list
+ * while no model names its own, and `current` among them where the model does
+ * not have it — the server rounds it to one the template takes, and a control
+ * shows what is sent.
+ */
+export function offeredEfforts(efforts: ReasoningEffort[] | undefined, current: ReasoningEffort | undefined): ReasoningEffort[] {
+  const own: ReasoningEffort[] = (efforts ?? UNNAMED_EFFORTS).filter((effort) => effort !== "none");
+  if (current === undefined || current === "none" || own.includes(current)) return own;
+  return REASONING_EFFORTS.filter((effort) => effort === current || own.includes(effort));
+}
+
+/**
  * The primitives whose `digits` is a **width**: a field for a `number`, an
  * axis scale for a `point` or a `box`. A `scalar` generates as they do, but
  * its `digits` is a ceiling it may close early out of — a different field on
@@ -155,6 +203,51 @@ export const FIXED_WIDTH: Primitive[] = ["number", "point", "box"];
 export const hasFixedWidth = (kind: Primitive) => FIXED_WIDTH.includes(kind);
 /** `point` and `box` answer in pixels of the submitted image, so they need one. */
 export const isSpatial = (kind: Primitive) => kind === "point" || kind === "box";
+
+/**
+ * Whether a question of `kind` takes the undetermined option (GitHub #998):
+ * every kind but a `locate`, which keeps its own not-found. The field is never
+ * sent from one, and one the JSON view wrote there is kept for the server to
+ * refuse.
+ */
+export const takesUndetermined = (kind: Primitive): boolean => kind !== "locate";
+
+/**
+ * Whether the attention heads answer `question` (GitHub #1001), which read no
+ * "no value": the request's undetermined option passes such a question by,
+ * and its own `hidden` or `answer` is refused (`undetermined_unsupported`).
+ * `true` for a `point` or a `box` asked with `method: "head"`; `null` for a
+ * `point` with no method, which the server asks of the heads where the load
+ * has a calibrated pointing head and of the chain elsewhere, and no field of
+ * the model list says which; `false` otherwise, a `box` with no method being
+ * the chain on every load.
+ */
+export function headsAnswer(question: Pick<Question, "kind" | "method">): boolean | null {
+  if (!isSpatial(question.kind)) return false;
+  if (question.method !== null) return question.method === "head";
+  return question.kind === "point" ? null : false;
+}
+
+/**
+ * The undetermined values a control offers `question`: on one the heads
+ * answer, `off` alone, beside the value it already has, which the control
+ * shows as it is sent and a fault names.
+ */
+export function offeredUndetermined(question: Question): readonly Undetermined[] {
+  if (headsAnswer(question) !== true) return UNDETERMINED;
+  return UNDETERMINED.filter((value) => value === "off" || value === question.undetermined);
+}
+
+/** What a question the heads answer gets of the undetermined option, which is `off` whatever the request asks. */
+export const UNDETERMINED_HEADS = {
+  label: "off (heads)",
+  blurb:
+    "The heads read no “no value”, so the request's setting passes this question by and off applies; its own hidden or answer is refused. Ask it by the chain to have the option.",
+};
+
+/** What a `point` with no method gets of it, which follows the load. */
+export const UNDETERMINED_POINT_NOTE =
+  "Where the load has a calibrated pointing head, the heads answer this point and read no “no value”: the request's setting passes it by, and its own hidden or answer is refused. Ask it by the chain to be sure of the option.";
 
 /** `MAX_OPTIONS` in `decide.rs`: measured this far, not a property of the model. */
 export const MAX_OPTIONS = 256;
@@ -246,6 +339,19 @@ export type Question = {
   locateMethod: Exclude<LocateMethod, "shortlist"> | null;
   /** `locate`: `template_fold` or `none`, and `null` for the one its kind reads best with. */
   compression: Compression | null;
+  /**
+   * This question's own undetermined option (GitHub #998), winning over the
+   * request's; absent, the request's. Kept whatever the type, like `method`,
+   * and never sent from a `locate`, which keeps its own not-found and whose
+   * field the endpoint refuses. Absent, too, from a question stored before it.
+   */
+  undetermined?: Undetermined;
+  /**
+   * This question's own effort (GitHub #1002), winning over the request's:
+   * `none` reads it unreasoned whatever the request asks; absent, the
+   * request's.
+   */
+  reasoningEffort?: ReasoningEffort;
   /** Fields the JSON editor carried that the builder does not edit; re-emitted as they were. */
   extras: JsonEntry[];
 };
@@ -318,13 +424,34 @@ export function restore(spare: Spare, mode: EvidenceMode): Evidence {
   return { mode, images: spare.images, text: spare.words };
 }
 
-/** The whole request under construction. */
+/**
+ * The whole request under construction.
+ *
+ * The request's own fields (GitHub #998, #1002) are optional: absent is each
+ * one's default, sent as no field, and a draft stored before them reads the
+ * same.
+ */
 export type Draft = {
   evidence: Evidence;
   questions: Question[];
   /** Top-level fields the JSON editor carried besides `state` and `questions`. */
   extras: JsonEntry[];
+  /** The undetermined option of every question but a `locate`; absent, the server's `decide.undetermined`. */
+  undetermined?: Undetermined;
+  /** The effort every question reasons at; absent is `none`, a decision read with no reasoning. */
+  reasoningEffort?: ReasoningEffort;
+  /** Whether each reasoned answer carries its reasoning's text (`include_reasoning`). */
+  includeReasoning?: boolean;
 };
+
+/** The effort `question` reasons at in `draft`: its own, else the request's; `null` when it is read unreasoned. */
+export function effortOf(draft: Draft, question: Question): ReasoningEffort | null {
+  const effort = question.reasoningEffort ?? draft.reasoningEffort;
+  return effort === undefined || effort === "none" ? null : effort;
+}
+
+/** Whether any question of `draft` reasons before its answer is read. */
+export const reasonsAnywhere = (draft: Draft): boolean => draft.questions.some((question) => effortOf(draft, question) !== null);
 
 let counter = 0;
 const nextUid = () => `q${++counter}`;
@@ -364,18 +491,36 @@ export function newQuestion(kind: Primitive, id: string): Question {
 
 export const emptyOption = (): Option => ({ key: "", description: "" });
 
-/** The wire key each of a locate's route fields is sent under. */
-const ROUTE_KEY = { textKind: "kind", locateMethod: "method", compression: "compression" } as const;
+/**
+ * The wire key of each field a control sets on the request and on a question
+ * alike (GitHub #998, #1002).
+ */
+const ASKED_KEY = { undetermined: "undetermined", reasoningEffort: "reasoning_effort" } as const;
+
+/** The wire key each of a question's chosen fields is sent under: a locate's route (GitHub #278), and its own asked fields. */
+const QUESTION_KEY = { textKind: "kind", locateMethod: "method", compression: "compression", ...ASKED_KEY } as const;
+
+/** The wire key each of the request's own fields is sent under. */
+const REQUEST_KEY = { ...ASKED_KEY, includeReasoning: "include_reasoning" } as const;
 
 /**
- * `question` with one of a locate's route fields chosen (GitHub #278), and
- * whatever the JSON editor kept under the same wire key dropped: a value no
- * name covered is replaced by the one chosen, not sent beside it as a second
- * `method`.
+ * `target` with `field` chosen, and whatever the JSON editor kept under its
+ * wire key dropped: a value no name covered is replaced by the one chosen,
+ * not sent beside it as a second `method`.
  */
-export function chooseRoute<K extends keyof typeof ROUTE_KEY>(question: Question, field: K, value: Question[K]): Question {
-  return { ...question, [field]: value, extras: question.extras.filter((entry) => entry.key !== ROUTE_KEY[field]) };
-}
+const chosen = <T extends { extras: JsonEntry[] }, K extends keyof T>(target: T, field: K, wire: string, value: T[K]): T => ({
+  ...target,
+  [field]: value,
+  extras: target.extras.filter((entry) => entry.key !== wire),
+});
+
+/** `question` with one of its chosen fields set, as `chosen` does. */
+export const chooseField = <K extends keyof typeof QUESTION_KEY>(question: Question, field: K, value: Question[K]): Question =>
+  chosen(question, field, QUESTION_KEY[field], value);
+
+/** `draft` with one of the request's own fields set, as `chosen` does. */
+export const chooseRequest = <K extends keyof typeof REQUEST_KEY>(draft: Draft, field: K, value: Draft[K]): Draft =>
+  chosen(draft, field, REQUEST_KEY[field], value);
 
 /** An id nothing in `questions` is using yet: `answer`, then `answer_2`, … */
 export function freeId(questions: Question[], stem: string): string {
@@ -462,6 +607,7 @@ export function validate(draft: Draft): Fault[] {
       });
     }
   }
+  faults.push(...askedFieldFaults(draft.extras, "The request"));
 
   if (draft.questions.length === 0) {
     faults.push({ code: "no_questions", message: "Add a question: a decision with nothing to decide is refused." });
@@ -484,6 +630,7 @@ export function validate(draft: Draft): Fault[] {
 
     faults.push(...methodFaults(question, name));
     faults.push(...routeFieldFaults(question, name));
+    faults.push(...undeterminedFaults(question, name));
     if (question.kind === "choice") faults.push(...choiceFaults(question, name));
     if (question.kind === "score") faults.push(...scoreFaults(question, name));
     if (hasFixedWidth(question.kind)) faults.push(...digitFaults(question, name));
@@ -562,6 +709,68 @@ function routeFieldFaults(question: Question, name: string): Fault[] {
             },
       );
     }
+  }
+  return faults;
+}
+
+/** Whether `value` is one `values` names, or `null`, which names none. */
+const isNamed = (value: JsonNode, values: readonly string[]): boolean =>
+  value.kind === "null" || (value.kind === "string" && values.includes(value.value));
+
+/** `"a", "b", "c"`, the way `decide.rs` lists the values a field accepts. */
+export const listAccepted = (values: readonly string[]): string => values.map((value) => JSON.stringify(value)).join(", ");
+
+/**
+ * An `undetermined` or a `reasoning_effort` no control names (GitHub #998,
+ * #1002), on the request or on a question: only `readRequest` can put one
+ * here, kept as written so the body still earns the server's refusal, which
+ * names it by its own code (`undetermined_unknown`,
+ * `reasoning_effort_unknown`) rather than reading it as the default.
+ */
+function askedFieldFaults(extras: JsonEntry[], whose: string, uid?: string): Fault[] {
+  const faults: Fault[] = [];
+  for (const { key, value } of extras) {
+    // A string quoted and anything else as its JSON, as the server writes it.
+    const written = value.kind === "string" ? JSON.stringify(value.value) : asText(value);
+    if (key === "undetermined" && !isNamed(value, UNDETERMINED)) {
+      faults.push({ code: "undetermined_unknown", message: `${whose} asks for undetermined ${written}; the accepted values are ${listAccepted(UNDETERMINED)}.`, uid });
+    }
+    // The server's list leaves `off` out, though it reads it as `none`.
+    if (key === "reasoning_effort" && !isNamed(value, KNOWN_EFFORTS)) {
+      faults.push({
+        code: "reasoning_effort_unknown",
+        message: `${whose} asks for reasoning_effort ${written}; the accepted values are ${listAccepted(REASONING_EFFORTS)}.`,
+        uid,
+      });
+    }
+  }
+  return faults;
+}
+
+/**
+ * A question's undetermined option where the endpoint cannot honour it
+ * (GitHub #998, #1001): the field on a `locate`, which keeps its own
+ * not-found, and `hidden` or `answer` on a `point` or a `box` asked of the
+ * heads, which read no "no value" — `undetermined_unsupported` — and a value
+ * no control names. The request's value passes both by, as the server's
+ * default does.
+ */
+function undeterminedFaults(question: Question, name: string): Fault[] {
+  const locate = !takesUndetermined(question.kind);
+  const faults = askedFieldFaults(locate ? question.extras.filter((entry) => entry.key !== "undetermined") : question.extras, name, question.uid);
+  if (locate && question.extras.some((entry) => entry.key === "undetermined")) {
+    faults.unshift({
+      code: "undetermined_unsupported",
+      message: `${name} is a locate: it keeps its own not-found, so \`undetermined\` is refused on it.`,
+      uid: question.uid,
+    });
+  }
+  if (headsAnswer(question) === true && (question.undetermined === "hidden" || question.undetermined === "answer")) {
+    faults.push({
+      code: "undetermined_unsupported",
+      message: `${name} is answered by the heads, which read no “no value”, so ${JSON.stringify(question.undetermined)} is refused on it. Ask it by the chain, or with undetermined off.`,
+      uid: question.uid,
+    });
   }
   return faults;
 }
@@ -741,9 +950,25 @@ export const evidenceImage = (evidence: Evidence): PromptImage | null =>
 export function requestNode(draft: Draft): JsonNode {
   return jsonObject([
     { key: "state", value: stateNode(draft.evidence) },
+    ...requestFields(draft),
     ...draft.extras,
     { key: "questions", value: jsonObject(draft.questions.map((q) => ({ key: q.id, value: questionNode(q) }))) },
   ]);
+}
+
+/**
+ * The request's own fields (GitHub #998, #1002), each only when chosen:
+ * absent is the server's undetermined default, no reasoning, and no
+ * reasoning's text, and no value written here could say "the server's own"
+ * without pinning it. Between the evidence and the questions, where the bench
+ * shows them.
+ */
+function requestFields(draft: Draft): JsonEntry[] {
+  const entries: JsonEntry[] = [];
+  if (draft.undetermined) entries.push({ key: "undetermined", value: jsonString(draft.undetermined) });
+  if (draft.reasoningEffort) entries.push({ key: "reasoning_effort", value: jsonString(draft.reasoningEffort) });
+  if (draft.includeReasoning) entries.push({ key: "include_reasoning", value: { kind: "boolean", value: true } });
+  return entries;
 }
 
 export const requestBody = (draft: Draft): string => writeOrdered(requestNode(draft), 2);
@@ -805,6 +1030,11 @@ function questionNode(question: Question): JsonNode {
     if (question.locateMethod !== null) entries.push({ key: "method", value: jsonString(question.locateMethod) });
     if (question.compression !== null) entries.push({ key: "compression", value: jsonString(question.compression) });
   }
+  // A question's own undetermined option and effort (GitHub #998, #1002),
+  // each only when chosen: absent is the request's. Never `undetermined` from
+  // a locate, which keeps its own not-found and whose field is refused.
+  if (question.undetermined && takesUndetermined(question.kind)) entries.push({ key: "undetermined", value: jsonString(question.undetermined) });
+  if (question.reasoningEffort) entries.push({ key: "reasoning_effort", value: jsonString(question.reasoningEffort) });
   return jsonObject([...entries, ...question.extras]);
 }
 
@@ -861,16 +1091,32 @@ export function readRequest(text: string): Read {
     questions.push(read.question);
   }
 
-  return {
-    ok: true,
-    draft: {
-      evidence: readEvidence(stateEntry?.value),
-      questions,
-      // `model` is dropped: this tab talks to the loaded model, and keeping a
-      // stale name would send a request to something that is not there.
-      extras: entries.filter((e) => e.key !== "state" && e.key !== "questions" && e.key !== "model"),
-    },
-  };
+  // The request's own fields (GitHub #998, #1002), each read into its control
+  // when a control names it and kept as written otherwise, for the server to
+  // refuse. A request's `none` is the effort's empty choice, as the absence
+  // is; `off`, which the server also reads as none, is kept as written.
+  const draft: Draft = { evidence: readEvidence(stateEntry?.value), questions, extras: [] };
+  const known = new Set(["state", "questions", "model"]);
+  const at = (key: string) => entries.find((e) => e.key === key)?.value;
+  const undetermined = at("undetermined");
+  if (undetermined?.kind === "string" && isOneOf(UNDETERMINED, undetermined.value)) {
+    draft.undetermined = undetermined.value;
+    known.add("undetermined");
+  }
+  const effort = at("reasoning_effort");
+  if (effort?.kind === "string" && isOneOf(REASONING_EFFORTS, effort.value)) {
+    if (effort.value !== "none") draft.reasoningEffort = effort.value;
+    known.add("reasoning_effort");
+  }
+  const include = at("include_reasoning");
+  if (include?.kind === "boolean") {
+    if (include.value) draft.includeReasoning = true;
+    known.add("include_reasoning");
+  }
+  // `model` is dropped: this tab talks to the loaded model, and keeping a
+  // stale name would send a request to something that is not there.
+  draft.extras = entries.filter((e) => !known.has(e.key));
+  return { ok: true, draft };
 }
 
 function readEvidence(node: JsonNode | undefined): Evidence {
@@ -956,6 +1202,19 @@ function readQuestion(id: string, node: JsonNode): ReadQuestion {
   const compression = at("compression");
   if (compression?.kind === "string" && isOneOf(COMPRESSIONS, compression.value)) question.compression = compression.value;
   else if (compression) question.extras = [...question.extras, { key: "compression", value: compression }];
+  // A question's own undetermined option and effort (GitHub #998, #1002),
+  // read as the request's are; on a locate `undetermined` is kept as written
+  // whatever its value, since the builder never sends it from one and the
+  // server refuses it there.
+  const undetermined = at("undetermined");
+  if (undetermined?.kind === "string" && takesUndetermined(kind) && isOneOf(UNDETERMINED, undetermined.value)) question.undetermined = undetermined.value;
+  else if (undetermined) question.extras = [...question.extras, { key: "undetermined", value: undetermined }];
+  // A question's `off` is its own `none`, as the server reads it: kept as
+  // written, the question would seem to take the request's effort.
+  const effort = at("reasoning_effort");
+  const asked = effort?.kind === "string" ? (effort.value === "off" ? "none" : effort.value) : undefined;
+  if (asked !== undefined && isOneOf(REASONING_EFFORTS, asked)) question.reasoningEffort = asked;
+  else if (effort) question.extras = [...question.extras, { key: "reasoning_effort", value: effort }];
   const criteria = at("criteria") ?? at("options");
   if (criteria) applyCriteria(question, criteria);
   // Anything else the caller wrote stays on the question and goes back out as
@@ -966,7 +1225,7 @@ function readQuestion(id: string, node: JsonNode): ReadQuestion {
 
 /** `decide.rs`'s serde aliases: their names and ours are the same field. */
 const ALIASES: Record<string, Primitive | undefined> = { boolean: "noul" };
-const READ_KEYS = ["type", "instructions", "question", "criteria", "options", "digits", "method", "within", "kind", "compression"];
+const READ_KEYS = ["type", "instructions", "question", "criteria", "options", "digits", "method", "within", "kind", "compression", "undetermined", "reasoning_effort"];
 
 /** Whether `value` is one of `values`, narrowing it to their type. */
 const isOneOf = <T extends string>(values: readonly T[], value: string): value is T => (values as readonly string[]).includes(value);

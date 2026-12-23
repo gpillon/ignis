@@ -1,5 +1,6 @@
 import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SpeechStatus } from "../api/model.ts";
+import type { ReasoningEffort } from "../api/request.ts";
 import type { PromptImage } from "../conversation/images.ts";
 import { mergeLoaded } from "../store/docs.ts";
 import { pageStore } from "../store/index.ts";
@@ -54,12 +55,15 @@ export function DecideView({
   drawer,
   onDrawer,
   speech,
+  efforts,
 }: {
   ready: boolean;
   drawer: Drawer;
   onDrawer: (drawer: Drawer) => void;
   /** Whether the speech model can serve, for the prose fields' mics (spec speech/04). */
   speech?: SpeechStatus;
+  /** The loaded model's reasoning efforts, where it names them, offered for a reasoned decision (GitHub #1002). */
+  efforts?: ReasoningEffort[];
 }) {
   const dictatingNow = useDictating();
   const [list, setList] = useState(startList);
@@ -304,6 +308,7 @@ export function DecideView({
         loading={loading}
         dictating={dictatingNow}
         open={drawer === "settings"}
+        efforts={efforts}
         onEdit={edit}
         onSpare={(spare) => change(active.id, (d) => ({ ...d, spare }))}
         onFiles={(files) => void loadFiles(files)}
