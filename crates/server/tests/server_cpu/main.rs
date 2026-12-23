@@ -39,6 +39,8 @@ mod routes;
 mod plan_budget_support;
 #[path = "../support/png.rs"]
 mod png_test_support;
+#[path = "../support/qwen4_enlarged_point.rs"]
+mod qwen4_enlarged_point_support;
 #[path = "../support/reasoning_template.rs"]
 mod reasoning_template;
 #[path = "../support/repo.rs"]
@@ -130,6 +132,7 @@ mod parallel_tool_calls_http;
 mod plan_budget;
 mod playground_http;
 mod qwen4_chat_http;
+mod qwen4_enlarged_point;
 mod qwen4_grammar_real_tokenizer;
 mod qwen4_http;
 mod qwen4_locate_http;

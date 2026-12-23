@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use crate::frontend::{ChatMessage, ChatRenderOptions, FrontendSet, Tokenizer};
 
 pub use decode::{decode_image, decode_image_rgba, image_dimensions, DecodeFailure};
-pub use resize::{smart_resize, Size};
+pub use resize::{resize_bicubic, smart_resize, Size};
 
 /// Side of one vision patch, in pixels.
 pub const PATCH: usize = 16;

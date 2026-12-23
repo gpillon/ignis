@@ -14,12 +14,12 @@
 //! `--profile rtx5090`, its calibration as recorded, unchanged):
 //!
 //! - **The enlarged heads**: the scene's PNG decoded and enlarged to the
-//!   head size with the server's own image processor's resize ([`enlarge`]),
+//!   head size with the server's own image processor's resize (`enlarge`),
 //!   sent as a lossless PNG — on the 32 px grid, so the processor resizes it
 //!   no further — as the whole `state` of a request asking one `point` by
 //!   `"method": "head"`; the answer's pixels mapped back to the scene's own
-//!   by the scale ([`native_point`]) and judged against its target, edges
-//!   included ([`inside`]).
+//!   by the scale (`native_point`) and judged against its target, edges
+//!   included (`inside`).
 //! - **The chain**: the scene's own PNG, the whole `state` of a request
 //!   asking one `point` by `"method": "chain"` under `"undetermined":
 //!   "off"`, the prompt #1018 read the chain on.
@@ -31,13 +31,13 @@
 //! native PNG's decode and the resize, not the PNG encode a served
 //! enlargement would not do.
 //!
-//! **The rule, written before the first run** ([`floor`], [`verdict`]): a
+//! **The rule, written before the first run** (`floor`, `verdict`): a
 //! file passes at a native size when the enlarged heads meet #1018's floors on
 //! both sets of 240 (buttons 230, rectangles 216: the higher of the 27B's
 //! 1,024 px and 4,096 px rates, at the head size the heads read, rounded up)
 //! and **beat the chain**: at least the chain's count on each set, and more
 //! over the two together. The sizes run largest first; a size where both sets
-//! fall [`CLEAR_MISS_SCENES`] or more under their floors ends the file's
+//! fall `CLEAR_MISS_SCENES` or more under their floors ends the file's
 //! ladder, and the harness refuses a smaller size then, or before the larger
 //! one's summary is written. Nothing is asserted on the verdict: it is the
 //! finding's.
@@ -46,15 +46,18 @@
 //! named `1023-<set>`, made once by the commands [`Set::command`] prints
 //! (seeds no earlier study or test read). A manifest that is not the
 //! registered set's is refused rather than read. `IGNIS_ENLARGE_OUT=<dir>`
-//! receives each set's answers and each size's summary as JSON; unset, each
-//! GPU test returns at once.
+//! receives each set's answers and each size's summary as JSON. That
+//! variable unset, a set or the file absent, or the load failing is a skip
+//! outside the GPU profile and a failure under it (`gpu_profile::skip_or_fail`).
 //!
-//! A study run by hand, under the lock, built under the non-default
-//! `measurement` feature, which no profile turns on; one size a leg:
-//! `make gpu-run CMD='IGNIS_GPU_PROFILE=1 IGNIS_QWEN4_POINT_SCENES=<abs dir> IGNIS_ENLARGE_OUT=<abs dir> ./target/x86_64-pc-windows-msvc/debug/deps/qwen4_enlarged_point_gpu-<hash>.exe trellis_rung_1 --ignored --nocapture --test-threads=1'`.
-//! The tests that are not ignored hold the rule, the mapping and the
-//! enlargement on the CPU. Machine-local: CI has neither the files, the
-//! scenes nor a card.
+//! The rule, the mapping, the median and the enlargement are
+//! `support/qwen4_enlarged_point.rs`, which the server's CPU suite holds on CI
+//! (`server_cpu/qwen4_enlarged_point.rs`); this file holds the registered
+//! sets and files and the GPU legs. A study run by hand, under the lock,
+//! built under the non-default `measurement` feature, which no profile turns
+//! on; each size its own test and its own load:
+//! `make gpu-run CMD='IGNIS_GPU_PROFILE=1 IGNIS_QWEN4_POINT_SCENES=<abs dir> IGNIS_ENLARGE_OUT=<abs dir> cargo test -p ignis-server --features cuda,measurement --test qwen4_enlarged_point_gpu trellis_rung_1 -- --ignored --nocapture --test-threads=1'`.
+//! Machine-local: CI has neither the files, the scenes nor a card.
 
 #![cfg(all(feature = "cuda", feature = "measurement"))]
 
@@ -65,6 +68,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME;
 use ignis_core::compute::ModelFamily;
+use ignis_core::gpu_profile;
 use ignis_core::pointing::PointingHead;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
@@ -72,214 +76,10 @@ use tower::ServiceExt;
 
 #[path = "support/media.rs"]
 mod media;
+#[path = "support/qwen4_enlarged_point.rs"]
+mod enlarged_point;
 
-// ── the rule, written before the first run ──────────────────────────────
-
-/// The floor a set of `scenes` is held to: GitHub #1018's floor for the head
-/// set's point at the size the heads read, the file's head size, between
-/// 1,024 and 4,096 px — the higher of the 27B's two rates, buttons 230 of
-/// 240 and rectangles 216 of 240 — rounded up.
-fn floor(rectangles: bool, scenes: usize) -> usize {
-    let (inside, of) = match rectangles {
-        true => (216, 240),
-        false => (230, 240),
-    };
-    (inside * scenes).div_ceil(of)
-}
-
-/// How far under its floor each set must fall for a size to be a clear miss,
-/// which ends the file's ladder: 5% of a set of 240.
-const CLEAR_MISS_SCENES: usize = 12;
-
-/// One set's count: the enlarged heads' and the chain's points inside.
-#[derive(Debug, Clone, Copy)]
-struct Tally {
-    scenes: usize,
-    rectangles: bool,
-    heads: usize,
-    chain: usize,
-}
-
-impl Tally {
-    fn floor(&self) -> usize {
-        floor(self.rectangles, self.scenes)
-    }
-}
-
-/// A native size's verdict, by the rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Verdict {
-    /// Both sets at their floors.
-    floors: bool,
-    /// At least the chain's count on each set, and more over the two.
-    beats: bool,
-    /// Both sets [`CLEAR_MISS_SCENES`] or more under their floors.
-    clear_miss: bool,
-}
-
-impl Verdict {
-    fn pass(&self) -> bool {
-        self.floors && self.beats
-    }
-
-    fn word(&self) -> &'static str {
-        match (self.floors, self.beats) {
-            (true, true) => "PASS",
-            (false, true) => "MISS (floors)",
-            (true, false) => "MISS (the chain)",
-            (false, false) => "MISS (floors and the chain)",
-        }
-    }
-}
-
-fn verdict(buttons: &Tally, rectangles: &Tally) -> Verdict {
-    let sets = [buttons, rectangles];
-    let floors = sets.iter().all(|t| t.heads >= t.floor());
-    let beats = sets.iter().all(|t| t.heads >= t.chain) && buttons.heads + rectangles.heads > buttons.chain + rectangles.chain;
-    let clear_miss = sets.iter().all(|t| t.heads + CLEAR_MISS_SCENES <= t.floor());
-    Verdict { floors, beats, clear_miss }
-}
-
-/// A point in the enlarged image's pixels, in the native image's: the scale
-/// both sides share.
-fn native_point((x, y): (f64, f64), enlarged: u32, native: u32) -> (f64, f64) {
-    let scale = f64::from(native) / f64::from(enlarged);
-    (x * scale, y * scale)
-}
-
-/// Whether `point` falls inside `target` (`[left, top, right, bottom]`),
-/// edges included (#1018's and #1011's `inside`).
-fn inside(point: Option<(f64, f64)>, [left, top, right, bottom]: [f64; 4]) -> bool {
-    matches!(point, Some((x, y)) if x >= left && x <= right && y >= top && y <= bottom)
-}
-
-/// The median, in milliseconds; the mean of the middle two of an even count.
-fn median_ms(times: &[Duration]) -> f64 {
-    let mut ms: Vec<f64> = times.iter().map(|t| t.as_secs_f64() * 1e3).collect();
-    ms.sort_by(f64::total_cmp);
-    match ms.len() {
-        0 => f64::NAN,
-        n if n % 2 == 1 => ms[n / 2],
-        n => (ms[n / 2 - 1] + ms[n / 2]) / 2.0,
-    }
-}
-
-// ── the enlargement: the server's image processor's resize ──────────────
-
-/// `png` decoded and enlarged to `side` x `side` with the resize the
-/// server's image processor applies to an image off its grid
-/// (`ignis_artifact::vision`'s `resize_bicubic`, the reference processor's
-/// antialiased bicubic: Keys cubic convolution, a = -0.5, weights computed
-/// in f64 and kept as f32, each channel accumulated in f32, a horizontal
-/// pass into a u8 intermediate then a vertical one, rounded half to even),
-/// restated here, as that function is not public; a test holds the two to
-/// the same patches. Returns the enlarged PNG (8-bit RGB, lossless) and the
-/// time of the decode and the resize.
-fn enlarge(png: &[u8], side: u32) -> (Vec<u8>, Duration) {
-    let started = Instant::now();
-    let image = ignis_artifact::vision::decode_image(png, u64::MAX).unwrap_or_else(|e| panic!("a scene decodes: {e:?}"));
-    let rgb = bicubic(&image.rgb, image.width as usize, image.height as usize, side as usize, side as usize);
-    let resized = started.elapsed();
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, side, side);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().expect("a PNG header");
-        writer.write_image_data(&rgb).expect("the PNG's pixels");
-    }
-    (out, resized)
-}
-
-/// Keys cubic convolution, a = -0.5.
-fn cubic(x: f64) -> f64 {
-    const A: f64 = -0.5;
-    let x = x.abs();
-    if x < 1.0 {
-        ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
-    } else if x < 2.0 {
-        ((A * x - 5.0 * A) * x + 8.0 * A) * x - 4.0 * A
-    } else {
-        0.0
-    }
-}
-
-/// Per output sample: its first input sample, and the range of its
-/// normalized weights in `weights`.
-struct Taps {
-    starts: Vec<usize>,
-    offsets: Vec<usize>,
-    weights: Vec<f32>,
-}
-
-fn taps(input: usize, output: usize) -> Taps {
-    let mut out = Taps { starts: vec![0; output], offsets: vec![0; output + 1], weights: Vec::new() };
-    let scale = input as f64 / output as f64;
-    let invscale = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
-    let support = 2.0 * if scale >= 1.0 { scale } else { 1.0 };
-    for dst in 0..output {
-        let center = scale * (dst as f64 + 0.5);
-        let begin = ((center - support + 0.5) as i64).max(0);
-        let size = ((center + support + 0.5) as i64).min(input as i64) - begin;
-        out.starts[dst] = begin as usize;
-        out.offsets[dst] = out.weights.len();
-        let mut sum = 0.0f64;
-        for j in 0..size {
-            let weight = cubic(((j + begin) as f64 - center + 0.5) * invscale);
-            out.weights.push(weight as f32);
-            sum += weight;
-        }
-        let first = out.offsets[dst];
-        for weight in &mut out.weights[first..] {
-            *weight = (*weight as f64 / sum) as f32;
-        }
-    }
-    out.offsets[output] = out.weights.len();
-    out
-}
-
-fn to_u8(value: f32) -> u8 {
-    (value as f64).round_ties_even().clamp(0.0, 255.0) as u8
-}
-
-/// The separable resize of an RGB8 frame `w` x `h` to `out_w` x `out_h`.
-fn bicubic(rgb: &[u8], w: usize, h: usize, out_w: usize, out_h: usize) -> Vec<u8> {
-    let (horizontal, vertical) = (taps(w, out_w), taps(h, out_h));
-    let mut temp = vec![0u8; h * out_w * 3];
-    for y in 0..h {
-        for x in 0..out_w {
-            let mut source = (y * w + horizontal.starts[x]) * 3;
-            let mut value = [0.0f32; 3];
-            for &weight in &horizontal.weights[horizontal.offsets[x]..horizontal.offsets[x + 1]] {
-                for c in 0..3 {
-                    value[c] += weight * rgb[source + c] as f32;
-                }
-                source += 3;
-            }
-            for c in 0..3 {
-                temp[(y * out_w + x) * 3 + c] = to_u8(value[c]);
-            }
-        }
-    }
-    let mut out = vec![0u8; out_h * out_w * 3];
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let mut source = (vertical.starts[y] * out_w + x) * 3;
-            let mut value = [0.0f32; 3];
-            for &weight in &vertical.weights[vertical.offsets[y]..vertical.offsets[y + 1]] {
-                for c in 0..3 {
-                    value[c] += weight * temp[source + c] as f32;
-                }
-                source += out_w * 3;
-            }
-            for c in 0..3 {
-                out[(y * out_w + x) * 3 + c] = to_u8(value[c]);
-            }
-        }
-    }
-    out
-}
+use enlarged_point::{enlarge, inside, median_ms, native_point, verdict, Kind, Tally};
 
 // ── the sets and the files, written before the first run ────────────────
 
@@ -294,7 +94,7 @@ struct Set {
     name: &'static str,
     side: u32,
     seed: u64,
-    rectangles: bool,
+    kind: Kind,
 }
 
 impl Set {
@@ -304,9 +104,9 @@ impl Set {
 
     /// The command that makes it, run from the repository's root.
     fn command(&self) -> String {
-        let maker = match self.rectangles {
-            true => "rectangles.py",
-            false => "scenes.py --varied",
+        let maker = match self.kind {
+            Kind::Rectangles => "rectangles.py",
+            Kind::Buttons => "scenes.py --varied",
         };
         format!(
             "python tools/pointing-scenes/{maker} --side {} --seed {} --n {SCENES} --out <IGNIS_QWEN4_POINT_SCENES>/1023-{}",
@@ -343,8 +143,8 @@ fn nvfp4_path() -> PathBuf {
     ignis_core::flash_next::qwen4_nvfp4_dir().join(QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)
 }
 
-const fn set(name: &'static str, side: u32, seed: u64, rectangles: bool) -> Set {
-    Set { name, side, seed, rectangles }
+const fn set(name: &'static str, side: u32, seed: u64, kind: Kind) -> Set {
+    Set { name, side, seed, kind }
 }
 
 const FILES: [File; 2] = [
@@ -355,9 +155,9 @@ const FILES: [File; 2] = [
         head_cells: 6_400,
         head_side: 2_560,
         rungs: [
-            Some(Rung { buttons: set("T2048B", 2048, 202_612_232_301, false), rectangles: set("T2048R", 2048, 202_612_232_302, true) }),
-            Some(Rung { buttons: set("T1536B", 1536, 202_612_232_303, false), rectangles: set("T1536R", 1536, 202_612_232_304, true) }),
-            Some(Rung { buttons: set("T1024B", 1024, 202_612_232_305, false), rectangles: set("T1024R", 1024, 202_612_232_306, true) }),
+            Some(Rung { buttons: set("T2048B", 2048, 202_612_232_301, Kind::Buttons), rectangles: set("T2048R", 2048, 202_612_232_302, Kind::Rectangles) }),
+            Some(Rung { buttons: set("T1536B", 1536, 202_612_232_303, Kind::Buttons), rectangles: set("T1536R", 1536, 202_612_232_304, Kind::Rectangles) }),
+            Some(Rung { buttons: set("T1024B", 1024, 202_612_232_305, Kind::Buttons), rectangles: set("T1024R", 1024, 202_612_232_306, Kind::Rectangles) }),
         ],
     },
     File {
@@ -367,8 +167,8 @@ const FILES: [File; 2] = [
         head_cells: 4_096,
         head_side: 2_048,
         rungs: [
-            Some(Rung { buttons: set("N1536B", 1536, 202_612_232_307, false), rectangles: set("N1536R", 1536, 202_612_232_308, true) }),
-            Some(Rung { buttons: set("N1024B", 1024, 202_612_232_309, false), rectangles: set("N1024R", 1024, 202_612_232_310, true) }),
+            Some(Rung { buttons: set("N1536B", 1536, 202_612_232_307, Kind::Buttons), rectangles: set("N1536R", 1536, 202_612_232_308, Kind::Rectangles) }),
+            Some(Rung { buttons: set("N1024B", 1024, 202_612_232_309, Kind::Buttons), rectangles: set("N1024R", 1024, 202_612_232_310, Kind::Rectangles) }),
             None,
         ],
     },
@@ -401,22 +201,28 @@ struct Scene {
     instruction: String,
 }
 
-/// `set`'s scenes; a manifest that is not the registered set's is refused.
-fn scenes(set: &Set) -> Vec<Scene> {
+/// `set`'s scenes, `None` where the profile allows a skip; a manifest that
+/// is not the registered set's is refused.
+fn scenes(set: &Set) -> Option<Vec<Scene>> {
     let path = set.dir().join("manifest.json");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}; make the set with `{}`", path.display(), set.command()));
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        gpu_profile::skip_or_fail(&format!("scenes absent: {}; make them with `{}`", path.display(), set.command()));
+        return None;
+    };
     let manifest: Manifest = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let rectangles = manifest.source.as_deref().is_some_and(|source| source.starts_with("rectangles.py"));
+    let kind = match manifest.source.as_deref().is_some_and(|source| source.starts_with("rectangles.py")) {
+        true => Kind::Rectangles,
+        false => Kind::Buttons,
+    };
     assert_eq!(
-        (manifest.side, manifest.seed, manifest.scenes.len(), rectangles),
-        (set.side, Some(set.seed), SCENES, set.rectangles),
+        (manifest.side, manifest.seed, manifest.scenes.len(), kind),
+        (set.side, Some(set.seed), SCENES, set.kind),
         "{} is not the registered set {}: make it with `{}`",
         path.display(),
         set.name,
         set.command()
     );
-    manifest.scenes
+    Some(manifest.scenes)
 }
 
 /// The model loaded; dropping it shuts it down, which releases the card.
@@ -434,8 +240,12 @@ impl Drop for Loaded {
     }
 }
 
-/// `main`'s load of `path` under `--profile rtx5090`, no config file read.
-fn load(path: &Path) -> (Loaded, Option<ignis_core::pointing::Calibration>) {
+/// `main`'s load of `path` under `--profile rtx5090`, no config file read;
+/// `None` where the profile allows a skip.
+fn load(path: &Path) -> Option<(Loaded, Option<ignis_core::pointing::Calibration>)> {
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
+        return None;
+    }
     let args: Vec<String> =
         ["--profile", "rtx5090", "--reuse-retained-host", "0", "--model-idle-unload", "0", "--model-loop-guard", "off"]
             .map(String::from)
@@ -447,12 +257,16 @@ fn load(path: &Path) -> (Loaded, Option<ignis_core::pointing::Calibration>) {
     };
     let model = ModelFamily::Qwen4_35bA3b.model_id().to_owned();
     let config = ignis_server::config::Config { model, model_named: true, ..config };
-    let loaded = ignis_server::load::prepare_model(&config, path)
-        .and_then(ignis_server::load::load_model)
-        .unwrap_or_else(|e| panic!("load {}: {e}", path.display()));
+    let loaded = match ignis_server::load::prepare_model(&config, path).and_then(ignis_server::load::load_model) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {}: {e}", path.display()));
+            return None;
+        }
+    };
     let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(180));
     let calibration = server.active().calibration;
-    (Loaded { app: Some(server.app()), model: Some(loaded.model) }, calibration)
+    Some((Loaded { app: Some(server.app()), model: Some(loaded.model) }, calibration))
 }
 
 /// One `point` over `png`, the whole `state`, with `fields` beside its
@@ -493,7 +307,7 @@ struct Times {
 /// One set read both ways: its tally, its times.
 async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out: &Path) -> (Tally, Times) {
     let started = Instant::now();
-    let mut tally = Tally { scenes: scenes.len(), rectangles: set.rectangles, heads: 0, chain: 0 };
+    let mut tally = Tally { scenes: scenes.len(), kind: set.kind, heads: 0, chain: 0 };
     let mut times = Times::default();
     let mut rows = Vec::with_capacity(scenes.len());
     for scene in scenes {
@@ -544,11 +358,11 @@ async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out:
     (tally, times)
 }
 
-/// `rung` of `file` read once: refused before the larger size's summary, and
-/// after a clear miss there.
-async fn rung(file: &File, index: usize) {
+/// `file`'s rung `index` read once: refused before the larger size's
+/// summary, and after a clear miss there.
+async fn read_rung(file: &File, index: usize) {
     let Some(out) = out_dir() else {
-        println!("IGNIS_ENLARGE_OUT unset: nothing read");
+        gpu_profile::skip_or_fail("IGNIS_ENLARGE_OUT unset: no directory for the answers and the summary");
         return;
     };
     let rung = file.rungs[index].as_ref().expect("a registered rung");
@@ -565,8 +379,9 @@ async fn rung(file: &File, index: usize) {
     }
     let summary = summary_path(&out, file, side);
     assert!(!summary.exists(), "{}: this size was read already, and a set is read once", summary.display());
-    let (buttons, rectangles) = (scenes(&rung.buttons), scenes(&rung.rectangles));
-    let (loaded, calibration) = load(&(file.path)());
+    let Some(buttons) = scenes(&rung.buttons) else { return };
+    let Some(rectangles) = scenes(&rung.rectangles) else { return };
+    let Some((loaded, calibration)) = load(&(file.path)()) else { return };
     let calibration = calibration.unwrap_or_else(|| panic!("{}: the file's content hash has no calibration", file.name));
     assert_eq!(calibration.head, file.head, "{}: the pointing head #1018 chose", file.name);
     assert_eq!(
@@ -613,7 +428,7 @@ async fn rung(file: &File, index: usize) {
 }
 
 fn run(file: &File, index: usize) {
-    tokio::runtime::Runtime::new().expect("a runtime").block_on(rung(file, index));
+    tokio::runtime::Runtime::new().expect("a runtime").block_on(read_rung(file, index));
 }
 
 #[test]
@@ -644,120 +459,4 @@ fn nvfp4_rung_1_native_1536_px() {
 #[ignore = "a study run by hand under the GPU lock: needs Qwen4-35B-A3B's NVFP4 file, the sets and IGNIS_ENLARGE_OUT"]
 fn nvfp4_rung_2_native_1024_px() {
     run(&FILES[1], 1);
-}
-
-// ── the rule, the mapping and the enlargement, on the CPU ───────────────
-
-fn tally(rectangles: bool, heads: usize, chain: usize) -> Tally {
-    Tally { scenes: 240, rectangles, heads, chain }
-}
-
-#[test]
-fn the_floors_are_the_studys_at_the_head_size() {
-    assert_eq!((floor(false, 240), floor(true, 240)), (230, 216));
-}
-
-#[test]
-fn a_size_passes_on_both_floors_and_over_the_chain() {
-    // #1011's trellis figures at 3,072 px, and #1018's NVFP4 ones at 4,096 px:
-    // level with the chain on one set, over it on the two together.
-    assert_eq!(verdict(&tally(false, 231, 209), &tally(true, 239, 233)).word(), "PASS");
-    assert_eq!(verdict(&tally(false, 235, 210), &tally(true, 240, 240)).word(), "PASS");
-    assert!(verdict(&tally(false, 230, 229), &tally(true, 216, 216)).pass());
-}
-
-#[test]
-fn a_size_misses_under_a_floor_or_level_with_the_chain() {
-    // #1018's trellis file at 2,048 px: two buttons under the floor, over the chain.
-    assert_eq!(verdict(&tally(false, 228, 216), &tally(true, 237, 237)).word(), "MISS (floors)");
-    // Level with the chain over the two sets is not beating it.
-    assert_eq!(verdict(&tally(false, 232, 232), &tally(true, 240, 240)).word(), "MISS (the chain)");
-    // Under the chain on one set, over it on the two together.
-    assert_eq!(verdict(&tally(false, 240, 230), &tally(true, 230, 235)).word(), "MISS (the chain)");
-    assert_eq!(verdict(&tally(false, 200, 220), &tally(true, 210, 236)).word(), "MISS (floors and the chain)");
-}
-
-#[test]
-fn a_clear_miss_is_both_sets_twelve_scenes_under_their_floors() {
-    assert!(verdict(&tally(false, 218, 200), &tally(true, 204, 200)).clear_miss);
-    assert!(!verdict(&tally(false, 219, 200), &tally(true, 204, 200)).clear_miss);
-    assert!(!verdict(&tally(false, 218, 200), &tally(true, 205, 200)).clear_miss);
-    // #1018's NVFP4 file at 1,536 px: thirteen buttons under, rectangles over.
-    assert!(!verdict(&tally(false, 217, 209), &tally(true, 240, 237)).clear_miss);
-}
-
-#[test]
-fn the_heads_point_maps_back_by_the_scale() {
-    assert_eq!(native_point((1280.0, 640.0), 2560, 1024), (512.0, 256.0));
-    assert_eq!(native_point((2560.0, 0.0), 2560, 2048), (2048.0, 0.0));
-    assert_eq!(native_point((2047.0, 1024.0), 2048, 1536), (1535.25, 768.0));
-}
-
-#[test]
-fn a_point_on_the_targets_edge_is_inside() {
-    let target = [10.0, 20.0, 30.0, 40.0];
-    assert!(inside(Some((10.0, 20.0)), target));
-    assert!(inside(Some((30.0, 40.0)), target));
-    assert!(!inside(Some((30.5, 40.0)), target));
-    assert!(!inside(Some((20.0, 19.9)), target));
-    assert!(!inside(None, target));
-}
-
-#[test]
-fn the_median_of_an_even_count_is_the_middle_twos_mean() {
-    let ms = |v: &[u64]| v.iter().map(|&m| Duration::from_millis(m)).collect::<Vec<_>>();
-    assert_eq!(median_ms(&ms(&[3, 1, 2])), 2.0);
-    assert_eq!(median_ms(&ms(&[4, 1, 3, 2])), 2.5);
-}
-
-/// A native RGB PNG `side` px square with edges the cubic overshoots: flat
-/// blocks of opposite colours under a deterministic noise.
-fn native_png(side: u32) -> Vec<u8> {
-    let mut state = 0x2026_1223_u64;
-    let mut rgb = Vec::with_capacity((side * side * 3) as usize);
-    for y in 0..side {
-        for x in 0..side {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            let block = if (x / 37 + y / 53) % 2 == 0 { 250u8 } else { 5 };
-            let noise = (state >> 59) as u8;
-            rgb.extend([block.wrapping_add(noise), (x % 256) as u8, block ^ noise]);
-        }
-    }
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, side, side);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().expect("a PNG header");
-        writer.write_image_data(&rgb).expect("the PNG's pixels");
-    }
-    out
-}
-
-/// The enlargement gives the image encoder the patches the server's own
-/// processor gives when it resizes the native image to the same size (its
-/// lower pixel bound raised to the head size's area): the same filter.
-#[test]
-fn the_enlargement_is_the_processors_own_resize() {
-    for (native, head) in [(2048, 2560), (1536, 2560), (1024, 2560), (1536, 2048), (1024, 2048)] {
-        let processor = media::processor(ignis_artifact::vision::ProcessorOptions {
-            min_pixels: u64::from(head) * u64::from(head),
-            max_pixels: 1 << 28,
-            max_encoded_media_bytes: 1 << 30,
-            max_decoded_pixels: 1 << 28,
-            max_raw_patches: 1 << 24,
-            max_vision_tokens: 1 << 20,
-        });
-        let png = native_png(native);
-        let (enlarged, _) = enlarge(&png, head);
-        let by_processor = processor.prepare_media(0, &png).expect("the processor resizes the native image");
-        let by_enlargement = processor.prepare_media(0, &enlarged).expect("the processor takes the enlarged image");
-        let cells = u64::from(head / 32) * u64::from(head / 32);
-        assert_eq!(
-            (by_processor.grid.vision_tokens(), by_enlargement.grid.vision_tokens()),
-            (cells, cells),
-            "{native} -> {head} px: both at the head size"
-        );
-        assert!(by_processor.patches == by_enlargement.patches, "{native} -> {head} px: the same patches");
-    }
 }
