@@ -242,6 +242,7 @@ edited by hand.
 
 ## Decide: locate (`decide-locate`)
 
+- 2026-12-23 [Qwen4-35B-A3B's `locate` with a `found` rule measured on it: the heads' shortlist and the labelled `choice` alone on fresh sets](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md): Registered before the first run; the verdicts follow below.
 - 2026-12-22 [Qwen4-35B-A3B's labelled `choice` over every segment misses the 27B's `locate` bars from four segments: its picks hold, its `found` does not](2026-12-22-qwen4-35b-a3b-locate-by-labelled-choice.md): RTX 5090, trellis file: over windows of 4 to 64 segments the labelled `choice` misses spec 22's floors at every rung, prose from 4 (right 56/108, `found` rejecting right picks); logs alone hold to 32. Not served.
 - 2026-12-22 [Qwen4-35B-A3B's attention heads held to the 27B's `locate` bars](2026-12-22-qwen4-35b-a3b-locate-by-its-attention-heads.md): RTX 5090, both files, both captures: miss. The vote beats this model's labelled choice but misses the 27B's records floor; the shortlist misses short records and prose pointers, its heads keeping a gold sentence in their first 16 to 190K.
 - 2026-09-28 [Zero-decode locate for very long texts: logs fold, heads narrow, a labelled choice decides; prose read by heads in windows](2026-09-28-zero-decode-locate-very-long-logs-and-prose.md): Folding a log, with end heads keeping 5 templates and 16 rows and a `choice` deciding, finds the line 21/23 on a fresh 100K-1M cluster capture (median 2.6 s); in prose the `choice` picks a gold sentence 91.7% to 200K, 7/12 at 1M.

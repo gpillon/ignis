@@ -15,6 +15,21 @@ pub struct TappedPrompt<'e> {
     pub logits: Vec<f32>,
 }
 
+/// GitHub #1019 (test-only): a prefix [`FlashNextEngine::tapped_prefix`]
+/// prefilled once, its prompt checkpoint and its n-gram context at its end.
+pub struct TappedPrefix<'e> {
+    checkpoint: crate::seq::SeqCheckpoint<'e>,
+    context: NgramContext,
+    tokens: usize,
+}
+
+impl TappedPrefix<'_> {
+    /// The prefix's length in tokens.
+    pub fn tokens(&self) -> usize {
+        self.tokens
+    }
+}
+
 impl FlashNextEngine {
     /// `tokens` prefilled from position 0 on a fresh sequence with the
     /// attention-score tap armed as `tap` names, drawing greedily at the last
@@ -74,6 +89,80 @@ impl FlashNextEngine {
             }
             Ok(logits)
         })?;
+        let logits = prefilled?;
+        Ok((TappedPrompt { seq, context, logits }, scores))
+    }
+
+    /// GitHub #1019 (test-only): `tokens` prefilled once on a fresh sequence,
+    /// nothing tapped, and kept as a **prompt checkpoint** in retained slot
+    /// 0, so that each prompt extending it ([`Self::tapped_prompt_after`])
+    /// prefills only its own tokens — as the served shortlist reads a
+    /// window's questions and its content-free baseline over one prefix.
+    /// `next` is the token every such prompt holds right after `tokens`.
+    ///
+    /// The load needs a retained slot (`retained_device_slots` or
+    /// `retained_host_slots` at least 1), and one prefix stands at a time:
+    /// drop it before the next.
+    #[doc(hidden)]
+    pub fn tapped_prefix(&self, tokens: &[u32], next: u32) -> Result<TappedPrefix<'_>, String> {
+        let page = 64usize;
+        if tokens.len() <= page {
+            return Err(format!("a shared prefix of {} tokens sits inside its first page", tokens.len()));
+        }
+        let mut seq = self.pool.alloc((tokens.len() + 2 * page) as u32)?;
+        let mut context = self.table.new_context();
+        let start = seq.stats().position;
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let table = &self.table;
+        let mut fill = |out: &mut [u8]| table.stage(&mut context, tokens, out);
+        prefill_flash_next_deferred(
+            &self.model,
+            &self.pool,
+            &mut seq,
+            &ids,
+            start,
+            Some(next),
+            false,
+            false,
+            0,
+            0,
+            LaneDraw::free(SamplingParams::greedy()),
+            &mut fill,
+            None,
+            None,
+            None,
+        )?;
+        let checkpoint = seq
+            .capture_checkpoint(tokens.len() as u32, 0)
+            .map_err(|e| format!("capture the shared prefix's checkpoint: {e}"))?;
+        drop(seq);
+        Ok(TappedPrefix { checkpoint, context, tokens: tokens.len() })
+    }
+
+    /// GitHub #1019 (test-only): a prompt that extends `prefix` by `suffix`,
+    /// prefilled from the prefix's checkpoint with the attention-score tap
+    /// armed as `tap` names (its query and span count from position 0 of the
+    /// whole prompt): the standing prompt and the scores, as
+    /// [`Self::tapped_prompt`] gives them for the whole prompt.
+    #[doc(hidden)]
+    pub fn tapped_prompt_after<'e>(
+        &'e self,
+        prefix: &TappedPrefix<'e>,
+        suffix: &[u32],
+        tap: &ScoreTap,
+    ) -> Result<(TappedPrompt<'e>, AttentionScores), String> {
+        let total = prefix.tokens + suffix.len();
+        if suffix.len() < 2 || tap.query < prefix.tokens as u64 || tap.query >= total as u64 {
+            return Err(format!(
+                "the tap's query {} is not a position of the {}-token suffix after the {}-token prefix",
+                tap.query,
+                suffix.len(),
+                prefix.tokens
+            ));
+        }
+        let mut seq = self.pool.alloc_from_checkpoint((total + 128) as u32, &prefix.checkpoint)?;
+        let mut context = prefix.context.clone();
+        let (prefilled, scores) = with_score_tap(tap, || self.tapped_text_span(&mut seq, &mut context, suffix))?;
         let logits = prefilled?;
         Ok((TappedPrompt { seq, context, logits }, scores))
     }

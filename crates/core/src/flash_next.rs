@@ -809,7 +809,7 @@ mod prefill_graphs;
 #[cfg(feature = "attn-tap")]
 mod attention_tap;
 #[cfg(feature = "attn-tap")]
-pub use attention_tap::TappedPrompt;
+pub use attention_tap::{TappedPrefix, TappedPrompt};
 
 /// A loaded Flash-Next model and everything it runs on. Field order is drop
 /// order: the model goes before the pool it captured graphs against, the
