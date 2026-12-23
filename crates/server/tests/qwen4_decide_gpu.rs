@@ -632,11 +632,14 @@ async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_const
     let model = loaded.model.as_ref().expect("the model is only taken by Drop");
     println!("{what} answer labels of one token: {}", model.alphabet.len());
     // What the file under test serves, by its studies (GitHub #1018, #1019),
-    // and never from the load under test: each standard file serves a head
-    // `point` and a `locate` over logs.
+    // and never from the load under test: the NVFP4 leg loads the served
+    // file, which answers a head `point` and a `locate` over logs; the
+    // trellis leg loads the `.ninfer` source in `IGNIS_QWEN4_DIR`, whose
+    // content nobody calibrated, so the chain answers and a `locate` is
+    // refused as uncalibrated.
     let (points, locates) = match ignis_core::flash_next::qwen4_test_experts_nvfp4() {
         true => (true, true),
-        false => (true, true),
+        false => (false, false),
     };
     refusals(app, &what, locates).await;
     score(app, &what).await;
