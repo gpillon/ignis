@@ -81,7 +81,7 @@ use ignis_artifact::{FrontendSet, Reader};
 use ignis_core::compute::ModelFamily;
 use ignis_core::decision::AnswerAlphabet;
 use ignis_core::flash_next::{
-    qwen4_test_artifact, qwen4_test_experts_nvfp4, qwen4_test_options, EngineOptions, FlashNextEngine,
+    qwen4_test_artifact, qwen4_test_experts_nvfp4, qwen4_test_options, EngineOptions, FlashNextEngine, PrefixKeep,
 };
 use ignis_core::fn_attn_tap::{ScoreTap, QWEN4_ATTENTION_LAYERS, QWEN4_Q_HEADS};
 use ignis_core::gpu_profile;
@@ -93,7 +93,10 @@ use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 use serde::Deserialize;
 
-use locate::{CONTENT_FREE, Scaffold, evidence, map_segments, user_text, variant_name, variants_named};
+use locate::{
+    CONTENT_FREE, Scaffold, SharePrefix, evidence, map_segments, share_prefix_named, shared_prefix_len, user_text,
+    variant_name, variants_named,
+};
 use locate_tap::{KvMode, f32_to_f16};
 
 /// The longest `generate.py` state, a 1,000-line log, renders about 18K
@@ -192,7 +195,12 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
     // state's prompts share once (a prompt checkpoint in the one retained
     // slot) and each prompt's own tokens after it, as the served shortlist
     // reads a window's questions and baseline over one prefix.
-    let share_prefix = std::env::var("IGNIS_LOCATE_SHARE_PREFIX").is_ok_and(|v| v == "1");
+    let share = share_prefix_named(
+        std::env::var("IGNIS_LOCATE_SHARE_PREFIX").ok().as_deref(),
+        std::env::var("IGNIS_LOCATE_SHARE_MODE").ok().as_deref(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let share_prefix = share != SharePrefix::Whole;
     let options = qwen4_test_options(EngineOptions {
         prefill_chunk_tokens: chunk,
         max_context_tokens: max_context,
@@ -346,25 +354,16 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
         });
         if share_prefix && !standing {
             shared = None;
-            // The variants' common tokens, less a margin: another question
-            // over the same state may tokenize its instruction's first
-            // characters into the text before them.
             let first = &prepared[0].1;
-            let common = prepared
-                .iter()
-                .map(|(_, tokens, _)| first.iter().zip(tokens).take_while(|(a, b)| a == b).count())
-                .min()
-                .unwrap_or(0);
-            let length = common.saturating_sub(8);
-            if length > span_end && length > 64 {
+            let prompts: Vec<&[u32]> = prepared.iter().map(|(_, tokens, _)| tokens.as_slice()).collect();
+            if let Some(length) = shared_prefix_len(&prompts, span_end, 8, 64) {
                 let prefix_started = Instant::now();
-                // `IGNIS_LOCATE_SHARE_MODE`: `checkpoint` (the default, the
-                // next token named), `checkpoint-bare` (none named) or
-                // `snapshot` (the prefix's sequence restored from the host).
-                let mode = std::env::var("IGNIS_LOCATE_SHARE_MODE").unwrap_or_else(|_| "checkpoint".to_owned());
-                let next = (mode == "checkpoint").then_some(first[length]);
+                let (next, keep) = match share {
+                    SharePrefix::Checkpoint { name_next } => (name_next.then_some(first[length]), PrefixKeep::Checkpoint),
+                    _ => (None, PrefixKeep::Snapshot),
+                };
                 let prefix = engine
-                    .tapped_prefix(&first[..length], next, mode == "snapshot")
+                    .tapped_prefix(&first[..length], next, keep)
                     .unwrap_or_else(|e| panic!("{}: the shared prefix: {e}", question.id));
                 eprintln!(
                     "  {} shared prefix of {length} tokens ({:.1} s)",

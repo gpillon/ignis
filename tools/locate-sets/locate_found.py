@@ -16,6 +16,7 @@ does the I/O around them:
                none is missing (a fold's level 2 past 16 rows waits on a dump)
     calibrate  choose prose's last step, then each route's `found` and cut
     verdict    judge each kind, arm and route on the fresh sets
+    climb      the labelled `choice` alone's next rung for each kind still holding
 
 **Routes.** `shortlist/read` (the heads' first 16 of a log, records or
 prose, read whole), `shortlist/fold` (a log folded: the end heads keep five
@@ -686,28 +687,26 @@ def last_outcomes(question, view, family, want, answers, heads=None):
     out = {}
     targets = set(question["targets"])
     for c in want:
+        # every candidate's `found` is `found_rules.found_of`'s, from what
+        # its own requests answered
+        request = "hidden" if c == "undetermined" else "plain"
+        p = probabilities(got[request], view)
+        at = argmax(p)
+        pick = view.segments[at]
+        read = {"pick_p": p[at]}
         if c == "undetermined":
-            p = probabilities(got["hidden"], view)
-            at = argmax(p)
-            found = 1.0 - float(got["hidden"].get("undetermined") or 0.0)
-        else:
-            p = probabilities(got["plain"], view)
-            at = plain_pick
-            if c == "none":
-                p_none = float(got["none"]["p"].get("none", 0.0))
-                found = R.found_of("none", family, {"p_none": p_none,
-                                                    "p_yes": got["yesno"]["yes"] if "yesno" in got else None}, 0)
-            elif c == "picked":
-                found = float(got[f"picked:{view.labels[at]}"]["yes"])
-            elif c == "pick":
-                found = p[at]
-            else:
-                found = R.heads_z({s: heads[s] for s in view.segments}).get(str(view.segments[at]))
+            read["undetermined"] = float(got["hidden"].get("undetermined") or 0.0)
+        elif c == "none":
+            read["p_none"] = float(got["none"]["p"].get("none", 0.0))
+            read["p_yes"] = got["yesno"]["yes"] if "yesno" in got else None
+        elif c == "picked":
+            read["picked"] = {str(pick): float(got[f"picked:{view.labels[at]}"]["yes"])}
+        elif c == "heads":
+            read["heads_z"] = R.heads_z({s: heads[s] for s in view.segments})
         pointers = [view.segments[i] for i in range(len(p)) if i == at or p[i] >= POINTER_SHARE]
-        out[c] = {"pick": view.segments[at], "pick_right": view.segments[at] in targets, "found": found,
+        out[c] = {"pick": pick, "pick_right": pick in targets, "found": R.found_of(c, family, read, pick),
                   "pointers": pointers, "prefills": R.prefills(c, family)}
     return out
-
 
 # ---------------------------------------------------------------------------
 # routes
@@ -746,24 +745,18 @@ def shortlist_read(q, r, alphabet, want, steps, answers, sentence_scores=None):
     targets = set(q["targets"])
     mu = sum(heads.values()) / len(heads)
     sd = math.sqrt(sum((v - mu) ** 2 for v in heads.values()) / len(heads)) + 1e-12
+    # the picked paragraph's sentences, each labelled, its title shown unlabelled
+    slabels = alphabet[:len(sentences)]
+    sview = View("\n".join(f"   {lines[i]}" if lines[i].startswith("# ") else f"{slabels[sentences.index(i)]}: {lines[i]}"
+                           for i in range(a, b + 1)), slabels, sentences, q["instruction"], "sentence")
     for step in steps - {"plain"}:
         if step == "paragraph-choice":
-            slabels = alphabet[:len(sentences)]
-            sl = []
-            for i in range(a, b + 1):
-                sl.append(f"   {lines[i]}" if lines[i].startswith("# ") else f"{slabels[sentences.index(i)]}: {lines[i]}")
-            sview = View("\n".join(sl), slabels, sentences, q["instruction"], "sentence")
             sp = probabilities(ask_or_need(answers, sview, ["plain"])["plain"], sview)
             pick = sentences[argmax(sp)]
             pick_p = pp[at] * sp[argmax(sp)]
         else:
             pick = best_in(para)
             pick_p = pp[at]
-            slabels = alphabet[:len(sentences)]
-            sl = []
-            for i in range(a, b + 1):
-                sl.append(f"   {lines[i]}" if lines[i].startswith("# ") else f"{slabels[sentences.index(i)]}: {lines[i]}")
-            sview = View("\n".join(sl), slabels, sentences, q["instruction"], "sentence")
         # each pointed paragraph names its sentence: the picked one, the rest
         # their heads' first shortlisted sentence
         pointers = [pick] + [max((s for s in r["shortlist"] if of[s] == p), key=lambda s: heads[s])
@@ -771,14 +764,13 @@ def shortlist_read(q, r, alphabet, want, steps, answers, sentence_scores=None):
         results = {}
         for c in want:
             if c in ("none", "undetermined"):
-                found = out["plain"][c]["found"]
-            elif c == "picked":
-                label = sview.labels[sview.segments.index(pick)]
-                found = float(ask_or_need(answers, sview, [f"picked:{label}"])[f"picked:{label}"]["yes"])
-            elif c == "pick":
-                found = pick_p
+                found = out["plain"][c]["found"]       # read over the 16 inside their paragraphs
             else:
-                found = (scores[pick] - mu) / sd
+                read = {"pick_p": pick_p, "heads_z": {str(pick): (scores[pick] - mu) / sd}}
+                if c == "picked":
+                    label = sview.labels[sview.segments.index(pick)]
+                    read["picked"] = {str(pick): float(ask_or_need(answers, sview, [f"picked:{label}"])[f"picked:{label}"]["yes"])}
+                found = R.found_of(c, "prose", read, pick)
             results[c] = {"pick": pick, "pick_right": pick in targets, "found": found, "pointers": pointers,
                           "prefills": R.prefills(c, "prose", step)}
         out[step] = results
@@ -853,7 +845,7 @@ def load_questions(dirs):
     return out
 
 
-def ladder_questions(sets, rungs, seed_tag):
+def ladder_questions(sets, rungs, seed_tag, fold_only=None):
     """Windows of every question of `sets` ({name: dir}) at each rung: logs
     and records `choice_ladder.cut`'s (a removed line's window at its twin's
     position), prose `found_rules.paragraph_window`'s, its gold paragraphs
@@ -862,6 +854,8 @@ def ladder_questions(sets, rungs, seed_tag):
     for name, d in sets.items():
         manifest = read_json(os.path.join(d, "manifest.json"))
         for q in manifest["questions"]:
+            if fold_only and name in fold_only and (q.get("segments") or 0) >= fold_only[name]:
+                continue                  # a length registered for the fold alone
             family = L.family_of(name, q) if name in ("R3", "P3", "P3abs", "J3") else q.get("family", "logs")
             state = L.state_of(name, q, manifest) if name == "R3" else q["state"]
             variant = L.variant_of(name, q) if name in ("R3", "P3abs") else variant_of({**q, "family": family})
@@ -871,10 +865,7 @@ def ladder_questions(sets, rungs, seed_tag):
                 if family == "prose":
                     lines = state.split("\n")
                     seed = f"{seed_tag}:{name}:{q['id']}:{n}"
-                    if q.get("targets"):
-                        cut = R.paragraph_window(lines, q["targets"], n, seed)
-                    else:
-                        cut = R.paragraph_window(lines, [], n, seed)
+                    cut = R.paragraph_window(lines, q.get("targets") or [], n, seed)
                     if cut is None:
                         continue
                     window, targets = "\n".join(cut[0]), cut[1]
@@ -977,7 +968,8 @@ def load_plan(config):
     for route, dirs in config["routes"].items():
         if route.startswith("choice/read"):
             rungs = config["rungs"][route]
-            qs = ladder_questions(dirs, sorted({n for ns in rungs.values() for n in ns}), config.get("seed", "1019"))
+            qs = ladder_questions(dirs, sorted({n for ns in rungs.values() for n in ns}), config.get("seed", "1019"),
+                                  config.get("fold_only"))
             plan[route] = [q for q in qs if q["rung"] in rungs.get(q["family"], [])]
             continue
         qs = list(load_questions(dirs).values())
@@ -1137,7 +1129,8 @@ def by_length(family, rows, cut):
             absent = [r for r in sub if r["absent"] == kind]
             entry[f"{kind} flagged"] = [sum(1 for r in absent if r["found"] is not None and r["found"] < cut), len(absent)]
         if family == "prose" and present:
-            entry["f1"] = round(sum(r["f1"] if r in right else 0.0 for r in present) / len(present), 4)
+            named = [r for r in present if r["found"] is not None and r["found"] >= cut]
+            entry["f1"] = round(sum(r["f1"] for r in named) / len(present), 4)
         out[str(n)] = entry
     return out
 
@@ -1182,6 +1175,7 @@ def verdict(args):
                     long_rows = [r for r in rr if r["set"] != short_set]
                     short_rows = [r for r in rr if r["set"] == short_set and r["absent"] is None]
                     by_rung[n] = R.judge_route(family, long_rows, short_rows, rule["cut"])
+                    by_rung[n]["by_length"] = by_length(family, long_rows, rule["cut"])
                 limit = R.ladder_limit({n: v["pass"] for n, v in by_rung.items()})
                 report[key] = {"rungs": by_rung, "limit": limit, "pass": limit is not None and limit >= R.USEFUL,
                                "rule": rule}
@@ -1222,6 +1216,25 @@ def verdict(args):
         print(f"{key}: {'PASS' if v['pass'] else 'MISS'}  {line}")
         if "fallback" in entry:
             print(f"   fallback: {'PASS' if entry['fallback']['pass'] else 'MISS'}")
+
+
+def climb(args):
+    """After a verdict, the next rung of each kind of the labelled `choice`
+    alone whose every rung asked held, written into the configuration; exit
+    0 when a kind climbs, 1 when none does."""
+    config, v = read_json(args.config), read_json(args.verdict)
+    more = False
+    for family, asked in config["rungs"]["choice/read"].items():
+        entry = v.get(f"choice/read:{family}")
+        if not entry or not asked:
+            continue
+        top = max(asked)
+        if entry["limit"] == top and top != R.RUNGS[-1]:
+            asked.append(R.RUNGS[R.RUNGS.index(top) + 1])
+            more = True
+    write_json(args.config, config)
+    print("more" if more else "done", config["rungs"]["choice/read"])
+    sys.exit(0 if more else 1)
 
 
 def main():
@@ -1268,6 +1281,9 @@ def main():
     v.add_argument("--config", required=True)
     v.add_argument("--results", required=True)
     v.add_argument("--out", required=True)
+    k = sub.add_parser("climb", help="the labelled choice's next rung for each kind whose rungs all held")
+    k.add_argument("--config", required=True)
+    k.add_argument("--verdict", required=True)
     args = ap.parse_args()
     if args.cmd == "rank" and args.sentences:
         rank(args)
@@ -1276,7 +1292,7 @@ def main():
         write_json(args.sentences, sentence_scores(args.features, choice, ids))
         return
     {"sets": sets, "fold": fold_sets, "narrowing": narrowing_recall, "rank": rank, "run": run,
-     "calibrate": calibrate, "verdict": verdict}[args.cmd](args)
+     "calibrate": calibrate, "verdict": verdict, "climb": climb}[args.cmd](args)
 
 
 if __name__ == "__main__":

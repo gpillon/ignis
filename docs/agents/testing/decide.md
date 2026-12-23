@@ -56,6 +56,19 @@ its first offset. `tools/locate-sets/calibrate.py` reads the dumps, with its
 own test `test_calibrate.py`; the procedure, step by step, is in
 `tools/locate-sets/README.md`.
 
+The `locate` study of GitHub #1019 reads a state's prompts over one shared
+prefix, as the served shortlist reads a question over the prefix its
+baseline keeps (`IGNIS_LOCATE_SHARE_PREFIX=1`; `IGNIS_LOCATE_SHARE_MODE`
+keeps the prefix as a prompt checkpoint, the default, `checkpoint-bare`, or
+a host `snapshot`, which read the same bits), parsed by
+`support/locate.rs::share_prefix_named` and `shared_prefix_len` and held by
+`server_cpu`'s `a_dump_shares_a_states_prefix_as_its_switches_name`; the
+engine's side is held by `qwen4_attention_tap_gpu.rs`'s
+`under_hq_keys_a_prompt_over_a_shared_prefix_is_tapped_where_it_read_the_keys`.
+`tools/locate-sets/locate_found.py` runs the study, its registered rules in
+`found_rules.py`, each held by its own test (`test_found_rules.py`,
+`test_locate_found.py`).
+
 The pointing calibration of this model (GitHub #993) asks a scene's `box`
 question beside its `point` (`IGNIS_POINT_KINDS=point,box`), the heads after a
 reasoning (`IGNIS_POINT_REASONING=low|high|xhigh`, closed at

@@ -16,14 +16,25 @@ pub struct TappedPrompt<'e> {
 }
 
 /// GitHub #1019 (test-only): a prefix [`FlashNextEngine::tapped_prefix`]
-/// prefilled once, its prompt checkpoint and its n-gram context at its end.
+/// prefilled once, kept as `kept`, and its n-gram context at its end.
 pub struct TappedPrefix<'e> {
-    /// The prompt checkpoint each prompt over the prefix claims, or
-    checkpoint: Option<crate::seq::SeqCheckpoint<'e>>,
-    /// the prefix's whole sequence as a host snapshot each one restores.
-    snapshot: Option<Vec<u8>>,
+    kept: Kept<'e>,
     context: NgramContext,
     tokens: usize,
+}
+
+/// How a [`TappedPrefix`] keeps its prefilled sequence for the prompts over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixKeep {
+    /// A prompt checkpoint in retained slot 0, each prompt claiming it.
+    Checkpoint,
+    /// A host snapshot of the whole sequence, each prompt restoring it.
+    Snapshot,
+}
+
+enum Kept<'e> {
+    Checkpoint(crate::seq::SeqCheckpoint<'e>),
+    Snapshot(Vec<u8>),
 }
 
 impl TappedPrefix<'_> {
@@ -32,6 +43,11 @@ impl TappedPrefix<'_> {
         self.tokens
     }
 }
+
+/// The KV pool's page, in tokens: a prefix must reach past its first.
+const PAGE_TOKENS: usize = 64;
+/// What a sequence over a prefix reserves past its own tokens.
+const RESERVE_PAST: usize = 2 * PAGE_TOKENS;
 
 impl FlashNextEngine {
     /// `tokens` prefilled from position 0 on a fresh sequence with the
@@ -102,19 +118,17 @@ impl FlashNextEngine {
     /// prefills only its own tokens — as the served shortlist reads a
     /// window's questions and its content-free baseline over one prefix.
     /// `next`, when given, is the token every such prompt holds right after
-    /// `tokens`. With `snapshot` the prefix is kept instead as a host
-    /// snapshot of its whole sequence, which each prompt restores.
+    /// `tokens`; `keep` says how the prefilled sequence is kept for them.
     ///
     /// The load needs a retained slot (`retained_device_slots` or
     /// `retained_host_slots` at least 1), and one prefix stands at a time:
     /// drop it before the next.
     #[doc(hidden)]
-    pub fn tapped_prefix(&self, tokens: &[u32], next: Option<u32>, snapshot: bool) -> Result<TappedPrefix<'_>, String> {
-        let page = 64usize;
-        if tokens.len() <= page {
+    pub fn tapped_prefix(&self, tokens: &[u32], next: Option<u32>, keep: PrefixKeep) -> Result<TappedPrefix<'_>, String> {
+        if tokens.len() <= PAGE_TOKENS {
             return Err(format!("a shared prefix of {} tokens sits inside its first page", tokens.len()));
         }
-        let mut seq = self.pool.alloc((tokens.len() + 2 * page) as u32)?;
+        let mut seq = self.pool.alloc((tokens.len() + RESERVE_PAST) as u32)?;
         let mut context = self.table.new_context();
         let start = seq.stats().position;
         let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
@@ -137,16 +151,15 @@ impl FlashNextEngine {
             None,
             None,
         )?;
-        if snapshot {
-            let blob = seq.snapshot().map_err(|e| format!("snapshot the shared prefix: {e}"))?;
-            drop(seq);
-            return Ok(TappedPrefix { checkpoint: None, snapshot: Some(blob), context, tokens: tokens.len() });
-        }
-        let checkpoint = seq
-            .capture_checkpoint(tokens.len() as u32, 0)
-            .map_err(|e| format!("capture the shared prefix's checkpoint: {e}"))?;
+        let kept = match keep {
+            PrefixKeep::Snapshot => Kept::Snapshot(seq.snapshot().map_err(|e| format!("snapshot the shared prefix: {e}"))?),
+            PrefixKeep::Checkpoint => Kept::Checkpoint(
+                seq.capture_checkpoint(tokens.len() as u32, 0)
+                    .map_err(|e| format!("capture the shared prefix's checkpoint: {e}"))?,
+            ),
+        };
         drop(seq);
-        Ok(TappedPrefix { checkpoint: Some(checkpoint), snapshot: None, context, tokens: tokens.len() })
+        Ok(TappedPrefix { kept, context, tokens: tokens.len() })
     }
 
     /// GitHub #1019 (test-only): a prompt that extends `prefix` by `suffix`,
@@ -170,14 +183,14 @@ impl FlashNextEngine {
                 prefix.tokens
             ));
         }
-        let mut seq = match (&prefix.checkpoint, &prefix.snapshot) {
-            (Some(checkpoint), _) => self.pool.alloc_from_checkpoint((total + 128) as u32, checkpoint)?,
-            (None, Some(blob)) => {
-                let mut seq = self.pool.alloc((total + 128) as u32)?;
+        let reserve = (total + RESERVE_PAST) as u32;
+        let mut seq = match &prefix.kept {
+            Kept::Checkpoint(checkpoint) => self.pool.alloc_from_checkpoint(reserve, checkpoint)?,
+            Kept::Snapshot(blob) => {
+                let mut seq = self.pool.alloc(reserve)?;
                 seq.restore(blob).map_err(|e| format!("restore the shared prefix: {e}"))?;
                 seq
             }
-            (None, None) => unreachable!("a prefix is a checkpoint or a snapshot"),
         };
         let mut context = prefix.context.clone();
         let (prefilled, scores) = with_score_tap(tap, || self.tapped_text_span(&mut seq, &mut context, suffix))?;

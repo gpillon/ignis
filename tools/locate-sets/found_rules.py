@@ -42,9 +42,7 @@ def prefills(candidate, family, step="plain"):
     reads its pick from its own request."""
     before = {"plain": 0, "paragraph-choice": 2, "paragraph-heads": 1}[step]
     if candidate == "undetermined":
-        own = 1
-        plain = before == 0
-        return own if plain else before + own
+        return before + 1
     extra = {"none": 2 if family == "logs" else 1, "picked": 1, "pick": 0, "heads": 0}[candidate]
     return (1 if before == 0 else before) + extra
 
@@ -280,7 +278,9 @@ def judge_route(family, rows, short_rows, cut, *, with_found=True, recall=None, 
             flagged = sum(1 for r in absent if r["found"] is not None and r["found"] < cut)
             floors.append(rate_floor(f"{family} {kind} flagged", flagged, len(absent), rate))
     if family == "prose":
-        f1 = [r["f1"] if right(r) else 0.0 for r in present]
+        # the served pointers: an answer below the cut names none
+        named = lambda r: not with_found or (r["found"] is not None and r["found"] >= cut)
+        f1 = [r["f1"] if named(r) else 0.0 for r in present]
         mean = sum(f1) / len(f1) if f1 else 0.0
         floors.append({"floor": "prose pointers' paragraph F1", "value": round(mean, 4), "n": len(f1),
                        "rate": F1_FLOOR, "judged": len(f1) >= LEAST, "pass": len(f1) < LEAST or mean >= F1_FLOOR})
@@ -291,12 +291,6 @@ def judge_route(family, rows, short_rows, cut, *, with_found=True, recall=None, 
         floors.append({"floor": f"{family} short states: right at least as often as the labelled choice alone",
                        "hits": mine, "alone": alone, "held_by": mine - alone, "judged": True, "pass": mine >= alone})
     return {"pass": all(f["pass"] for f in floors), "floors": floors}
-
-
-def found_missed(verdict):
-    """Whether a route's verdict missed a floor `found` enters: kept,
-    flagged, or a right count it cut."""
-    return not verdict["pass"]
 
 
 # ---------------------------------------------------------------------------

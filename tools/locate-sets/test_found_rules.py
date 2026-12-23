@@ -132,6 +132,10 @@ class Floors(unittest.TestCase):
             r["found"] = 0.1
         f1 = [f for f in R.judge_route("prose", rows, short, 0.5)["floors"] if "F1" in f["floor"]][0]
         self.assertAlmostEqual(f1["value"], 0.8 * 14 / 20)
+        # a wrong pick above the cut is named, and its pointers count
+        rows[0].update(found=0.9, pick_right=False, f1=0.5)
+        f1 = [f for f in R.judge_route("prose", rows, short, 0.5)["floors"] if "F1" in f["floor"]][0]
+        self.assertAlmostEqual(f1["value"], (0.8 * 14 + 0.5) / 20)
 
     def test_a_floor_on_fewer_than_ten_questions_is_not_judged(self):
         f = R.rate_floor("x", 0, 9, 0.9)

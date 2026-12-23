@@ -373,9 +373,13 @@ are `found_rules.py`'s and the finding registers them before the first run.
 4. **Ask** every request the routes need through a release server on the
    file (`run --config <cal.json>`, resumable, four at a time, a time budget
    per leg; a fold's level 2 past 16 rows writes a set to dump and rank with
-   `--level 2`, then `run` again). The configuration names each route's
-   sets: `shortlist/read`, `shortlist/fold`, `choice/read` (with its rungs),
-   `choice/fold`.
+   `--level 2`, then `run` again). The configuration is a JSON file:
+   `alphabet` (a dump's `.json`), `routes` (`shortlist/read`, `shortlist/fold`,
+   `choice/fold`, `choice/whole`: set directories; `choice/read`: set names to
+   directories), `rungs` (`{"choice/read": {"logs": [4], ...}}`), `ranks`,
+   `sentences`, `level1`, `level2` (the `rank` outputs), `fold_only` (a set's
+   length read folded alone), and on the fresh sets `chosen` and `short_set`;
+   an uncensored file's adds `only` (the kinds each route reads).
 5. **Choose** (`calibrate`): prose's last step by gold sentences picked,
    then for each route and kind the `found` candidate whose cut, at the
    27B's absent rates, keeps the most right questions -> `chosen.json`.
@@ -383,7 +387,10 @@ are `found_rules.py`'s and the finding registers them before the first run.
 6. **Judge** the fresh sets with `chosen.json` alone (`run`, then
    `verdict`): every floor with the questions it held by, the fallback with
    no `found` where the shortlist missed, the labelled `choice` alone
-   climbing from 4 segments kind by kind until a rung misses.
+   climbing from 4 segments kind by kind until a rung misses -- after each
+   verdict, `climb --config <fresh.json> --verdict <verdict.json>` adds the
+   next rung of each kind still holding (exit 0) and `run` asks it, until it
+   exits 1.
 7. **Record** per kind and file what passed: the arm, its `found` candidate
    and cut, the last step, the narrowing, the served length or number of
    segments, in the finding; an uncensored file is read last with its
