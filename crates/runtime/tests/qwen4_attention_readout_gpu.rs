@@ -12,7 +12,8 @@
 //! `read` reading -- the scores of the keys the row's attention read, `-inf`
 //! on the others -- is the oracle. On each load (BF16 KV, and hq-e8-2b, the
 //! served format) and each prompt -- a text below 2,051 keys and one past
-//! them, a 1,024 px image (below) and a 4,096 px one (past) -- held, the bars
+//! them, a 1,024 px image (below) and a 4,096 px one (past; 1,536 px under
+//! BF16, [`BF16_IMAGE_TOKENS`]) -- held, the bars
 //! written before the first run:
 //!
 //! - the pointing head's scores over the span, and over a text each head of
@@ -69,6 +70,14 @@ use ignis_runtime::{FlashNextLeaf, Model, RuntimeCompute};
 const ENGINE_CONTEXT: u32 = 1 << 20;
 /// The vision envelope: a 4,096 px image's prompt, about 16.5K tokens.
 const VISION_CONTEXT: u32 = 20_480;
+/// Under BF16 KV the image past 2,051 keys is the 4,096 px scene bounded to
+/// this many image keys, 1,536 px (48 x 48), the size the pointing study's
+/// ladder first passes the threshold at. This test's BF16 load encodes no
+/// 4,096 px item: its vision item bound is 10,938 merged tokens, the prefill
+/// scratch an item encodes in being smaller without hq-e8-2b's prompt rows, and
+/// the media encode refuses 16,384 by name. The served load, hq-e8-2b, reads
+/// the 4,096 px one.
+const BF16_IMAGE_TOKENS: u64 = 2304;
 /// The KV pool: one request's sequence at a time, the longest prompt's 32,784
 /// tokens, where a pool of the engine's whole context would not fit beside
 /// the experts under BF16.
@@ -113,6 +122,8 @@ struct Load {
     compute: RuntimeCompute<FlashNextLeaf>,
     frontend: FrontendSet,
     processor: VisionProcessor,
+    /// The same, bounded at [`BF16_IMAGE_TOKENS`].
+    smaller: VisionProcessor,
     /// Every id the output head writes: the readout reads the whole row.
     vocab: Arc<[TokenId]>,
     next_request: u64,
@@ -134,10 +145,14 @@ fn load(kv_format: KvFormat) -> Option<Load> {
     let catalog = ignis_core::residency::load::catalog(&plan.experts).unwrap_or_else(|e| panic!("the experts: {e}"));
     let ring = ignis_core::residency::prefill_staging_ring_bytes(&catalog);
     drop((plan, reader));
-    let mut options = frontend.vision_processor().expect("the vision processor").options().clone();
-    options.max_vision_tokens = u64::from(vision().envelope_tokens(VISION_CONTEXT));
-    options.max_raw_patches = options.max_vision_tokens * 4;
-    let processor = VisionProcessor::new(frontend.tokenizer(), options).expect("the bounded processor");
+    let bounded = |tokens: u64| {
+        let mut options = frontend.vision_processor().expect("the vision processor").options().clone();
+        options.max_vision_tokens = tokens;
+        options.max_raw_patches = tokens * 4;
+        VisionProcessor::new(frontend.tokenizer(), options).expect("the bounded processor")
+    };
+    let processor = bounded(u64::from(vision().envelope_tokens(VISION_CONTEXT)));
+    let smaller = bounded(BF16_IMAGE_TOKENS);
     let experts = if qwen4_test_experts_nvfp4() { ClassSet::Nvfp4 } else { ClassSet::Trellis };
     let family = ModelFamily::Qwen4_35bA3b;
     let options = qwen4_test_options(EngineOptions {
@@ -166,8 +181,10 @@ fn load(kv_format: KvFormat) -> Option<Load> {
         }
     };
     let model = Arc::new(Model::load(Arc::new(leaf)).unwrap_or_else(|e| panic!("model load: {e:?}")));
+    // A leaf error's message is a tracing event: printed, so a failure says what failed.
+    let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::ERROR).try_init();
     let vocab: Arc<[TokenId]> = (0..geometry.vocab as TokenId).collect();
-    Some(Load { compute: RuntimeCompute::new(model, NO_EOS), frontend, processor, vocab, next_request: 1 })
+    Some(Load { compute: RuntimeCompute::new(model, NO_EOS), frontend, processor, smaller, vocab, next_request: 1 })
 }
 
 /// `len` tokens of ordinary text, numbered lines so no two are alike.
@@ -211,10 +228,11 @@ impl Case {
         }
     }
 
-    /// The image at `path` and an instruction, as a `point` asks it, thinking
-    /// off, the forced `{"x":` after it: the pointing head and the set over
-    /// the image's keys, its first and last cells excluded.
-    fn image(load: &Load, path: &str) -> Self {
+    /// The image at `path`, prepared by `processor`, and an instruction, as a
+    /// `point` asks it, thinking off, the forced `{"x":` after it: the
+    /// pointing head and the set over the image's keys, its first and last
+    /// cells excluded.
+    fn image(load: &Load, processor: &VisionProcessor, path: &str) -> Self {
         let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../server/tests/fixtures/pointing").join(path);
         let image = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
         let messages = [ChatMessage {
@@ -229,8 +247,8 @@ impl Case {
         let options = ChatRenderOptions { enable_thinking: false, ..Default::default() };
         let tokenizer = load.frontend.tokenizer();
         let encoded = qwen4_chat::encode(tokenizer, &messages, &[], &options).expect("encode the prompt");
-        let media = load.processor.prepare_media(0, &image).expect("prepare the image");
-        let prepared = load.processor.place_media(&encoded.tokens, vec![media], &[]).expect("place the image");
+        let media = processor.prepare_media(0, &image).expect("prepare the image");
+        let prepared = processor.place_media(&encoded.tokens, vec![media], &[]).expect("place the image");
         let (mut tokens, mut prompt) = Multimodal::from_prepared(prepared);
         let forced = tokenizer.encode("{\"x\":").expect("encode the forced opening");
         assert!(prompt.append_text(forced.len()), "the forced opening extends the prompt");
@@ -427,11 +445,15 @@ fn read_as_the_tap(load: &mut Load, case: &Case, kv: &str) {
 fn the_readout_reads_what_the_tap_reads(kv_format: KvFormat) -> Option<(Load, Vec<Case>)> {
     let mut load = load(kv_format)?;
     let kv = format!("{kv_format:?}");
+    let past = match kv_format {
+        KvFormat::Bf16 => &load.smaller,
+        _ => &load.processor,
+    };
     let cases = vec![
         Case::text(&load.frontend, 300),
         Case::text(&load.frontend, 2600),
-        Case::image(&load, "1024/scene0000.png"),
-        Case::image(&load, "medium.png"),
+        Case::image(&load, &load.processor, "1024/scene0000.png"),
+        Case::image(&load, past, "medium.png"),
     ];
     assert!(cases[0].tokens.len() <= DENSE_KEYS && cases[1].tokens.len() > DENSE_KEYS, "a text below and one past");
     assert!(cases[2].tokens.len() <= DENSE_KEYS && cases[3].tokens.len() > DENSE_KEYS, "an image below and one past");
