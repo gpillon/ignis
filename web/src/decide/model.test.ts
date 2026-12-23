@@ -2,10 +2,11 @@ import { describe, expect, it } from "vitest";
 import { jsonString, parseOrdered } from "./json.ts";
 import {
   chooseRequest,
-  chooseRoute,
+  chooseField,
   type Draft,
   EMPTY_DRAFT,
   EMPTY_SPARE,
+  effortOf,
   type Evidence,
   evidenceContext,
   freeId,
@@ -17,6 +18,7 @@ import {
   type Primitive,
   type Question,
   readRequest,
+  reasonsAnywhere,
   requestBody,
   restore,
   setAside,
@@ -394,6 +396,16 @@ describe("the undetermined option and the reasoned decision", () => {
     expect(codes(off.draft)).toEqual([]);
   });
 
+  it("reads a question's off as its own none, as the server does, so it does not reason under a request that does", () => {
+    const read = readRequest('{"state":"s","reasoning_effort":"low","questions":{"a":{"type":"noul","instructions":"?","reasoning_effort":"off"}}}');
+    if (!read.ok) throw new Error(read.message);
+    const [asked] = read.draft.questions;
+    expect(asked).toMatchObject({ reasoningEffort: "none", extras: [] });
+    expect(effortOf(read.draft, asked)).toBeNull();
+    expect(reasonsAnywhere(read.draft)).toBe(false);
+    expect(codes(read.draft)).toEqual([]);
+  });
+
   it("refuses the field on a locate and hidden or answer on a point the heads answer, as the endpoint does", () => {
     const locate = readRequest('{"state":"a\\nb","questions":{"l":{"type":"locate","instructions":"?","undetermined":"hidden"}}}');
     if (!locate.ok) throw new Error(locate.message);
@@ -409,7 +421,7 @@ describe("the undetermined option and the reasoned decision", () => {
     const read = readRequest('{"state":"s","undetermined":"maybe","questions":{"a":{"type":"noul","instructions":"?","reasoning_effort":"lots"}}}');
     if (!read.ok) throw new Error(read.message);
     const chosen = chooseRequest(read.draft, "undetermined", "hidden");
-    const question = chooseRoute(chosen.questions[0], "reasoningEffort", "low");
+    const question = chooseField(chosen.questions[0], "reasoningEffort", "low");
     const body = requestBody({ ...chosen, questions: [question] });
     expect(body.match(/"undetermined"/g)).toHaveLength(1);
     expect(body.match(/"reasoning_effort"/g)).toHaveLength(1);
@@ -677,8 +689,8 @@ describe("a locate's route", () => {
   it("replaces a kept spelling with the value chosen for it, rather than sending both", () => {
     const read = readRequest('{"state":"a\\nb","questions":{"l":{"type":"locate","instructions":"Which?","method":"head","kind":"table","mine":1}}}');
     if (!read.ok) throw new Error(read.message);
-    let chosen = chooseRoute(read.draft.questions[0], "locateMethod", "vote");
-    chosen = chooseRoute(chosen, "textKind", null);
+    let chosen = chooseField(read.draft.questions[0], "locateMethod", "vote");
+    chosen = chooseField(chosen, "textKind", null);
     const body = requestBody({ ...read.draft, questions: [chosen] });
     expect(body.match(/"method"/g)).toHaveLength(1);
     expect(body).toContain('"method": "vote"');

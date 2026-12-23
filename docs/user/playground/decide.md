@@ -100,7 +100,13 @@ question alone, and wins over the row: its first choice, **request's (…)**,
 names what the question takes from the request and sends no field, and a
 question's own **none** reads it with no reasoning whatever the request asks.
 More is open on a question that has a choice of its own. A `locate` keeps its
-own not-found, so it is offered the reasoning alone.
+own not-found, so it is offered the reasoning alone. A `point` or `box` asked
+of the heads by name reads no "no value": the request's setting passes it by,
+so More names **off (heads)** and offers **off** alone, the one the server
+takes there. A `point` with no method follows the load, the heads where it has
+a calibrated pointing head, which nothing the Playground reads says: More
+keeps every value and says so, and on such a load the server refuses its own
+`hidden` or `answer`, naming why, while the request's passes it by.
 
 ![The request's row set to a reasoning at low with its text shown, and each answer with the undetermined share under it](../images/playground/decide-request.png)
 

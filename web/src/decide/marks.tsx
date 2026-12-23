@@ -60,17 +60,19 @@ export function NoulMark({ value, yes, no }: { value: number; yes: string; no: s
   return <p className="font-display text-[28px] font-semibold leading-snug text-ember">{value >= 0.5 ? yes : no}</p>;
 }
 
-/** One row of a distribution: the option, its bar, its probability. */
+/** One row of a distribution: the option, its bar, its probability; `hatched` for the undetermined option's, which is no option's. */
 export function DistributionRow({
   label,
   detail,
   value,
   winner,
+  hatched = false,
 }: {
   label: string;
   detail?: string;
   value: number;
   winner: boolean;
+  hatched?: boolean;
 }) {
   return (
     <li className="grid grid-cols-[minmax(0,7rem)_1fr_3.2rem] items-center gap-x-3 gap-y-1 py-1">
@@ -80,7 +82,7 @@ export function DistributionRow({
           {label}
         </span>
       </span>
-      <Bar value={value} dim={!winner} />
+      <Bar value={value} dim={!winner} hatched={hatched} />
       <span className="text-right font-display text-[13px] tabular-nums text-ink">{value.toFixed(3)}</span>
     </li>
   );

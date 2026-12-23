@@ -380,23 +380,25 @@ describe("QuestionCard", () => {
     expect(missing).toContain("border-l-warn");
   });
 
+  // GitHub #1013: a card with the request's own fields behind it.
+  const withRequest = (question: Question, inherited: { undetermined?: Undetermined; reasoningEffort?: ReasoningEffort }) =>
+    renderToStaticMarkup(
+      <QuestionCard
+        dictation={fixedDictation()}
+        question={question}
+        evidence={{ mode: "text", text: "a\nb" }}
+        faults={[]}
+        first
+        last
+        inherited={inherited}
+        efforts={["none", "low", "medium", "xhigh"]}
+        onChange={() => {}}
+        onRemove={() => {}}
+        onMove={() => {}}
+      />,
+    );
+
   it("keeps a question's own undetermined option and effort under More, each defaulting to the request's", () => {
-    const withRequest = (question: Question, inherited: { undetermined?: Undetermined; reasoningEffort?: ReasoningEffort }) =>
-      renderToStaticMarkup(
-        <QuestionCard
-          dictation={fixedDictation()}
-          question={question}
-          evidence={{ mode: "text", text: "a\nb" }}
-          faults={[]}
-          first
-          last
-          inherited={inherited}
-          efforts={["none", "low", "medium", "xhigh"]}
-          onChange={() => {}}
-          onRemove={() => {}}
-          onMove={() => {}}
-        />,
-      );
     const html = withRequest(ask("noul"), { undetermined: "off", reasoningEffort: "low" });
     // Under the answer name, closed while the question has none of its own.
     expect(html).toMatch(/<details[^>]*><summary[^>]*>More<\/summary>/);
@@ -422,6 +424,31 @@ describe("QuestionCard", () => {
     const locate = withRequest(ask("locate"), {});
     expect(locate).not.toMatch(/name="[^"]+-undetermined"/);
     expect(locate).toMatch(/name="[^"]+-reasoning"/);
+  });
+
+  it("offers a point or a box the heads answer no undetermined value they refuse, and names the one that applies", () => {
+    const undetermined = (html: string) => html.match(/<select[^>]*name="[^"]+-undetermined"[^>]*>(.*?)<\/select>/)?.[1];
+    // Asked of the heads by name: they read no "no value", so the request's
+    // passes the question by and off applies.
+    const head = withRequest(ask("point", { method: "head" }), { undetermined: "answer" });
+    expect(undetermined(head)).toBe('<option value="" selected="">off (heads)</option><option value="off">off</option>');
+    expect(head).toContain("passes this question by");
+    // A value read from the JSON view stays shown, as it is sent.
+    expect(undetermined(withRequest(ask("box", { method: "head", undetermined: "hidden" }), {}))).toBe(
+      '<option value="">off (heads)</option><option value="hidden" selected="">hidden</option><option value="off">off</option>',
+    );
+    // A box with no method is the chain on every load: the request's applies.
+    expect(undetermined(withRequest(ask("box"), { undetermined: "answer" }))).toBe(
+      '<option value="" selected="">request&#x27;s (answer)</option><option value="hidden">hidden</option><option value="answer">answer</option><option value="off">off</option>',
+    );
+    // A point with no method follows the load, which the model list does not
+    // describe: every value stays, and the card says where it is refused.
+    const point = withRequest(ask("point"), {});
+    expect(undetermined(point)).toBe(
+      '<option value="" selected="">request&#x27;s (server default)</option><option value="hidden">hidden</option><option value="answer">answer</option><option value="off">off</option>',
+    );
+    expect(point).toContain("its own hidden or answer is refused");
+    expect(withRequest(ask("point", { method: "chain" }), {})).not.toContain("its own hidden or answer is refused");
   });
 
   it("shows a JSON instruction as JSON and offers to turn it into text", () => {

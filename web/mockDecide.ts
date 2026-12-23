@@ -1,6 +1,17 @@
 import { type JsonNode, parseOrdered, writeOrdered } from "./src/decide/json.ts";
 import { cutTarget, FOUND_THRESHOLD, POINTER_SHARE, resolve, type Target } from "./src/decide/locate.ts";
-import { type Compression, COMPRESSIONS, LOCATE_KINDS, LOCATE_METHODS, type LocateMethod, type ResolvedKind } from "./src/decide/model.ts";
+import { REASONING_EFFORTS } from "./src/api/request.ts";
+import {
+  type Compression,
+  COMPRESSIONS,
+  listAccepted,
+  LOCATE_KINDS,
+  LOCATE_METHODS,
+  type LocateMethod,
+  type ResolvedKind,
+  UNDETERMINED,
+  type Undetermined,
+} from "./src/decide/model.ts";
 
 // A fake `/v1/decide` for `npm run dev:mock` (GitHub #247): enough of the real
 // answer shapes to build the Decide tab against without the shared GPU.
@@ -22,6 +33,9 @@ import { type Compression, COMPRESSIONS, LOCATE_KINDS, LOCATE_METHODS, type Loca
 // otherwise, the server's own default; a question that names a
 // `reasoning_effort` (GitHub #1002) reasons first, its tokens counted as a
 // reasoned decision's are and its text returned under `include_reasoning`.
+// The mock's load is the 27B's: a calibrated pointing head and a head set,
+// whose head point is admitted after a reasoning and whose head box and vote
+// are not.
 
 type Digit = { digit: number; probability: number };
 
@@ -348,39 +362,83 @@ function shortlistAnswer(seed: string, target: Target, values: unknown[], kind: 
   };
 }
 
-/** The undetermined option's settings (`decide.rs`'s `Undetermined`), in the order a refusal lists them. */
-const UNDETERMINED = ["hidden", "answer", "off"] as const;
-type Undetermined = (typeof UNDETERMINED)[number];
 /** `decide.undetermined`, which the request and the question fall back to: `hidden` on every model. */
 const DEFAULT_UNDETERMINED: Undetermined = "hidden";
-/** The efforts a reasoned decision takes, chat completions' own, in the order a refusal lists them; `off` is `none`. */
-const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/** `"a", "b", "c"`, the way `decide.rs` lists what it accepts. */
-const accepted = (values: readonly string[]) => values.map((value) => JSON.stringify(value)).join(", ");
+/** A value as serde names it in a type error: `integer \`3\``, `boolean \`true\``, `sequence`, ... */
+function serdeType(node: JsonNode): string {
+  switch (node.kind) {
+    case "number":
+      return Number.isInteger(node.value) ? `integer \`${node.value}\`` : `floating point \`${node.value}\``;
+    case "boolean":
+      return `boolean \`${node.value}\``;
+    case "string":
+      return `string ${JSON.stringify(node.value)}`;
+    case "array":
+      return "sequence";
+    case "object":
+      return "map";
+    default:
+      return "null";
+  }
+}
 
-/** An `undetermined` field as written: `null` when absent, the refusal of a value the server does not know. */
-function undeterminedField(node: JsonNode | undefined, whose: string): { ok: true; value: Undetermined | null } | Refusal {
+/**
+ * A body the server's typed parse fails, `malformed_request` with its text:
+ * a field of the wrong JSON type, which the server reads before any rule.
+ */
+const malformed = (field: string, node: JsonNode, expected: string): Refusal => ({
+  ok: false,
+  code: "malformed_request",
+  message: `Failed to deserialize the JSON body into the target type: ${field}: invalid type: ${serdeType(node)}, expected ${expected}`,
+});
+
+/**
+ * An `undetermined` field as written: `null` when absent or `null`, a body
+ * parse failure when it is not a string (the server's field is one), and the
+ * refusal of a value the server does not know.
+ */
+function undeterminedField(node: JsonNode | undefined, whose: string, field: string): { ok: true; value: Undetermined | null } | Refusal {
   if (node === undefined || node.kind === "null") return { ok: true, value: null };
-  const written = text(node);
-  if (node.kind === "string" && isOneOf(UNDETERMINED, written)) return { ok: true, value: written };
+  if (node.kind !== "string") return malformed(field, node, "a string");
+  if (isOneOf(UNDETERMINED, node.value)) return { ok: true, value: node.value };
   return {
     ok: false,
     code: "undetermined_unknown",
-    message: `${whose} asks for undetermined ${JSON.stringify(written)}; the accepted values are ${accepted(UNDETERMINED)}`,
+    message: `${whose} asks for undetermined ${JSON.stringify(node.value)}; the accepted values are ${listAccepted(UNDETERMINED)}`,
   };
 }
+
+/** `include_reasoning` as written: absent is `false`, and anything but a boolean, `null` included, fails the body parse. */
+function includeField(node: JsonNode | undefined): { ok: true; value: boolean } | Refusal {
+  if (node === undefined) return { ok: true, value: false };
+  return node.kind === "boolean" ? { ok: true, value: node.value } : malformed("include_reasoning", node, "a boolean");
+}
+
+/**
+ * Whether the mock's heads answer a question (GitHub #260, #263), on its
+ * 27B-like load: a `point` unless it asks for the chain, as on a load with a
+ * calibrated pointing head, and a `box` asked for `head` by name.
+ */
+const askedOfHeads = (kind: string, method: string): boolean => (kind === "point" && method !== "chain") || (kind === "box" && method === "head");
+
+/** The 27B's refusal of its heads after a reasoning (GitHub #1003), as `decide.rs` words it. */
+const headsRefused = (q: string, what: string, instead: string) =>
+  refuse(
+    "heads_uncalibrated_after_reasoning",
+    `question ${q} is ${what}, and the loaded artifact's calibration does not admit its heads after a reasoning: they were chosen reading right after the question, and are read after one only where its admission scenes, asked again with a reasoning, held their floors. Write "reasoning_effort": "none" on the question${instead}`,
+  );
 
 /** A `reasoning_effort` field as written: `null` when absent, `none` for `none` and `off`, the refusal of one the server does not know. */
 function effortField(node: JsonNode | undefined, whose: string): { ok: true; value: string | null } | Refusal {
   if (node === undefined || node.kind === "null") return { ok: true, value: null };
   const written = node.kind === "string" ? node.value : writeOrdered(node, 0);
   if (node.kind === "string" && written === "off") return { ok: true, value: "none" };
-  if (node.kind === "string" && EFFORTS.includes(written)) return { ok: true, value: written };
+  if (node.kind === "string" && isOneOf(REASONING_EFFORTS, written)) return { ok: true, value: written };
   return {
     ok: false,
     code: "reasoning_effort_unknown",
-    message: `${whose} asks for reasoning_effort ${node.kind === "string" ? JSON.stringify(written) : written}; the accepted values are ${accepted(EFFORTS)}`,
+    message: `${whose} asks for reasoning_effort ${node.kind === "string" ? JSON.stringify(written) : written}; the accepted values are ${listAccepted(REASONING_EFFORTS)}`,
   };
 }
 
@@ -424,13 +482,22 @@ export function mockDecide(raw: string): { status: number; body: unknown } {
   const thoughts: { id: string; text: string }[] = [];
 
   // GitHub #998, #1002: the request's own fields, refused by name when the
-  // server does not know them.
-  const requested = undeterminedField(entry(parsed.node, "undetermined"), "the request");
+  // server does not know them. A JSON type the server's typed fields cannot
+  // hold fails the body's parse before any rule, as there.
+  for (const { value: question } of questions.entries) {
+    const asked = question.kind === "object" ? entry(question, "undetermined") : undefined;
+    if (asked !== undefined && asked.kind !== "null" && asked.kind !== "string") {
+      const failed = malformed("questions: undetermined", asked, "a string");
+      return refuse(failed.code, failed.message);
+    }
+  }
+  const requested = undeterminedField(entry(parsed.node, "undetermined"), "the request", "undetermined");
   if (!requested.ok) return refuse(requested.code, requested.message);
+  const include = includeField(entry(parsed.node, "include_reasoning"));
+  if (!include.ok) return refuse(include.code, include.message);
+  const includeReasoning = include.value;
   const requestEffort = effortField(entry(parsed.node, "reasoning_effort"), "the request");
   if (!requestEffort.ok) return refuse(requestEffort.code, requestEffort.message);
-  const include = entry(parsed.node, "include_reasoning");
-  const includeReasoning = include?.kind === "boolean" && include.value;
 
   for (const { key: id, value: question } of questions.entries) {
     const kind = text(entry(question, "type"));
@@ -447,27 +514,32 @@ export function mockDecide(raw: string): { status: number; body: unknown } {
     }
     // GitHub #998: the question's own setting wins over the request's, and
     // the server's default over neither. A locate keeps its own not-found:
-    // the field on one is refused, and the request's passes it by.
-    const own = undeterminedField(entry(question, "undetermined"), `question ${q}`);
+    // the field on one is refused, and the request's passes it by. So does a
+    // point or a box the heads answer, which read no "no value" (#1001).
+    const own = undeterminedField(entry(question, "undetermined"), `question ${q}`, "undetermined");
     if (!own.ok) return refuse(own.code, own.message);
     if (kind === "locate" && own.value !== null) {
       return refuse("undetermined_unsupported", `question ${q} is a locate: it keeps its own not-found (\`found\`), so \`undetermined\` cannot be honoured`);
     }
-    const setting: Undetermined = kind === "locate" ? "off" : (own.value ?? requested.value ?? DEFAULT_UNDETERMINED);
+    const method = text(entry(question, "method"));
+    const heads = askedOfHeads(kind, method);
+    if (heads && (own.value === "hidden" || own.value === "answer")) {
+      return refuse(
+        "undetermined_unsupported",
+        `question ${q} is a ${kind} the attention heads answer, which read no "no value", so ${JSON.stringify(own.value)} cannot be honoured; ask it with "method": "chain", or with "undetermined": "off"`,
+      );
+    }
+    const setting: Undetermined = kind === "locate" || heads ? "off" : (own.value ?? requested.value ?? DEFAULT_UNDETERMINED);
     const share = setting === "off" ? null : shareOf(seed, instructions.includes("/unsettled"));
     // GitHub #1002: the question's own effort wins over the request's, its
-    // `none` included. The mock's heads are the 27B's, which take no vote
+    // `none` included. The 27B's calibration takes no vote and no head box
     // after a reasoning.
     const ownEffort = effortField(entry(question, "reasoning_effort"), `question ${q}`);
     if (!ownEffort.ok) return refuse(ownEffort.code, ownEffort.message);
     const effort = ownEffort.value ?? requestEffort.value;
     const reasons = effort !== null && effort !== "none";
-    if (reasons && kind === "locate" && text(entry(question, "method")) === "vote") {
-      return refuse(
-        "heads_uncalibrated_after_reasoning",
-        `question ${q} is a locate by the head vote, and the loaded artifact's calibration does not admit its heads after a reasoning. Write "reasoning_effort": "none" on the question, or ask the locate by "method": "shortlist"`,
-      );
-    }
+    if (reasons && kind === "locate" && method === "vote") return headsRefused(q, "a locate by the head vote", ', or ask the locate by "method": "shortlist"');
+    if (reasons && kind === "box" && heads) return headsRefused(q, "a box asked of the heads", ', or ask it with "method": "chain"');
     if (instructions.includes("/error")) {
       answers[id] = { type: "error", code: "engine_full", message: "the engine refused this question's admission" };
       continue;

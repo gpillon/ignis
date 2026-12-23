@@ -169,25 +169,22 @@ function Body({ question, answer, draft }: { question: Question; answer: Answer;
       return <ScoreBody question={question} answer={answer} />;
     case "number":
       return (
-        <>
+        <Drawn share={answer.undetermined}>
           <NumberBody answer={answer} />
-          <DrawnShare value={answer.undetermined} />
-        </>
+        </Drawn>
       );
     case "scalar":
       return (
-        <>
+        <Drawn share={answer.undetermined}>
           <ScalarBody question={question} answer={answer} />
-          <DrawnShare value={answer.undetermined} />
-        </>
+        </Drawn>
       );
     case "point":
     case "box":
       return (
-        <>
+        <Drawn share={answer.undetermined}>
           <SpatialBody answer={answer} draft={draft} />
-          <DrawnShare value={answer.undetermined} />
-        </>
+        </Drawn>
       );
     case "locate":
       return <LocateBody question={question} answer={answer} draft={draft} />;
@@ -208,13 +205,9 @@ function Body({ question, answer, draft }: { question: Question; answer: Answer;
 function UndeterminedShare({ value, note, detail }: { value: number; note: string; detail: string }) {
   return (
     <div className="mt-2 border-t border-line pt-1">
-      <div className="grid grid-cols-[minmax(0,7rem)_1fr_3.2rem] items-center gap-x-3 py-1">
-        <span className="truncate text-[13px] text-ash" title={detail}>
-          undetermined
-        </span>
-        <Bar value={value} hatched />
-        <span className="text-right font-display text-[13px] tabular-nums text-ink">{value.toFixed(3)}</span>
-      </div>
+      <ul>
+        <DistributionRow label="undetermined" detail={detail} value={value} winner={false} hatched />
+      </ul>
       <p className="text-[12px] leading-snug text-ash">{note}</p>
     </div>
   );
@@ -224,15 +217,19 @@ function UndeterminedShare({ value, note, detail }: { value: number; note: strin
 const READOUT_SHARE =
   "The undetermined option's share: “the evidence does not settle this”. The probabilities above are shares of the whole, so with this one they add to 1. A reading of the model, not a calibrated probability.";
 
-/** A constrained decode's share, where the answer carries one: none under `off`. */
-function DrawnShare({ value }: { value: number | undefined }) {
-  if (value === undefined) return null;
+/** A constrained decode's answer, and under it its share where the answer carries one: none under `off`. */
+function Drawn({ share, children }: { share: number | undefined; children: ReactNode }) {
   return (
-    <UndeterminedShare
-      value={value}
-      note="the first step's share, beside the digits"
-      detail="The share the first step gave null: the evidence does not give the value. Under hidden the value is drawn from the digits all the same, and they keep their probabilities among themselves; under answer null may be drawn."
-    />
+    <>
+      {children}
+      {share !== undefined && (
+        <UndeterminedShare
+          value={share}
+          note="the first step's share, beside the digits"
+          detail="The share the first step gave null: the evidence does not give the value. Under hidden the value is drawn from the digits all the same, and they keep their probabilities among themselves; under answer null may be drawn."
+        />
+      )}
+    </>
   );
 }
 
