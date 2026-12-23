@@ -169,5 +169,42 @@ class Ladder(unittest.TestCase):
         self.assertIsNone(R.paragraph_window(lines, gold, 5, 0), "the gold paragraphs alone pass 5")
 
 
+class Apart(unittest.TestCase):
+    """GitHub #1022: the plain `choice`'s pick, `found` from the `choice` asked under `hidden`."""
+
+    def test_the_pick_is_the_plain_choices_and_found_the_hidden_ones(self):
+        plain = [{"id": "a", "absent": None, "pick_right": True, "found": 0.99},
+                 {"id": "b", "absent": None, "pick_right": False, "found": 0.98},
+                 {"id": "c", "absent": "absent", "pick_right": False, "found": 0.97}]
+        hidden = [{"id": "b", "absent": None, "pick_right": True, "found": 0.6},
+                  {"id": "a", "absent": None, "pick_right": False, "found": 0.7},
+                  {"id": "c", "absent": "absent", "pick_right": False, "found": 0.05}]
+        rows = R.apart_rows(plain, hidden)
+        self.assertEqual([(r["id"], r["pick_right"], r["found"]) for r in rows],
+                         [("a", True, 0.7), ("b", False, 0.6), ("c", False, 0.05)])
+
+    def test_a_question_either_request_left_unanswered_is_unanswered(self):
+        plain = [{"id": "a", "absent": None, "pick_right": True, "found": 0.9},
+                 {"id": "b", "absent": None, "pick_right": True, "found": 0.9}]
+        hidden = [{"id": "a", "absent": None, "pick_right": False, "found": None, "unanswered": True}]
+        rows = R.apart_rows(plain, hidden)
+        self.assertEqual([(r["unanswered"], r["pick_right"], r["found"]) for r in rows],
+                         [(True, False, None), (True, False, None)])
+
+    def test_its_cut_flags_the_absent_at_their_rate_and_keeps_what_it_keeps(self):
+        rows = [{"id": f"p{i}", "absent": None, "pick_right": i < 9, "found": 0.5 + i / 100} for i in range(10)]
+        rows += [{"id": f"x{i}", "absent": "absent", "pick_right": False, "found": i / 10} for i in range(10)]
+        rows.append({"id": "u", "absent": "absent", "pick_right": False, "found": None, "unanswered": True})
+        got = R.apart_cut(rows, {"absent": 0.90})
+        # 9 of the 10 answered absent below the cut: above 0.8, halfway to the next value above (0.9)
+        self.assertAlmostEqual(got["cut"], 0.85)
+        self.assertEqual((got["right"], got["right_picks"], got["present"]), (0, 9, 10))
+        self.assertEqual(got["flagged"], {"absent": {"hits": 9, "n": 10}})
+        self.assertEqual(R.apart_cut(rows, {"absent": 0.90})["cut"],
+                         R.choose_cut([r["found"] for r in rows[:9]], {"absent": [r["found"] for r in rows[10:20]]},
+                                      {"absent": 0.90})[0], "the cut every candidate of GitHub #1019 got")
+        self.assertNotIn(R.APART, R.CANDIDATES, "GitHub #1019's registered choice is not re-run with it")
+
+
 if __name__ == "__main__":
     unittest.main()

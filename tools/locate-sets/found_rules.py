@@ -361,3 +361,51 @@ def paragraph_window(lines, targets, n, seed):
                 local.append(len(out))
             out.append(lines[i])
     return out, local
+
+
+# ---------------------------------------------------------------------------
+# GitHub #1022: a second arm for the NVFP4 file's records
+# ---------------------------------------------------------------------------
+
+# The pick made by the plain labelled `choice` over the shortlist, as the
+# trellis file's records are picked, and `found` read apart from it: one minus
+# the undetermined option's share in the same `choice` asked once more under
+# `hidden` over the same labelled text. Not one of GitHub #1019's candidates,
+# whose registered choice stays as it was.
+APART = "undetermined-apart"
+
+
+def apart_rows(plain, hidden):
+    """One route's rows for `APART`: each question's pick from `plain` (the
+    rows a candidate read from the plain `choice`, `{"id", "absent",
+    "pick_right", "found"}`) and its `found` from `hidden` (the
+    `undetermined` candidate's rows of the same questions), matched by `id`.
+    A question either leaves unanswered is unanswered, as `locate_found`
+    marks one."""
+    by_id = {r["id"]: r for r in hidden}
+    out = []
+    for r in plain:
+        h = by_id.get(r["id"])
+        unanswered = bool(r.get("unanswered") or h is None or h.get("unanswered"))
+        out.append({"id": r["id"], "absent": r["absent"], "pick_right": bool(r["pick_right"]) and not unanswered,
+                    "found": None if unanswered else h["found"], "unanswered": unanswered})
+    return out
+
+
+def apart_cut(rows, rates):
+    """The arm's cut on its calibration rows (`apart_rows`), chosen as
+    GitHub #1019 chose every candidate's (`choose_cut`, an unanswered row
+    left out): the smallest that flags each kind of absent question at its
+    rate in `rates`. Returns the cut and what it keeps: the right questions
+    (the pick names a target, `found >= cut`), the right picks, the present
+    questions and each kind's flagged."""
+    rows = [r for r in rows if not r.get("unanswered")]
+    present = [r["found"] for r in rows if not r["absent"] and r["pick_right"]]
+    absent = {}
+    for r in rows:
+        if r["absent"]:
+            absent.setdefault(r["absent"], []).append(r["found"])
+    cut, _ = choose_cut(present, absent, rates)
+    return {"cut": cut, "right": right_count(rows, cut), "right_picks": len(present),
+            "present": sum(1 for r in rows if not r["absent"]),
+            "flagged": {k: {"hits": sum(1 for v in vs if v < cut), "n": len(vs)} for k, vs in absent.items()}}

@@ -34,7 +34,8 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `locate_found.py` | GitHub #1019's procedure: `sets` (the fresh sets and the calibration's new questions), `fold` (a log's level-1 texts for the harness), `narrowing`, `rank`, `run` (every request a route needs through a running server, resumable), `calibrate`, `verdict`. |
 | `test_locate_found.py` | The fresh logs' promises and the routes asked of a scripted server (`python tools/locate-sets/test_locate_found.py`). |
 | `qwen4_fresh_set.py` | GitHub #1012: the fresh questions of Qwen4-35B-A3B's served `locate` GPU test, `crates/server/tests/fixtures/locate/qwen4-fresh.json.gz` (short logs and records, long logs, records arrays; seeds no study used). Needs the 27B's tokenizer (`IGNIS_27B_TOKENIZER`) and the 27B's study directory, read only (`--locate`). |
-| `test_qwen4_fresh_set.py` | The committed fixture names its maker and seeds, and a removed twin is kept as the lines it changes (`python tools/locate-sets/test_qwen4_fresh_set.py`). |
+| `test_qwen4_fresh_set.py` | The committed fixtures name their maker and seeds, and a removed twin is kept as the lines it changes (`python tools/locate-sets/test_qwen4_fresh_set.py`). |
+| `records_apart.py` | GitHub #1022: the cut of a second arm for the NVFP4 file's records (the plain `choice` picks, `found` read apart by the `choice` under `hidden`, `found_rules.apart_cut`), read from #1019's calibration results with no request asked. Its fresh questions: `qwen4_fresh_set.py --kinds records` (`fixtures/locate/qwen4-records-fresh.json.gz`). |
 | `acceptance_set.py` | GitHub #1021: the `locate` questions of `ignis-bench decisions`, `crates/server/tests/fixtures/locate/acceptance.json`. |
 | `test_acceptance_set.py` | Its promises, and the committed file is its output (`python tools/locate-sets/test_acceptance_set.py`). |
 
@@ -408,3 +409,5 @@ are `found_rules.py`'s and the finding registers them before the first run.
 | Q5P | `locate_found.py sets --which prose` (seed 20261228) | #1019: fresh, prose |
 | Q5J | `zd_records.py build --seed 20261229 --lengths 1000 3300 --targets 8 --absent 2` | #1019: fresh, records |
 | Q5L | `locate_found.py sets --which logs` (seed 20261230) | #1019: fresh, logs |
+| qwen4-fresh | `qwen4_fresh_set.py` (seeds 20261243-45; 20261240-42 run 1's) | #1012: the served route's GPU test |
+| qwen4-records-fresh | `qwen4_fresh_set.py --kinds records` (seeds 20261246, 20261247) | #1022: the NVFP4 file's records by a second arm |

@@ -174,6 +174,11 @@ pub enum FoundRule {
     /// The yes/no [`picked_question`] on the last `choice`'s pick: its
     /// `p_yes`.
     Picked,
+    /// The pick by the plain last `choice`, as [`FoundRule::Unmeasured`]
+    /// picks, and `found` read apart from it (GitHub #1022): one minus the
+    /// undetermined option's share in the same `choice` asked once more under
+    /// `hidden`, with its default wording, over the same labelled text.
+    UndeterminedApart,
 }
 
 impl FoundRule {
@@ -184,6 +189,7 @@ impl FoundRule {
             Self::NoneOption => "none_option",
             Self::Undetermined => "undetermined",
             Self::Picked => "picked",
+            Self::UndeterminedApart => "undetermined_apart",
         }
     }
 }
@@ -286,7 +292,8 @@ impl Routes {
 /// A load's settings for a calibrated `locate` (GitHub #1012): each in place
 /// of the value its file's calibration gives, where set and where the route
 /// has one — a cut where a study chose it ([`FoundRule::Undetermined`],
-/// [`FoundRule::Picked`]), a length where the route is served to one.
+/// [`FoundRule::Picked`], [`FoundRule::UndeterminedApart`]), a length where
+/// the route is served to one.
 /// `None` keeps the calibrated value.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LocateSettings {
@@ -308,7 +315,7 @@ impl Route {
     /// This route with `cut` and `segments` in place of its own, each where
     /// set and where the route has one.
     fn with(self, cut: Option<f64>, segments: Option<u32>) -> Self {
-        let measured = matches!(self.found, FoundRule::Undetermined | FoundRule::Picked);
+        let measured = matches!(self.found, FoundRule::Undetermined | FoundRule::Picked | FoundRule::UndeterminedApart);
         Self {
             cut: cut.filter(|_| measured).unwrap_or(self.cut),
             most_segments: self.most_segments.map(|own| segments.unwrap_or(own)),
@@ -1039,6 +1046,19 @@ mod tests {
         let the_27b = calibration(served()).unwrap();
         assert_eq!(the_27b.with_settings(settings), the_27b);
         assert_eq!(qwen4(TRELLIS).with_settings(LocateSettings::default()), qwen4(TRELLIS));
+    }
+
+    /// GitHub #1022: a route reading `found` apart from its pick carries a
+    /// measured cut, which a setting moves; its name is the start event's.
+    #[test]
+    fn a_found_read_apart_has_a_measured_cut_a_setting_moves() {
+        let route =
+            Route { found: FoundRule::UndeterminedApart, cut: 0.11, most_segments: Some(3_300), narrowing: Narrowing::EndPlusSum, whole_prompt: false };
+        assert!(route.finds());
+        assert_eq!(route.found.label(), "undetermined_apart");
+        let moved = route.with(Some(0.25), Some(1_000));
+        assert_eq!((moved.cut, moved.most_segments, moved.narrowing, moved.whole_prompt), (0.25, Some(1_000), Narrowing::EndPlusSum, false));
+        assert!(!route.names(Some(0.1)) && route.names(Some(0.11)));
     }
 
     /// GitHub #1012 (spec #1017's review): a load that keeps no retained

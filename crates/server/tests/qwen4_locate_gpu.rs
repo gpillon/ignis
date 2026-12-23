@@ -45,6 +45,15 @@
 //! counted, with no floor. A floor missed is a failed test: a finding, never
 //! a floor moved.
 //!
+//! **GitHub #1022's arm** for the NVFP4 file's records, measured before any
+//! file serves it: the shortlist's last step picked by the plain labelled
+//! `choice`, `found` read apart from it by the same `choice` under `hidden`
+//! ([`FoundRule::UndeterminedApart`]), at the cut chosen on GitHub #1019's
+//! calibration. Its own fresh questions (`fixtures/locate/qwen4-records-fresh.json.gz`,
+//! `qwen4_fresh_set.py --kinds records`: 160 short records states, seed
+//! 20261246; arrays of 1,000 and 3,300 records of each kind, eight targets
+//! and two absent values each, 20261247), the same floors.
+//!
 //! Prints, per file and route, each floor's hits over its questions and the
 //! wall time. Machine-local: CI has neither the model's files nor a card.
 //! The served files are read from `IGNIS_QWEN4_NVFP4_DIR`, which holds both
@@ -64,7 +73,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
-use ignis_core::locate::{Compression, FoundRule, Kind, Route};
+use ignis_core::locate::{Compression, FoundRule, Kind, Narrowing, Route};
 use serde_json::{Value as JsonValue, json};
 use tower::ServiceExt;
 
@@ -83,6 +92,24 @@ const FLAGGED_RECORDS: f64 = 0.90;
 /// A floor is judged on at least this many questions.
 const LEAST: usize = 10;
 
+/// GitHub #1012's fresh questions: every kind of both files.
+const FRESH: &str = "qwen4-fresh.json.gz";
+/// GitHub #1022's: the NVFP4 file's records alone, a second arm's.
+const RECORDS_FRESH: &str = "qwen4-records-fresh.json.gz";
+
+/// GitHub #1022's arm for the NVFP4 file's records, registered before its
+/// run (`docs/findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md`):
+/// the shortlist to 3,300 records narrowed by the end and sum readings, the
+/// plain `choice` picking, `found` read apart from it, at the cut chosen on
+/// GitHub #1019's calibration (`tools/locate-sets/records_apart.py`).
+const RECORDS_APART: Route = Route {
+    found: FoundRule::UndeterminedApart,
+    cut: 0.11007376298083899,
+    most_segments: Some(3_300),
+    narrowing: Narrowing::EndPlusSum,
+    whole_prompt: false,
+};
+
 /// The model loaded; dropping it shuts the model down, which releases the
 /// card before the next load.
 struct Loaded {
@@ -100,9 +127,10 @@ impl Drop for Loaded {
 }
 
 /// `main`'s load of `path` under `--profile rtx5090`, its reuse the
-/// default's, no config file read;
+/// default's, no config file read, its records served by `records` where
+/// given (GitHub #1022's arm, measured before any file serves it);
 /// `None` where the profile allows a skip.
-fn load(path: &PathBuf) -> Option<Loaded> {
+fn load(path: &PathBuf, records: Option<Route>) -> Option<Loaded> {
     if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
@@ -121,8 +149,15 @@ fn load(path: &PathBuf) -> Option<Loaded> {
             return None;
         }
     };
-    let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(1800));
-    Some(Loaded { app: Some(server.app()), model: Some(loaded.model) })
+    let mut model = loaded.model;
+    if let Some(route) = records {
+        model.locate = model.locate.map(|calibration| ignis_core::locate::LocateCalibration {
+            routes: ignis_core::locate::Routes { records: Some(route), ..calibration.routes },
+            ..calibration
+        });
+    }
+    let server = ignis_server::Server::from_active(model.clone()).with_request_timeout(Duration::from_secs(1800));
+    Some(Loaded { app: Some(server.app()), model: Some(model) })
 }
 
 async fn decide(app: &axum::Router, body: String) -> (u16, JsonValue) {
@@ -147,10 +182,10 @@ struct Question {
     targets: Vec<u64>,
 }
 
-/// The fixture: every state, a removed twin rebuilt from its log, and the
-/// questions.
-fn fixture() -> (Vec<JsonValue>, Vec<Question>) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/locate/qwen4-fresh.json.gz");
+/// The fixture `name`: every state, a removed twin rebuilt from its log, and
+/// the questions.
+fn fixture(name: &str) -> (Vec<JsonValue>, Vec<Question>) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/locate").join(name);
     let mut text = String::new();
     flate2::read::GzDecoder::new(std::fs::File::open(&path).expect("the fixture")).read_to_string(&mut text).expect("gzip JSON");
     let doc: JsonValue = serde_json::from_str(&text).expect("JSON");
@@ -340,17 +375,32 @@ async fn judge(
 /// floors.
 async fn file(name: &str, path: PathBuf) {
     let started = Instant::now();
-    let Some(loaded) = load(&path) else {
+    let Some(loaded) = load(&path, None) else {
         return;
     };
     println!("{name}: loaded in {:.0} s", started.elapsed().as_secs_f64());
     let calibration = loaded.model.as_ref().unwrap().locate.expect("the served file is calibrated for locate");
-    let (states, questions) = fixture();
+    let (states, questions) = fixture(FRESH);
     let app = loaded.app.as_ref().unwrap();
     let mut holds = true;
     for route in calibration.routes.served() {
         holds &= judge(app, name, &states, &questions, route).await;
     }
+    println!("{name}: {:.0} s in all", started.elapsed().as_secs_f64());
+    assert!(holds, "{name}: a floor missed on fresh questions (above)");
+}
+
+/// GitHub #1022: load `path` with its records served by [`RECORDS_APART`],
+/// ask its own fresh questions ([`RECORDS_FRESH`]) by that route alone, and
+/// hold it to the floors.
+async fn records_apart(name: &str, path: PathBuf) {
+    let started = Instant::now();
+    let Some(loaded) = load(&path, Some(RECORDS_APART)) else {
+        return;
+    };
+    println!("{name}: loaded in {:.0} s", started.elapsed().as_secs_f64());
+    let (states, questions) = fixture(RECORDS_FRESH);
+    let holds = judge(loaded.app.as_ref().unwrap(), name, &states, &questions, (Kind::Records, Compression::None, RECORDS_APART)).await;
     println!("{name}: {:.0} s in all", started.elapsed().as_secs_f64());
     assert!(holds, "{name}: a floor missed on fresh questions (above)");
 }
@@ -365,4 +415,31 @@ async fn the_trellis_files_locate_holds_its_studys_floors_on_fresh_questions() {
 #[ignore = "GPU: Qwen4-35B-A3B's served NVFP4 file (machine-local)"]
 async fn the_nvfp4_files_locate_holds_its_studys_floors_on_fresh_questions() {
     file("nvfp4", ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)).await;
+}
+
+/// GitHub #1022: the NVFP4 file's records by the plain `choice`, `found`
+/// read apart, on questions no study and no test read.
+#[tokio::test]
+#[ignore = "GPU: Qwen4-35B-A3B's served NVFP4 file (machine-local)"]
+async fn the_nvfp4_files_records_picked_by_the_plain_choice_hold_the_floors_on_their_own_fresh_questions() {
+    records_apart("nvfp4", ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME))
+        .await;
+}
+
+/// The floors' rule (GitHub #1022 registers it as GitHub #1012 ran it): a
+/// rate held at the questions it asks for, rounded up, and not judged under
+/// ten questions; on GitHub #1012's NVFP4 records, both misses by one.
+#[test]
+fn a_floor_holds_at_its_rate_rounded_up_and_says_by_how_many() {
+    let tally = |hits, n| Tally { hits, n };
+    assert_eq!((tally(43, 48).holds(RIGHT_RECORDS), tally(43, 48).held_by(RIGHT_RECORDS)), (false, -1));
+    assert_eq!((tally(44, 48).holds(RIGHT_RECORDS), tally(44, 48).held_by(RIGHT_RECORDS)), (true, 0));
+    assert_eq!((tally(64, 67).holds(SHORT_RECORDS), tally(64, 67).held_by(SHORT_RECORDS)), (false, -1));
+    assert_eq!((tally(65, 67).holds(SHORT_RECORDS), tally(65, 67).held_by(SHORT_RECORDS)), (true, 0));
+    // GitHub #1022's set: 96 long present, 133 short present, 24 absent.
+    assert_eq!((tally(87, 96).held_by(RIGHT_RECORDS), tally(86, 96).held_by(RIGHT_RECORDS)), (0, -1));
+    assert_eq!((tally(128, 133).held_by(SHORT_RECORDS), tally(127, 133).held_by(SHORT_RECORDS)), (0, -1));
+    assert_eq!((tally(22, 24).held_by(FLAGGED_RECORDS), tally(21, 24).held_by(FLAGGED_RECORDS)), (0, -1));
+    assert_eq!((tally(84, 88).holds(KEPT), tally(83, 88).holds(KEPT)), (true, false));
+    assert!(tally(0, 9).holds(RIGHT_RECORDS), "not judged under ten questions");
 }

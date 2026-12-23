@@ -8,8 +8,10 @@ import unittest
 
 import qwen4_fresh_set
 
-FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates", "server", "tests", "fixtures",
-                       "locate", "qwen4-fresh.json.gz")
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates", "server", "tests", "fixtures",
+                        "locate")
+FIXTURE = os.path.join(FIXTURES, "qwen4-fresh.json.gz")
+RECORDS_FIXTURE = os.path.join(FIXTURES, "qwen4-records-fresh.json.gz")
 
 
 class Qwen4FreshSetTest(unittest.TestCase):
@@ -19,6 +21,22 @@ class Qwen4FreshSetTest(unittest.TestCase):
         self.assertEqual(doc["made_by"], qwen4_fresh_set.MADE_BY)
         self.assertEqual(tuple(doc["seeds"].values()), qwen4_fresh_set.SEEDS)
         self.assertEqual(len(doc["questions"]), 307)
+
+    def test_the_records_fixture_names_this_maker_its_seeds_and_holds_records_alone(self):
+        """GitHub #1022's fresh questions: short records and records arrays, at its sizes."""
+        with gzip.open(RECORDS_FIXTURE) as f:
+            doc = json.load(f)
+        self.assertEqual(doc["made_by"], qwen4_fresh_set.RECORDS_MADE_BY)
+        self.assertEqual(tuple(doc["seeds"].values()), qwen4_fresh_set.RECORDS_SEEDS)
+        counts = {}
+        for q in doc["questions"]:
+            self.assertEqual(q["family"], "records")
+            counts[(q["set"], q["variant"])] = counts.get((q["set"], q["variant"]), 0) + 1
+        self.assertEqual(counts, {("short", "present"): 133, ("short", "absent"): 27,
+                                  ("records", "present"): 96, ("records", "absent"): 24})
+        self.assertEqual(sum(counts[("short", v)] for v in ("present", "absent")), qwen4_fresh_set.RECORDS_SHORT_STATES)
+        self.assertTrue(set(qwen4_fresh_set.RECORDS_SEEDS).isdisjoint(qwen4_fresh_set.SEEDS + (20261240, 20261241, 20261242)),
+                        "no seed another set of the GPU test used")
 
     def test_a_removed_twin_is_kept_as_the_lines_it_changes(self):
         fixture = qwen4_fresh_set.Fixture()

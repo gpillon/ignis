@@ -18,7 +18,17 @@ The committed fixture holds the second run's seeds, the defaults here
 (20261243, 20261244, 20261245); the first run's (20261240 to 20261242) were
 read once, with the host's retained slots off, and are not read again. The
 GPU test's verdicts were read on the committed bytes: regenerate it only for
-a new run, registered first, with new seeds. `--tokenizer` is the 27B's
+a new run, registered first, with new seeds.
+
+`--kinds records` makes GitHub #1022's set, the NVFP4 file's records alone
+(`crates/server/tests/fixtures/locate/qwen4-records-fresh.json.gz`): 160 short
+records states (seed 20261246) and arrays of 1,000 and 3,300 records of each
+kind, eight targets and two absent values each (seed 20261247), the sizes of
+GitHub #1019's records sets or more:
+
+    python tools/locate-sets/qwen4_fresh_set.py --kinds records --out crates/server/tests/fixtures/locate/qwen4-records-fresh.json.gz
+
+`--tokenizer` is the 27B's
 tokenizer file (`IGNIS_27B_TOKENIZER`), which counts a records array's
 tokens; `--locate` the 27B's study directory the makers read at import
 (`common.LOC`, the clone's `.scratch/locate` by default; read only).
@@ -37,6 +47,12 @@ import common
 
 MADE_BY = "tools/locate-sets/qwen4_fresh_set.py (GitHub #1012)"
 SEEDS = (20261243, 20261244, 20261245)
+# GitHub #1022's set: the NVFP4 file's records alone, a second arm's fresh
+# questions (short records, records arrays), seeds no study or test used.
+RECORDS_MADE_BY = "tools/locate-sets/qwen4_fresh_set.py --kinds records (GitHub #1022)"
+RECORDS_SEEDS = (20261246, 20261247)
+RECORDS_SHORT_STATES = 160
+RECORDS_TARGETS = 8
 
 
 class Fixture:
@@ -69,7 +85,10 @@ class Fixture:
                                "instruction": q["instruction"], "targets": q["targets"]})
 
 
-def build(short, long_logs, record_seed, tokenizer):
+def build(short, long_logs, record_seed, tokenizer, kinds="all"):
+    """GitHub #1012's set (`kinds="all"`: short logs and records, long logs,
+    records arrays), or GitHub #1022's (`"records"`: short records and records
+    arrays alone, at its sizes; `long_logs` unread)."""
     # The makers read the 27B's study files at import, from `common.LOC`.
     import locate_found
     import logs
@@ -77,13 +96,20 @@ def build(short, long_logs, record_seed, tokenizer):
     import zd_records
 
     fixture = Fixture()
-    for q in logs.generate(random.Random(f"{short}/logs"), 80) + records.generate(random.Random(f"{short}/records"), 80):
+    if kinds == "records":
+        shorts = records.generate(random.Random(f"{short}/records"), RECORDS_SHORT_STATES)
+        targets = RECORDS_TARGETS
+    else:
+        shorts = logs.generate(random.Random(f"{short}/logs"), 80) + records.generate(random.Random(f"{short}/records"), 80)
+        targets = 4
+    for q in shorts:
         fixture.add(q, "short", "absent" if q["absent"] else "present")
-    for q in locate_found.log_hosts(long_logs, [3000, 10500, 30000], {3000: 2, 10500: 2, 30000: 1}, 6, 3):
-        fixture.add(q, "logs", q["variant"])
+    if kinds != "records":
+        for q in locate_found.log_hosts(long_logs, [3000, 10500, 30000], {3000: 2, 10500: 2, 30000: 1}, 6, 3):
+            fixture.add(q, "logs", q["variant"])
     with tempfile.TemporaryDirectory() as work:
-        zd_records.build(types.SimpleNamespace(out=work, seed=record_seed, lengths=[1000, 3300], targets=4, absent=2,
-                                               tokenizer=tokenizer))
+        zd_records.build(types.SimpleNamespace(out=work, seed=record_seed, lengths=[1000, 3300], targets=targets,
+                                               absent=2, tokenizer=tokenizer))
         with open(os.path.join(work, "manifest.json"), encoding="utf-8") as f:
             for q in json.load(f)["questions"]:
                 fixture.add(q, "records", "absent" if q["absent"] else "present")
@@ -93,15 +119,25 @@ def build(short, long_logs, record_seed, tokenizer):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
-    ap.add_argument("--seeds", type=int, nargs=3, default=SEEDS, metavar=("SHORT", "LOGS", "RECORDS"))
+    ap.add_argument("--kinds", choices=("all", "records"), default="all",
+                    help="GitHub #1012's set, or GitHub #1022's records alone")
+    ap.add_argument("--seeds", type=int, nargs="+", metavar="SEED",
+                    help="all: SHORT LOGS RECORDS (default %s); records: SHORT RECORDS (default %s)"
+                    % (" ".join(map(str, SEEDS)), " ".join(map(str, RECORDS_SEEDS))))
     ap.add_argument("--tokenizer", **common.from_env("IGNIS_27B_TOKENIZER"))
     ap.add_argument("--locate", default=common.LOC, help="the 27B's study directory (read only)")
     args = ap.parse_args()
     common.LOC = args.locate
-    short, long_logs, record_seed = args.seeds
-    fixture = build(short, long_logs, record_seed, args.tokenizer)
-    doc = {"made_by": MADE_BY, "seeds": {"short": short, "logs": long_logs, "records": record_seed},
-           "states": fixture.states, "questions": fixture.questions}
+    if args.kinds == "records":
+        short, record_seed = args.seeds or RECORDS_SEEDS
+        fixture = build(short, None, record_seed, args.tokenizer, "records")
+        doc = {"made_by": RECORDS_MADE_BY, "seeds": {"short": short, "records": record_seed},
+               "states": fixture.states, "questions": fixture.questions}
+    else:
+        short, long_logs, record_seed = args.seeds or SEEDS
+        fixture = build(short, long_logs, record_seed, args.tokenizer)
+        doc = {"made_by": MADE_BY, "seeds": {"short": short, "logs": long_logs, "records": record_seed},
+               "states": fixture.states, "questions": fixture.questions}
     raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     with gzip.GzipFile(args.out, "wb", compresslevel=9, mtime=0) as f:
         f.write(raw)
