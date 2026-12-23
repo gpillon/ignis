@@ -74,6 +74,10 @@ reasoning (`IGNIS_POINT_REASONING=low|high|xhigh`, closed at
 parts (`IGNIS_POINT_SKIP` with `IGNIS_POINT_LIMIT`); its load is sized as the
 served one, so a 4,096 px image encodes. The harness asserts what each knob
 renders (the effort line, the open `<think>`, the reasoning's close).
+The sizes study (GitHub #1018) writes the `read` dump alone
+(`IGNIS_POINT_READINGS=read`) and dumps any file of this model
+(`IGNIS_POINT_ARTIFACT=<path>`, an uncensored one among them); every dump
+names its file's content hash.
 `tools/pointing-scenes/calibrate.py` reads the dumps, with its own test
 `test_calibrate.py`; the procedure, step by step, is in
 `tools/pointing-scenes/README.md`.

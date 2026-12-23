@@ -26,9 +26,21 @@ can be deleted as soon as they are reduced. The geometry (`layers`, `q_heads`,
                    --fallback fallback.json --out heads.json
   read       fresh features -> per scene: the head's point and share, the
              set's point and extent, the chain's answer; and the tallies
-             against the bars written before the run (`BARS`).
+             against the bars written before the run (`FLOORS`, `floors_at`).
                calibrate.py read --heads heads.json --set <name>
-                   --points <f.npz> ... [--boxes <f.npz> ...] --out <r.json>
+                   --points <f.npz> ... [--boxes <f.npz> ...] [--box-from point] --out <r.json>
+  ladder     one file's `read` reports, a size each -> each reading's verdict
+             by size, the sizes it is served from, and the size to read next
+             (GitHub #1018: largest first, the first miss ends the ladder).
+               calibrate.py ladder <r.json> ... --out <ladder.json>
+  record     a calibration and a file's ladder -> the record the server reads
+             (GitHub #1011), keyed to the file's content hash, with each
+             reading's served size in image cells.
+               calibrate.py record --heads heads.json --ladder <ladder.json> --out <record.json>
+
+GitHub #1018 calibrates over every size at once: `choose` takes feature files
+of several grids, pools their scenes (one pointing head, one set) and keeps
+each grid's fallback cells and held-out counts apart.
 
 Reading `read` dumps past 2,051 keys, a score of `-inf` (a key the attention
 did not read) carries no mass: TAG's rule, the share and the argmax see only
@@ -68,6 +80,30 @@ FLOORS = {
 }
 TELLS_AUC = 0.80             # the 27B's region share told its misses at 0.80 (1,024 px) and 0.95 (4,096 px)
 TELLS_MIN_MISSES = 5         # fewer misses than this and the share's AUC is not read
+
+# GitHub #1018 (docs/findings/2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md),
+# written before its first run: the sizes it reads, in the order it reads
+# them, largest first, a reading's ladder on a file ending at its first miss.
+SIDES = (4096, 3072, 2560, 2048, 1536, 1280)
+# The ends the 27B's floors were measured at; at a size between them a floor
+# is the higher of the two ends' rates, for each set and reading.
+FLOOR_ENDS = (1024, 4096)
+# Qwen4-35B-A3B's image cell: 16 px patches merged 2x2.
+CELL_PX = 32
+# The readings a `read` can judge, by their names on the command line.
+READINGS = {"set-point": "set point", "set-box": "set box", "pass-box": "set box in the point's pass",
+            "head-point": "head point (buttons)"}
+
+
+def floors_at(regime, side):
+    """The floors of a set at `side`: the 27B's at either end (`FLOORS`), and at
+    a size between, the higher of the two ends' rates for each reading."""
+    if (regime, side) in FLOORS:
+        return FLOORS[(regime, side)]
+    lo, hi = FLOOR_ENDS
+    assert lo < side < hi, f"no floor at {side} px: the 27B's floors span {lo} to {hi} px"
+    a, b = FLOORS[(regime, lo)], FLOORS[(regime, hi)]
+    return {k: max(a[k], b[k], key=lambda rate: rate[0] / rate[1]) for k in a if k in b}
 
 
 def plain(o):
@@ -161,21 +197,29 @@ def scene_features(S, rows, cols, box, others, width, height):
 
 
 def features(args):
+    """One dump's features; with `--chain-only` its scenes' chains alone, read
+    from its `.json` (GitHub #1018: the box question is asked for the chain's
+    box, its heads are not read)."""
     meta = json.loads(Path(args.dump).read_text())
     rows, cols = meta["grid"]
     n, L, Hq, P = meta["shape"]
     assert P == rows * cols, f"shape {meta['shape']} against grid {meta['grid']}"
-    raw = np.memmap(Path(args.dump).with_suffix(".bin"), dtype="<f2", mode="r")
-    assert raw.size >= n * L * Hq * P, f"{args.dump}: the .bin holds {raw.size} scores, the .json names {n} scenes"
-    raw = raw[: n * L * Hq * P].reshape(n, L * Hq, P)
     man = json.loads((Path(args.scene_dir) / "manifest.json").read_text())
     by_id = {s["id"]: s for s in man["scenes"]}
     out = {k: [] for k in ("tag", "share", "region", "region_cells", "top", "peak", "nb", "mass_target", "mass_others")}
+    if args.chain_only:
+        out = {}
+    else:
+        raw = np.memmap(Path(args.dump).with_suffix(".bin"), dtype="<f2", mode="r")
+        assert raw.size >= n * L * Hq * P, f"{args.dump}: the .bin holds {raw.size} scores, the .json names {n} scenes"
+        raw = raw[: n * L * Hq * P].reshape(n, L * Hq, P)
     sizes = []
     for i, row in enumerate(meta["rows"]):
         sc = by_id[row["id"]]
         w, h = es.scene_size(sc, man["side"])
         sizes.append((w, h))
+        if args.chain_only:
+            continue
         study = sc.get("study") or {}
         others = [o for o in (study.get("others") or []) if o]
         f = scene_features(np.asarray(raw[i], dtype=np.float32), rows, cols, row["box"], others, w, h)
@@ -185,6 +229,8 @@ def features(args):
     np.savez_compressed(
         args.out,
         **{k: np.stack(v) for k, v in out.items()},
+        content_hash=np.array(meta.get("content_hash") or ""),
+        artifact=np.array(meta.get("artifact") or ""),
         ids=np.array([r["id"] for r in meta["rows"]]),
         kinds=np.array([str(r.get("kind")) for r in meta["rows"]]),
         boxes=np.array([r["box"] for r in meta["rows"]], dtype=np.float64),
@@ -200,7 +246,8 @@ def features(args):
         ask=np.array(meta.get("ask", "point")),
         source=np.array(str(Path(args.dump).name)),
     )
-    print(f"{Path(args.dump).name}: {n} scenes, grid {rows}x{cols}, {L * Hq} heads -> {args.out}")
+    print(f"{Path(args.dump).name}: {n} scenes, grid {rows}x{cols}, "
+          f"{'chains only' if args.chain_only else f'{L * Hq} heads'} -> {args.out}")
 
 
 def load_features(paths):
@@ -217,6 +264,41 @@ def load_features(paths):
         else:
             out[k] = np.concatenate([p[k] for p in parts])
     return out
+
+
+def load_pool(paths):
+    """Feature files of one or more grids (GitHub #1018: one calibration over
+    the scenes of every size): each grid's files joined scene-wise, the grids
+    kept apart, in the order their first file came."""
+    groups = {}
+    for path in paths:
+        with np.load(path, allow_pickle=False) as z:
+            groups.setdefault(tuple(int(v) for v in z["grid"]), []).append(path)
+    parts = [load_features(g) for g in groups.values()]
+    for p in parts[1:]:
+        for k in ("layers", "q_heads", "reading", "ask"):
+            assert np.array_equal(p[k], parts[0][k]), f"{k} differs between the grids pooled"
+    return parts
+
+
+def offsets(parts):
+    """Where each part's scenes start in the pool, and the pool's size last."""
+    return np.cumsum([0] + [len(p["ids"]) for p in parts])
+
+
+def split(scenes, offs):
+    """Pooled scene indices -> each part's own."""
+    scenes = np.asarray(scenes, dtype=int)
+    return [scenes[(scenes >= a) & (scenes < b)] - a for a, b in zip(offs[:-1], offs[1:])]
+
+
+def grid_name(F):
+    rows, cols = (int(v) for v in F["grid"])
+    return f"{rows}x{cols}"
+
+
+def side_of(F):
+    return int(round(F["sizes"][:, 0].max()))
 
 
 def head_names(F):
@@ -326,10 +408,11 @@ def pick_head(ok, scenes):
     return int(np.argmax(ok[:, scenes].sum(axis=1)))
 
 
-def selection_stats(R, rect_scenes):
-    """Per head, the median mass on the asked rectangle and on the others."""
-    asked = np.median(R["mass_target"][rect_scenes], axis=0)
-    other = np.median(R["mass_others"][rect_scenes], axis=0)
+def selection_stats(Rs, rect_scenes):
+    """Per head, the median mass on the asked rectangle and on the others, over
+    the pooled rectangles of every part of `Rs`."""
+    asked = np.median(np.concatenate([R["mass_target"] for R in Rs])[rect_scenes], axis=0)
+    other = np.median(np.concatenate([R["mass_others"] for R in Rs])[rect_scenes], axis=0)
     return asked, other
 
 
@@ -343,24 +426,34 @@ def select_heads(asked, other, layers, q_heads, min_layer, min_sel, min_mass):
     return heads
 
 
-def set_score(Fs, scene_lists, anchor, heads, fallback):
-    """Point hits + box hits (IoU >= 0.5) of the anchored reading over the scenes."""
-    total = 0
+def set_scores(Fs, scene_lists, anchor, heads, fallback):
+    """Point hits + box hits (IoU >= 0.5) of the anchored reading, per part."""
+    totals = []
     for F, scenes in zip(Fs, scene_lists):
         ex = excluded_cells(fallback, F)
+        total = 0
         for n in scenes:
             point, extent = read_set(F, n, anchor, heads, ex)
             b = F["boxes"][n]
             total += inside(point, b)
             total += extent is not None and es.iou(extent, b) >= 0.5
-    return total
+        totals.append(total)
+    return totals
 
 
-def choose_set(B, R, b_train, r_train, anchor, fallback):
-    """The thresholds with the most point and box hits on the training scenes,
-    the selection statistics taken from the training rectangles alone."""
-    layers, q_heads = R["layers"].tolist(), int(R["q_heads"])
-    asked, other = selection_stats(R, r_train)
+def set_score(Fs, scene_lists, anchor, heads, fallback):
+    """Point hits + box hits (IoU >= 0.5) of the anchored reading over the scenes."""
+    return sum(set_scores(Fs, scene_lists, anchor, heads, fallback))
+
+
+def choose_set(Bs, Rs, b_train, r_train, anchor, fallback):
+    """The thresholds with the most point and box hits on the training scenes
+    (pooled indices over the parts of `Bs` and `Rs`), the selection statistics
+    taken from the training rectangles alone."""
+    layers, q_heads = Rs[0]["layers"].tolist(), int(Rs[0]["q_heads"])
+    asked, other = selection_stats(Rs, r_train)
+    parts = Bs + Rs
+    lists = split(b_train, offsets(Bs)) + split(r_train, offsets(Rs))
     best = None
     tried = set()
     for min_layer in layers:
@@ -371,20 +464,30 @@ def choose_set(B, R, b_train, r_train, anchor, fallback):
                 if key in tried:
                     continue
                 tried.add(key)
-                score = set_score([B, R], [b_train, r_train], anchor, heads, fallback)
+                score = set_score(parts, lists, anchor, heads, fallback)
                 if best is None or score > best[0]:
                     best = (score, (min_layer, min_sel, min_mass), heads)
     return best
 
 
 def choose(args):
-    B = load_features(args.buttons)
-    R = load_features(args.rects)
+    """One pointing head and one head set over every grid given (GitHub #1018:
+    the calibration scenes of every size pooled; one grid, as #993 ran it),
+    each grid's fallback cells its own, and the held-out counts per grid."""
+    Bs, Rs = load_pool(args.buttons), load_pool(args.rects)
+    B = Bs[0]
     fb = json.loads(Path(args.fallback).read_text())
     names = head_names(B)
-    okB = region_hits(B)
-    nB, nR = len(B["ids"]), len(R["ids"])
+    okB = np.concatenate([region_hits(F) for F in Bs], axis=1)
+    offB, offR = offsets(Bs), offsets(Rs)
+    nB, nR = int(offB[-1]), int(offR[-1])
     fB, fR = folds_of(nB, args.folds, 0), folds_of(nR, args.folds, 1)
+    grids = [grid_name(F) for F in Bs]
+    by_grid = {g: {"side": side_of(F), "buttons": len(F["ids"]), "rects": 0, "head_held_out_hits": 0,
+                   "set_held_out_hits": 0} for g, F in zip(grids, Bs)}
+    for R in Rs:
+        by_grid.setdefault(grid_name(R), {"side": side_of(R), "buttons": 0, "rects": 0, "head_held_out_hits": 0,
+                                          "set_held_out_hits": 0})["rects"] = len(R["ids"])
 
     # the pointing head, cross-validated on the buttons
     picks, cv_hits = [], 0
@@ -393,6 +496,8 @@ def choose(args):
         h = pick_head(okB, train)
         picks.append(names[h])
         cv_hits += int(okB[h, fB[f]].sum())
+        for g, start, held in zip(grids, offB[:-1], split(fB[f], offB)):
+            by_grid[g]["head_held_out_hits"] += int(okB[h, held + start].sum())
     anchor = pick_head(okB, np.arange(nB))
     best5 = np.argsort(-okB.sum(axis=1), kind="stable")[:5]
     print(f"pointing head: CV picks {picks} -> {cv_hits}/{nB} on held-out buttons; "
@@ -405,19 +510,28 @@ def choose(args):
         b_train = np.setdiff1d(np.arange(nB), fB[f])
         r_train = np.setdiff1d(np.arange(nR), fR[f])
         a = pick_head(okB, b_train)
-        score, params, heads = choose_set(B, R, b_train, r_train, a, fb)
-        held = set_score([B, R], [fB[f], fR[f]], a, heads, fb)
-        cv_set.append({"fold": f, "anchor": names[a], "params": params, "heads": len(heads), "held_out_hits": held})
+        score, params, heads = choose_set(Bs, Rs, b_train, r_train, a, fb)
+        held = set_scores(Bs + Rs, split(fB[f], offB) + split(fR[f], offR), a, heads, fb)
+        for F, hits in zip(Bs + Rs, held):
+            by_grid[grid_name(F)]["set_held_out_hits"] += hits
+        cv_set.append({"fold": f, "anchor": names[a], "params": params, "heads": len(heads),
+                       "held_out_hits": sum(held)})
     held_total = sum(c["held_out_hits"] for c in cv_set)
-    score, params, heads = choose_set(B, R, np.arange(nB), np.arange(nR), anchor, fb)
+    score, params, heads = choose_set(Bs, Rs, np.arange(nB), np.arange(nR), anchor, fb)
     print(f"head set: CV folds {[(c['params'], c['heads']) for c in cv_set]} -> {held_total}/{2 * (nB + nR)} "
           f"held-out point + box hits; on all: thresholds {params}, {len(heads)} heads")
+    for g, c in by_grid.items():
+        c["set_held_out_of"] = 2 * (c["buttons"] + c["rects"])
+        print(f"  {g} ({c['side']} px): head {c['head_held_out_hits']}/{c['buttons']} held-out buttons, "
+              f"set {c['set_held_out_hits']}/{c['set_held_out_of']} held-out point + box hits")
 
     # the 27B's rule, its first layer at this model's depth, for reference
-    layers, q_heads = R["layers"].tolist(), int(R["q_heads"])
-    asked, other = selection_stats(R, np.arange(nR))
+    layers, q_heads = Rs[0]["layers"].tolist(), int(Rs[0]["q_heads"])
+    asked, other = selection_stats(Rs, np.arange(nR))
     half = REFERENCE_MIN_LAYER
     ref = select_heads(asked, other, layers, q_heads, half, es.SELECT_MIN_SELECTIVITY, es.SELECT_MIN_MASS)
+    hashes = {str(F.get("content_hash", "")) for F in Bs + Rs}
+    assert len(hashes) == 1, f"the calibration scenes come from several files: {hashes}"
     out = {
         "anchor": [int(B["layers"][anchor // q_heads]), int(anchor % q_heads)],
         "anchor_index": anchor,
@@ -425,12 +539,15 @@ def choose(args):
         "head_indices": heads,
         "thresholds": {"min_layer": params[0], "min_selectivity": params[1], "min_mass": params[2]},
         "fallback_cells": fb,
+        "artifact": str(B.get("artifact", "")),
+        "artifact_content_hash": hashes.pop(),
         "cv": {"head_picks": picks, "head_held_out_hits": cv_hits, "buttons": nB,
-               "set_folds": cv_set, "set_held_out_hits": held_total, "set_held_out_of": 2 * (nB + nR)},
+               "set_folds": cv_set, "set_held_out_hits": held_total, "set_held_out_of": 2 * (nB + nR),
+               "by_grid": by_grid},
         "reference_27b_rule": {"min_layer": half, "heads": [[int(B["layers"][h // q_heads]), int(h % q_heads)] for h in ref],
                                "head_indices": ref},
         "calibrated_on": {"buttons": [str(p) for p in args.buttons], "rects": [str(p) for p in args.rects],
-                          "reading": str(B["reading"])},
+                          "grids": list(by_grid), "reading": str(B["reading"])},
     }
     Path(args.out).write_text(json.dumps(out, indent=1, default=plain))
     print(f"-> {args.out}")
@@ -475,15 +592,20 @@ def read_points(F, cal, heads):
     return rows
 
 
+def chain_box(F, n):
+    """The chain's box of a box question's scene, in pixels."""
+    w = F["sizes"]
+    cb = F["chain"][n] / 999 * np.array([w[n, 0], w[n, 1], w[n, 0], w[n, 1]])
+    return (min(cb[0], cb[2]), min(cb[1], cb[3]), max(cb[0], cb[2]), max(cb[1], cb[3]))
+
+
 def read_boxes(F, cal, heads):
     a, ex = cal["anchor_index"], excluded_cells(cal["fallback_cells"], F)
     rows = []
-    w = F["sizes"]
     for n in range(len(F["ids"])):
         b = F["boxes"][n]
         _, extent = read_set(F, n, a, heads, ex)
-        cb = F["chain"][n] / 999 * np.array([w[n, 0], w[n, 1], w[n, 0], w[n, 1]])
-        cb = (min(cb[0], cb[2]), min(cb[1], cb[3]), max(cb[0], cb[2]), max(cb[1], cb[3]))
+        cb = chain_box(F, n)
         rows.append({"id": str(F["ids"][n]), "extent": extent, "chain": cb, "share": float(F["share"][n, a]),
                      "chain_p": float(F["first_p"][n].min()),
                      "iou": {"set": es.iou(extent, b) if extent else 0.0, "chain": es.iou(cb, b)},
@@ -491,9 +613,27 @@ def read_boxes(F, cal, heads):
     return rows
 
 
-def tally(points, boxes, regime, side):
+def read_pass_boxes(P, C, cal, heads):
+    """GitHub #1018's registered box: the set's extent read in the point's own
+    pass (`P`, the point question's features), as the 27B serves a head `box`,
+    against the chain's box from the box question's own prompt (`C`, whose
+    chains alone are read)."""
+    a, ex = cal["anchor_index"], excluded_cells(cal["fallback_cells"], P)
+    rows = []
+    for n in range(len(P["ids"])):
+        b = P["boxes"][n]
+        _, extent = read_set(P, n, a, heads, ex)
+        cb = chain_box(C, n)
+        rows.append({"id": str(P["ids"][n]), "extent": extent, "chain": cb, "share": float(P["share"][n, a]),
+                     "chain_p": float(C["first_p"][n].min()),
+                     "iou": {"pass": es.iou(extent, b) if extent else 0.0, "chain": es.iou(cb, b)},
+                     "reasoned": int(P["reasoned"][n]), "at_budget": bool(P["at_budget"][n])})
+    return rows
+
+
+def tally(points, boxes, regime, side, pass_boxes=None):
     n = len(points)
-    fl = FLOORS[(regime, side)]
+    fl = floors_at(regime, side)
     t = {"regime": regime, "side": side, "n": n}
     for m in ("set", "head", "chain"):
         t[f"{m}_point"] = sum(r["inside"][m] for r in points)
@@ -518,6 +658,18 @@ def tally(points, boxes, regime, side):
         t["set_box_share_auc"] = auc([r["share"] for r in boxes], hit) if nb - sum(hit) else None
         hit = [r["iou"]["chain"] >= 0.5 for r in boxes]
         t["chain_box_p_auc"] = auc([r["chain_p"] for r in boxes], hit) if nb - sum(hit) else None
+    if pass_boxes is not None:
+        nb = len(pass_boxes)
+        t["n_box"] = nb
+        t["pass_box"] = sum(r["iou"]["pass"] >= 0.5 for r in pass_boxes)
+        t["chain_box"] = sum(r["iou"]["chain"] >= 0.5 for r in pass_boxes)
+        t["floor_pass_box"] = floor_count(fl["set_box"], nb)
+        t["pass_box_median_iou"] = float(np.median([r["iou"]["pass"] for r in pass_boxes]))
+        t["chain_box_median_iou"] = float(np.median([r["iou"]["chain"] for r in pass_boxes]))
+        hit = [r["iou"]["pass"] >= 0.5 for r in pass_boxes]
+        t["pass_box_share_auc"] = auc([r["share"] for r in pass_boxes], hit) if nb - sum(hit) else None
+        hit = [r["iou"]["chain"] >= 0.5 for r in pass_boxes]
+        t["chain_box_p_auc"] = auc([r["chain_p"] for r in pass_boxes], hit) if nb - sum(hit) else None
     reasoned = [r["reasoned"] for r in points if r["reasoned"] >= 0]
     if reasoned:
         t["reasoned_tokens_median"] = float(np.median(reasoned))
@@ -534,23 +686,30 @@ def tells(rows_hit, rows_share):
     return a is not None and a >= TELLS_AUC
 
 
-def verdict(tallies, point_rows, box_rows, what):
-    """The rule written before the run, over one size's regimes."""
+def verdict(tallies, point_rows, box_rows, what, pass_rows=(), readings=None):
+    """The rule written before the run, over one size's regimes: each reading
+    of `readings` (`READINGS`' values; every one the tallies hold when None)."""
     out = {}
+    wanted = (lambda name: True) if readings is None else (lambda name: name in readings)
     # the set's point and box, every regime of the size
-    for kind, hit_key, floor_key, chain_key in (("point", "set_point", "floor_set_point", "chain_point"),
-                                                ("box", "set_box", "floor_set_box", "chain_box")):
-        if any(hit_key not in t for t in tallies):
+    for name, hit_key, floor_key, chain_key in (
+            ("set point", "set_point", "floor_set_point", "chain_point"),
+            ("set box", "set_box", "floor_set_box", "chain_box"),
+            ("set box in the point's pass", "pass_box", "floor_pass_box", "chain_box")):
+        if not wanted(name) or any(hit_key not in t for t in tallies):
             continue
         floors = all(t[hit_key] >= t[floor_key] for t in tallies)
         beats = all(t[hit_key] >= t[chain_key] for t in tallies) and \
             sum(t[hit_key] for t in tallies) > sum(t[chain_key] for t in tallies)
-        if kind == "point":
+        if hit_key == "set_point":
             hit = [r["inside"]["set"] for rows in point_rows for r in rows]
             share = [r["share"] for rows in point_rows for r in rows]
-        else:
+        elif hit_key == "set_box":
             hit = [r["iou"]["set"] >= 0.5 for rows in box_rows for r in rows]
             share = [r["share"] for rows in box_rows for r in rows]
+        else:
+            hit = [r["iou"]["pass"] >= 0.5 for rows in pass_rows for r in rows]
+            share = [r["share"] for rows in pass_rows for r in rows]
         told = tells(hit, share)
         if floors and beats:
             v = "PASS: beats the chain"
@@ -558,10 +717,10 @@ def verdict(tallies, point_rows, box_rows, what):
             v = "PASS: tells a miss from a hit (method head only, the default stays the chain)"
         else:
             v = "MISS"
-        out[f"set {kind}"] = {"verdict": v, "floors": floors, "beats_chain": beats, "tells": told}
+        out[name] = {"verdict": v, "floors": floors, "beats_chain": beats, "tells": told}
     # the head alone, on buttons (spec 13's admission)
     bt = [(t, rows) for t, rows in zip(tallies, point_rows) if t["regime"] == "buttons"]
-    if bt:
+    if bt and wanted("head point (buttons)"):
         t, rows = bt[0]
         floors = t["head_point"] >= t["floor_head_point"]
         beats = t["head_point"] > t["chain_point"]
@@ -572,25 +731,60 @@ def verdict(tallies, point_rows, box_rows, what):
     return out
 
 
+def ladder(verdicts, sides=SIDES):
+    """One reading on one file (GitHub #1018's rule, written before the run):
+    `verdicts` maps each size read so far to its verdict. The sizes are read
+    largest first, and the first miss ends the ladder. A file's served size is
+    the smallest size at which the reading and every larger size pass: with no
+    `method` where each beat the chain (`default`), by name where each passed
+    either way (`named`); None where the largest misses. `next` is the size to
+    read next, None once the ladder ended (`ended`, the size that missed) or
+    every size passed."""
+    default, named, still_default = None, None, True
+    for side in sides:
+        v = verdicts.get(side)
+        if v is None:
+            return {"default": default, "named": named, "next": side, "ended": None}
+        if not v.startswith("PASS"):
+            return {"default": default, "named": named, "next": None, "ended": side}
+        named = side
+        still_default = still_default and v.startswith("PASS: beats")
+        if still_default:
+            default = side
+    return {"default": default, "named": named, "next": None, "ended": None}
+
+
 def read(args):
     cal = json.loads(Path(args.heads).read_text())
     heads = cal["head_indices"] if args.which == "set" else cal["reference_27b_rule"]["head_indices"]
-    tallies, prows, brows, report = [], [], [], {"heads": args.heads, "set": args.set, "which": args.which}
+    readings = None if args.readings is None else [READINGS[r] for r in args.readings.split(",")]
+    tallies, prows, brows, passrows = [], [], [], []
+    report = {"heads": args.heads, "set": args.set, "which": args.which, "box_from": args.box_from,
+              "artifact_content_hash": cal.get("artifact_content_hash")}
     groups = [p.split(",") for p in args.points]
     bgroups = [p.split(",") for p in args.boxes] if args.boxes else [None] * len(groups)
     for g, bg in zip(groups, bgroups):
         F = load_features(g)
-        side = int(round(F["sizes"][:, 0].max()))
+        side = side_of(F)
         regime = regime_of(F)
         points = read_points(F, cal, heads)
-        boxes = read_boxes(load_features(bg), cal, heads) if bg else None
-        if boxes is not None:
-            assert [r["id"] for r in boxes] == [r["id"] for r in points], "the point and box dumps' scenes differ"
-        t = tally(points, boxes, regime, side)
+        boxes = pass_boxes = None
+        if bg:
+            C = load_features(bg)
+            assert C["ids"].tolist() == F["ids"].tolist(), "the point and box dumps' scenes differ"
+            if args.box_from == "box":
+                boxes = read_boxes(C, cal, heads)
+            else:
+                pass_boxes = read_pass_boxes(F, C, cal, heads)
+        t = tally(points, boxes, regime, side, pass_boxes)
+        t["reading"] = str(F["reading"])
+        t["content_hash"] = str(F.get("content_hash", ""))
         tallies.append(t)
         prows.append(points)
         brows.append(boxes or [])
-        report.setdefault("scenes", {})[f"{regime}-{side}"] = {"points": points, "boxes": boxes}
+        passrows.append(pass_boxes or [])
+        report.setdefault("scenes", {})[f"{regime}-{side}"] = {"points": points, "boxes": boxes,
+                                                               "pass_boxes": pass_boxes}
         line = (f"{args.set} {regime:10s} {side}px n={t['n']:3d}: point set {t['set_point']}/{t['n']} "
                 f"(floor {t['floor_set_point']}), head {t['head_point']}, chain {t['chain_point']}; "
                 f"median distance/diagonal set {t['set_median_distance']:.3f} head {t['head_median_distance']:.3f} "
@@ -598,19 +792,93 @@ def read(args):
         if boxes is not None:
             line += (f"; box set {t['set_box']}/{t['n_box']} (floor {t['floor_set_box']}), chain {t['chain_box']}, "
                      f"median IoU {t['set_box_median_iou']:.2f}/{t['chain_box_median_iou']:.2f}")
+        if pass_boxes is not None:
+            line += (f"; box in the point's pass {t['pass_box']}/{t['n_box']} (floor {t['floor_pass_box']}), "
+                     f"chain {t['chain_box']}, median IoU {t['pass_box_median_iou']:.2f}/{t['chain_box_median_iou']:.2f}")
         print(line)
         print(f"   share AUC: set point {t['set_point_share_auc']}, head point {t['head_point_share_auc']}"
               + (f", set box {t['set_box_share_auc']}" if boxes is not None else "")
+              + (f", box in the point's pass {t['pass_box_share_auc']}" if pass_boxes is not None else "")
               + f"; chain first-digit p AUC: point {t['chain_point_p_auc']}"
-              + (f", box {t['chain_box_p_auc']}" if boxes is not None else ""))
+              + (f", box {t['chain_box_p_auc']}" if bg else ""))
         if "reasoned_tokens_median" in t:
             print(f"   reasoning: median {t['reasoned_tokens_median']:.0f} tokens, {t['reasoned_at_budget']} closed at the budget")
     report["tallies"] = tallies
-    report["verdict"] = verdict(tallies, prows, [b for b in brows if b], args.set)
+    report["verdict"] = verdict(tallies, prows, [b for b in brows if b], args.set,
+                                pass_rows=[b for b in passrows if b], readings=readings)
     for k, v in report["verdict"].items():
         print(f"   VERDICT {args.set} {k}: {v['verdict']} (floors {v['floors']}, beats the chain {v['beats_chain']}, tells {v['tells']})")
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=1, default=plain))
+
+
+def ladder_cmd(args):
+    """The ladders of one file: each reading's verdicts by size, from `read`'s
+    reports, its served sizes and the size to read next."""
+    by_reading = {}
+    for path in args.reports:
+        report = json.loads(Path(path).read_text())
+        sides = {t["side"] for t in report["tallies"]}
+        assert len(sides) == 1, f"{path}: a report of one size, not {sorted(sides)}"
+        side = sides.pop()
+        for name, v in report["verdict"].items():
+            assert side not in by_reading.setdefault(name, {}), f"{name} at {side} px read twice"
+            by_reading[name][side] = v["verdict"]
+    out = {}
+    for name, verdicts in by_reading.items():
+        out[name] = {"verdicts": {str(s): v for s, v in sorted(verdicts.items(), reverse=True)}, **ladder(verdicts)}
+        o = out[name]
+        print(f"{name}: " + ", ".join(f"{s} px {v.split(':')[0]}" for s, v in o["verdicts"].items())
+              + f" -> served with no method from {o['default'] or 'none'}, by name from {o['named'] or 'none'}; "
+              + (f"next {o['next']} px" if o["next"] else f"ended at {o['ended']} px" if o["ended"] else "every size read"))
+    if args.out:
+        Path(args.out).write_text(json.dumps(out, indent=1))
+
+
+def cells_of(side):
+    """An image `side` px square, in image cells (Qwen4-35B-A3B's 16 px patches merged 2x2: 32 px a cell)."""
+    return None if side is None else (int(side) // CELL_PX) ** 2
+
+
+def record(args):
+    """The calibration as it is recorded for the server (GitHub #1011): `choose`'s
+    output, keyed to a file's content hash (its own, or with `--content-hash` a
+    variant's that shares it), and the sizes its ladder served each reading
+    from, in image cells: with no `method`, by name, and the largest measured."""
+    cal = json.loads(Path(args.heads).read_text())
+    ladder = json.loads(Path(args.ladder).read_text())
+
+    def served(name):
+        rung = ladder.get(name)
+        if rung is None or rung["named"] is None:
+            return None
+        return {"default_cells": cells_of(rung["default"]), "named_cells": cells_of(rung["named"]),
+                "largest_cells": cells_of(max(int(side) for side in rung["verdicts"]))}
+
+    def scratch(path):
+        return path[path.index(".scratch/"):] if ".scratch/" in path else Path(path).name
+
+    out = {
+        "anchor": cal["anchor"],
+        "heads": cal["heads"],
+        "fallback_cells": cal["fallback_cells"],
+        "fallback_default": "the first and the last image cell on any grid not listed",
+        "artifact": args.artifact or cal.get("artifact", ""),
+        "artifact_content_hash": args.content_hash or cal.get("artifact_content_hash", ""),
+        "served": {"point": served(READINGS["set-point"]), "box": served(READINGS["pass-box"])},
+        "rule": {**cal["thresholds"], "fallback_share": es.FALLBACK_SHARE},
+        "spec": args.spec,
+        "selected_on": {"buttons": [scratch(p) for p in cal["calibrated_on"]["buttons"]],
+                        "rects": [scratch(p) for p in cal["calibrated_on"]["rects"]],
+                        "reading": cal["calibrated_on"]["reading"],
+                        "note": args.note},
+        "held_out": cal["cv"],
+    }
+    if args.content_hash:
+        out["calibrated_on_content_hash"] = cal.get("artifact_content_hash", "")
+    Path(args.out).write_bytes((json.dumps(out, indent=1, default=plain) + "\n").encode("utf-8"))
+    print(f"{out['artifact']} ({out['artifact_content_hash'][:8]}): point {out['served']['point']}, "
+          f"box {out['served']['box']} -> {args.out}")
 
 
 def main():
@@ -620,6 +888,8 @@ def main():
     f.add_argument("dump")
     f.add_argument("scene_dir")
     f.add_argument("--out", required=True)
+    f.add_argument("--chain-only", action="store_true",
+                   help="the scenes' chains alone, from the .json (the .bin is not read)")
     f.set_defaults(fn=features)
     b = sub.add_parser("fallback")
     b.add_argument("blanks", nargs="+")
@@ -640,8 +910,26 @@ def main():
     r.add_argument("--boxes", nargs="*", help="the box dumps' features, a group per --points group, same scenes")
     r.add_argument("--which", choices=("set", "reference"), default="set",
                    help="the chosen set, or the 27B's rule at half depth (for reference)")
+    r.add_argument("--box-from", choices=("box", "point"), default="box",
+                   help="the set's box read from the box question's prefill (GitHub #993's registration), or in the "
+                        "point's own pass against the box question's chain (#1018's, as the 27B serves it)")
+    r.add_argument("--readings", help="the verdicts to give, comma-separated among " + ", ".join(READINGS)
+                   + "; every one the dumps can give when unset")
     r.add_argument("--out")
     r.set_defaults(fn=read)
+    d = sub.add_parser("ladder")
+    d.add_argument("reports", nargs="+", help="read's reports of one file, one size each")
+    d.add_argument("--out")
+    d.set_defaults(fn=ladder_cmd)
+    e = sub.add_parser("record")
+    e.add_argument("--heads", required=True, help="choose's output")
+    e.add_argument("--ladder", required=True, help="ladder's output for the file the record is for")
+    e.add_argument("--content-hash", help="a variant's content hash, sharing the calibration (the chooser's otherwise)")
+    e.add_argument("--artifact", help="that variant's file name")
+    e.add_argument("--spec", default="", help="the issue the calibration was chosen for")
+    e.add_argument("--note", default="", help="what the selection scenes were")
+    e.add_argument("--out", required=True)
+    e.set_defaults(fn=record)
     a = ap.parse_args()
     a.fn(a)
 
