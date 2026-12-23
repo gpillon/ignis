@@ -40,7 +40,7 @@ use std::path::PathBuf;
 
 use ignis_artifact::vision::VisionProcessor;
 use ignis_artifact::{qwen4_chat, ChatMessage, ChatRenderOptions, ContentPart, FrontendSet, MessageContent, Reader, Role};
-use ignis_core::flash_next::{qwen4_test_artifact, qwen4_test_options, EngineOptions, FlashNextEngine};
+use ignis_core::flash_next::{qwen4_test_artifact, qwen4_test_options, EngineOptions, FlashNextEngine, PrefixKeep};
 use ignis_core::fn_attn_tap::{AttentionScores, ScoreTap, DENSE_KEYS, QWEN4_ATTENTION_LAYERS, QWEN4_Q_HEADS};
 use ignis_core::kv_format::KvFormat;
 use ignis_core::step::{MultimodalPrefill, SpanMediaColumns};
@@ -64,6 +64,12 @@ fn vision() -> Vision {
 }
 
 fn engine(kv_format: KvFormat) -> Option<FlashNextEngine> {
+    engine_with(kv_format, 0)
+}
+
+/// [`engine`] with `retained` device retained slots (a shared prefix's
+/// checkpoint takes one).
+fn engine_with(kv_format: KvFormat, retained: u32) -> Option<FlashNextEngine> {
     let path = qwen4_test_artifact();
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display()));
@@ -76,6 +82,7 @@ fn engine(kv_format: KvFormat) -> Option<FlashNextEngine> {
         decode_lanes: 1,
         capture_graphs: false,
         vision: Some(vision()),
+        retained_device_slots: retained,
         ..EngineOptions::default()
     });
     match FlashNextEngine::load_artifact(&path, options) {
@@ -335,4 +342,57 @@ fn under_hq_keys_the_tap_scores_the_keys_where_the_attention_read_them() {
     assert!(prompt <= RECENT, "hq, an image: {prompt} prompt tokens leave the window");
     check_read_every_key("hq, an image", &image, prompt);
     check_reference("hq, an image", &image, |_| Some(Bar::Window));
+}
+
+/// GitHub #1019: a prompt over a shared prefix -- the served shortlist's
+/// question over the prefix its baseline keeps, which the `locate` study's
+/// dumps read (`FlashNextEngine::tapped_prefix`, `tapped_prompt_after`) -- is
+/// tapped as the attention read it: the read reading holds the listed keys
+/// alone; its own tokens' keys agree with the host's reference through the
+/// residual window; the prefix's keys, which the prefill before it wrote and
+/// no reference copied, score as the whole prompt's do (each head's every
+/// reading over them correlating at a median of at least 0.9: a key read
+/// from another row correlates near 0); and the prefix kept as a prompt
+/// checkpoint or as a host snapshot gives the same bits.
+#[test]
+#[ignore = "GPU, the real Qwen4-35B-A3B artifact, --features attn-tap"]
+fn under_hq_keys_a_prompt_over_a_shared_prefix_is_tapped_where_it_read_the_keys() {
+    let Some(engine) = engine_with(KvFormat::HqE8_2b, 1) else { return };
+    let frontend = frontend();
+    let tokens = text(&frontend, 2600);
+    let (cut, query) = (2500usize, 2599usize);
+    let whole = tapped_text(&engine, &tokens, "hq, 2,600 keys whole");
+    let tap = ScoreTap::qwen4(query as u64, 0..query as u64 + 1).with_reference();
+    let mut kept = Vec::new();
+    for keep in [PrefixKeep::Checkpoint, PrefixKeep::Snapshot] {
+        let what = format!("hq, 2,600 keys over a {keep:?} prefix of {cut}");
+        let prefix = engine.tapped_prefix(&tokens[..cut], Some(tokens[cut]), keep).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let (_, scores) =
+            engine.tapped_prompt_after(&prefix, &tokens[cut..], &tap).unwrap_or_else(|e| panic!("{what}: {e}"));
+        check_shape(&what, &scores);
+        check_read_listed_keys(&what, &scores, 2600);
+        check_reference(&what, &scores, |p| (p >= cut).then_some(Bar::Window));
+        let mut correlations = Vec::new();
+        for layer in 0..QWEN4_ATTENTION_LAYERS {
+            for head in 0..QWEN4_Q_HEADS {
+                let pairs: Vec<(f64, f64)> = scores.every(layer, head)[..cut]
+                    .iter()
+                    .zip(&whole.every(layer, head)[..cut])
+                    .map(|(&a, &b)| (f64::from(a), f64::from(b)))
+                    .collect();
+                let n = pairs.len() as f64;
+                let (ma, mb) = (pairs.iter().map(|p| p.0).sum::<f64>() / n, pairs.iter().map(|p| p.1).sum::<f64>() / n);
+                let cov: f64 = pairs.iter().map(|p| (p.0 - ma) * (p.1 - mb)).sum();
+                let (va, vb): (f64, f64) =
+                    (pairs.iter().map(|p| (p.0 - ma).powi(2)).sum(), pairs.iter().map(|p| (p.1 - mb).powi(2)).sum());
+                correlations.push(cov / (va * vb).sqrt());
+            }
+        }
+        correlations.sort_by(f64::total_cmp);
+        let median = correlations[correlations.len() / 2];
+        eprintln!("{what}: the prefix's keys score as the whole prompt's at a median correlation of {median:.4} (lowest {:.4})", correlations[0]);
+        assert!(median >= 0.9, "{what}: the prefix's keys correlate with the whole prompt's at a median of {median}");
+        kept.push(scores);
+    }
+    assert!(kept[0].read == kept[1].read && kept[0].every == kept[1].every, "a checkpoint and a snapshot read other bits");
 }
