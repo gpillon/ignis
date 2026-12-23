@@ -25,8 +25,10 @@
 //! GitHub #1012: a file's calibration says which kind is served read which
 //! way ([`Route`]), and how its `found` is read
 //! ([`ignis_core::locate::FoundRule`]): on Qwen4-35B-A3B by the undetermined
-//! option's share in the last `choice` asked under `hidden`, or by a yes/no
-//! asked once that `choice` has picked, against a cut its study chose; its
+//! option's share in the last `choice` asked under `hidden`, which picks
+//! too, or, the pick being the plain `choice`'s, in the same `choice` asked
+//! again under `hidden` (GitHub #1022), or by a yes/no asked once the plain
+//! `choice` has picked, against a cut its study chose; its
 //! records narrowed by the end and sum readings together; its rows read
 //! with the keys its attention did not read carrying no mass, in one
 //! window.
@@ -1249,25 +1251,17 @@ fn assemble(
                 Compression::None => Some(found_by_none(p_none)),
             }
         }
-        FoundRule::Undetermined => {
-            let Answer::Choice { undetermined: Some(share), .. } = first else {
-                return failed("not_a_readout", "a locate's last `choice` came back without its undetermined share".to_owned());
-            };
-            question.stats.undetermined = Some(share);
-            Some(1.0 - share)
-        }
-        // GitHub #1022: the pick and its shares stay the plain `choice`'s.
-        FoundRule::UndeterminedApart => {
-            let share = match reply(1) {
-                Answer::Choice { undetermined: Some(share), .. } => share,
-                failure @ Answer::Error { .. } => return failure,
-                _ => {
-                    return failed("not_a_readout", "a locate's `choice` under `hidden` came back without its undetermined share".to_owned());
-                }
-            };
-            question.stats.undetermined = Some(share);
-            Some(1.0 - share)
-        }
+        // GitHub #1012: the `choice` that picked, asked under `hidden`.
+        FoundRule::Undetermined => match found_by_undetermined(first, &mut question.stats) {
+            Ok(found) => Some(found),
+            Err(failure) => return failure,
+        },
+        // GitHub #1022: the same `choice` asked again under `hidden`; the
+        // pick and its shares stay the plain `choice`'s.
+        FoundRule::UndeterminedApart => match found_by_undetermined(reply(1), &mut question.stats) {
+            Ok(found) => Some(found),
+            Err(failure) => return failure,
+        },
         FoundRule::Picked => {
             let p_yes = match yes(reply(1)) {
                 Ok(p_yes) => p_yes,
@@ -1309,6 +1303,20 @@ fn assemble(
         confidence: named.then(|| share(best)),
         ranking,
         pointers,
+    }
+}
+
+/// `found` by the undetermined option (GitHub #1012, #1022): one minus its
+/// share in `hidden`, a `choice` asked under `hidden`, the share kept in
+/// `stats`.
+fn found_by_undetermined(hidden: Answer, stats: &mut Stats) -> Result<f64, Answer> {
+    match hidden {
+        Answer::Choice { undetermined: Some(share), .. } => {
+            stats.undetermined = Some(share);
+            Ok(1.0 - share)
+        }
+        failure @ Answer::Error { .. } => Err(failure),
+        _ => Err(failed("not_a_readout", "a locate's `choice` under `hidden` came back without its undetermined share".to_owned())),
     }
 }
 
@@ -1564,6 +1572,21 @@ mod tests {
             [((0, 0), failed("not_completed", "late".to_owned())), ((0, 1), hidden(&[("A", 0.6)], 0.1))].into();
         let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
         assert_eq!(answer["code"], "not_completed");
+    }
+
+    /// GitHub #1012, #1022: a `choice` under `hidden` that carries no share
+    /// is no answer, whichever reply the rule reads `found` from.
+    #[test]
+    fn a_hidden_choice_with_no_share_is_not_a_readout_under_either_rule() {
+        let last = last(&[0, 1]);
+        let plain = || choice(&[("A", 0.6), ("B", 0.4)]);
+        for (route, replies) in [(undetermined_route(), vec![((0, 0), plain())]), (apart_route(), vec![((0, 0), plain()), ((0, 1), plain())])] {
+            let mut q = routed(Kind::Records, Compression::None, route, &["x", "y"]);
+            let replies: HashMap<(usize, usize), Answer> = replies.into_iter().collect();
+            let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+            assert_eq!(answer["code"], "not_a_readout", "{answer}");
+            assert_eq!(q.stats.undetermined, None);
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B's NVFP4 records picked by the plain `choice`, `found` read apart: a second arm, measured before it is served
+# Qwen4-35B-A3B's NVFP4 records picked by the plain `choice`, `found` read apart: a second arm holds every floor on fresh questions and is served
 
 - Kind: experiment
 - Status: current
@@ -96,6 +96,11 @@ proportions, each judged on at least 10 questions
 | `found` kept: a segment named | long present whose pick names a target | 95% | of the picks |
 | absent flagged: no segment named | long absent | 90% | 22 of 24 |
 
+(Moved 2026-12-24, in spec #1017's review of GitHub #1022, the rule
+unchanged: `Tally` and the floors are
+`crates/server/tests/support/locate_floors.rs`'s, which the GPU test reads,
+and their test is the CPU suite's `locate_floors.rs`, where CI runs it.)
+
 **The run**, once, on the code of the commit that registers this:
 `qwen4_locate_gpu.rs`'s
 `the_nvfp4_files_records_picked_by_the_plain_choice_hold_the_floors_on_their_own_fresh_questions`,
@@ -131,7 +136,7 @@ arm is tried.
   On the NVFP4 file 155 s for 253 questions, 0.61 s a question, every
   question of a state in one request; GitHub #1012's run 2 of the arm it
   served took 80 s for 139 questions on the same file (0.58 s a question),
-  one prefill fewer in each last step. The uncensored file's leg ran the same
+  one prefill fewer in each last step, on its own fresh questions. The uncensored file's leg ran the same
   test binary with `IGNIS_QWEN4_NVFP4_DIR` naming a directory where that
   file was hard-linked under the standard file's name (the test reads that
   name; the load looks its calibration up by content hash), the link removed
@@ -157,13 +162,17 @@ Observed, by the floors registered before the run:
   file's cut: 90 of 96 right, 130 of 133 short arrays, 22 of 24 absent
   flagged (held by none, as the NVFP4 file's absent records were in GitHub
   #1019's study).
-- **Its price**: 0.61 s a question against 0.58 s, about 6% more for the
-  second request of each last step, which claims the first's labelled text.
+- **A question took 0.61 s** on this set, the second request of each last
+  step claiming the first's labelled text.
 
 Inferred, not measured here: the undetermined option in the prompt of the
 `choice` that picks moves a few picks off the target on this file, as GitHub
 #1012's misses suggested; read apart, the option still flags the absent
-records it flagged.
+records it flagged. The second request's cost is not measured: 0.61 s
+against GitHub #1012's 0.58 s compares unlike runs -- 20 questions over each
+array here against 12, so each array's heads reading is shared by more of
+them, twice the short states, which are quick, and a card another run shared
+-- so the 6% between them is no price of the second request, and leans low.
 
 ## Implications
 
@@ -184,6 +193,13 @@ records it flagged.
   requests under both arms: it did not have to be chosen again, and was not.
 - One fresh set per file; the uncensored file read the standard file's set,
   as #1019's uncensored checks did, and its absent floor held by none.
+- A second request that finds the first's labelled records no longer kept
+  (their retained host slot given up meanwhile) reads its whole prompt, its
+  last chunk's keys read exact where a claimed prefix's come through the KV
+  codec, so its `found`, and whether a segment is named, can change and not
+  only its time, the pick being the first request's; nothing refuses such a
+  question as `locate_prefix_lost` refuses a heads reading, and the run did
+  not record how many second requests claimed.
 
 ## Follow-ups
 

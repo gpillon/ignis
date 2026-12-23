@@ -204,6 +204,9 @@ class Apart(unittest.TestCase):
                          R.choose_cut([r["found"] for r in rows[:9]], {"absent": [r["found"] for r in rows[10:20]]},
                                       {"absent": 0.90})[0], "the cut every candidate of GitHub #1019 got")
         self.assertNotIn(R.APART, R.CANDIDATES, "GitHub #1019's registered choice is not re-run with it")
+        _, _, table = R.choose_found({"undetermined": rows[:20]}, {"absent": 0.90}, {"undetermined": 1})
+        self.assertEqual({k: v for k, v in table["undetermined"].items() if k not in ("eligible", "prefills")}, got,
+                         "the figures every candidate of GitHub #1019 got, on the same rows")
 
 
 if __name__ == "__main__":

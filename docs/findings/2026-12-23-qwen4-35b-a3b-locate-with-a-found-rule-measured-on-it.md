@@ -18,7 +18,7 @@
     [`tools/locate-sets/locate_found.py`](../../tools/locate-sets/locate_found.py)
 - Superseded by: none
 - Corrected by: [the served `locate` on fresh questions](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md), [the NVFP4 records' second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)
-- Summary: RTX 5090, fresh sets: logs pass by the shortlist on both files (10,500 lines whole, 30,000 folded), records by the fallback on trellis; NVFP4 records missed through the endpoint, then held by a second arm; prose misses.
+- Summary: RTX 5090, fresh sets: logs pass by the heads' shortlist on both files (10,500 lines whole, 30,000 folded), records by the fallback on trellis; NVFP4 records passed, missed through the endpoint, then held by a second arm; prose misses.
 
 ## Question
 

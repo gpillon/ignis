@@ -42,7 +42,8 @@
 //! removed and 65% written absent, records 90%. A route with no `found`
 //! names a segment on every question; its absent records are asked and
 //! counted, with no floor. A floor missed is a failed test: a finding, never
-//! a floor moved.
+//! a floor moved. The floors and their rule are `support/locate_floors.rs`'s,
+//! the rule held on CPU by the CPU suite's `locate_floors.rs`.
 //!
 //! **The NVFP4 file's records** are GitHub #1022's arm: the shortlist's last
 //! step picked by the plain labelled `choice`, `found` read apart from it by
@@ -55,8 +56,13 @@
 //! 20261246; arrays of 1,000 and 3,300 records of each kind, eight targets
 //! and two absent values each, 20261247), at the same floors.
 //!
-//! Prints, per file and route, each floor's hits over its questions and the
-//! wall time. Machine-local: CI has neither the model's files nor a card.
+//! Prints the loaded file's content hash, the one its calibration is looked
+//! up by, then, per file and route, each floor's hits over its questions and
+//! the wall time. `IGNIS_QWEN4_LOCATE_KINDS` (a comma list of `log` and
+//! `records`) asks those kinds alone; unset, every kind the file serves. So
+//! GitHub #1022 checked the uncensored NVFP4 file, loaded under the standard
+//! file's name, on its records alone. Machine-local: CI has neither the
+//! model's files nor a card.
 //! The served files are read from `IGNIS_QWEN4_NVFP4_DIR`, which holds both
 //! `.ignis` containers whose content hashes the calibrations are keyed to.
 //! Explicit GPU profile (ADR 0006): a missing artifact or GPU is a skip
@@ -78,20 +84,14 @@ use ignis_core::locate::{Compression, FoundRule, Kind, Narrowing, Route};
 use serde_json::{Value as JsonValue, json};
 use tower::ServiceExt;
 
+#[path = "support/locate_floors.rs"]
+mod locate_floors;
+use locate_floors::{
+    FLAGGED_AUTHORED, FLAGGED_RECORDS, FLAGGED_REMOVED, KEPT, RIGHT_LOGS, RIGHT_RECORDS, SHORT_LOGS, SHORT_RECORDS, Tally,
+};
+
 /// The served trellis container, beside the NVFP4 one.
 const TRELLIS_FILE: &str = "qwen4_35b_a3b.ignis";
-
-/// The study's floors (`tools/locate-sets/found_rules.py`).
-const RIGHT_LOGS: f64 = 0.85;
-const RIGHT_RECORDS: f64 = 0.90;
-const SHORT_LOGS: f64 = 39.0 / 43.0;
-const SHORT_RECORDS: f64 = 44.0 / 46.0;
-const KEPT: f64 = 0.95;
-const FLAGGED_REMOVED: f64 = 0.60;
-const FLAGGED_AUTHORED: f64 = 0.65;
-const FLAGGED_RECORDS: f64 = 0.90;
-/// A floor is judged on at least this many questions.
-const LEAST: usize = 10;
 
 /// GitHub #1012's fresh questions: every kind of both files.
 const FRESH: &str = "qwen4-fresh.json.gz";
@@ -224,30 +224,6 @@ struct Said {
     named: bool,
 }
 
-/// One floor's tally.
-#[derive(Default)]
-struct Tally {
-    hits: usize,
-    n: usize,
-}
-
-impl Tally {
-    fn add(&mut self, hit: bool) {
-        self.n += 1;
-        self.hits += usize::from(hit);
-    }
-
-    /// Held, or not judged under [`LEAST`] questions.
-    fn holds(&self, rate: f64) -> bool {
-        self.n < LEAST || self.hits as f64 >= rate * self.n as f64 - 1e-9
-    }
-
-    /// Questions it held by (negative: missed by).
-    fn held_by(&self, rate: f64) -> i64 {
-        self.hits as i64 - (rate * self.n as f64 - 1e-9).ceil() as i64
-    }
-}
-
 /// Ask every question of `questions` over its state by `fields`, one request
 /// per state: what each answer said, by question id.
 async fn ask(app: &axum::Router, states: &[JsonValue], questions: &[&Question], fields: &str) -> BTreeMap<String, Said> {
@@ -365,21 +341,35 @@ async fn judge(
     holds
 }
 
-/// Load `path`, ask every kind its calibration serves, and hold each to the
-/// floors: on the questions of [`FRESH`], the NVFP4 file's records on their
-/// own ([`RECORDS_FRESH`]).
+/// Load `path`, ask every kind its calibration serves (or those
+/// `IGNIS_QWEN4_LOCATE_KINDS` names), and hold each to the floors: on the
+/// questions of [`FRESH`], the NVFP4 file's records on their own
+/// ([`RECORDS_FRESH`]).
 async fn file(name: &str, path: PathBuf) {
     let started = Instant::now();
     let Some(loaded) = load(&path) else {
         return;
     };
     println!("{name}: loaded in {:.0} s", started.elapsed().as_secs_f64());
-    let calibration = loaded.model.as_ref().unwrap().locate.expect("the served file is calibrated for locate");
+    let model = loaded.model.as_ref().unwrap();
+    let hash: String = model.text_engine().artifact().as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+    println!("{name}: content hash {hash}");
+    let calibration = model.locate.expect("the served file is calibrated for locate");
+    let kinds = std::env::var("IGNIS_QWEN4_LOCATE_KINDS").ok();
+    if let Some(kinds) = &kinds {
+        for kind in kinds.split(',') {
+            assert!(matches!(kind, "log" | "records"), "IGNIS_QWEN4_LOCATE_KINDS: {kind:?} is no kind a file serves");
+        }
+        println!("{name}: {kinds} alone (IGNIS_QWEN4_LOCATE_KINDS)");
+    }
+    let asked = |kind: Kind| kinds.as_deref().is_none_or(|kinds| kinds.split(',').any(|named| named == kind.label()));
     let fresh = fixture(FRESH);
     let records = fixture(RECORDS_FRESH);
     let app = loaded.app.as_ref().unwrap();
     let mut holds = true;
-    for route in calibration.routes.served() {
+    let routes: Vec<_> = calibration.routes.served().filter(|&(kind, ..)| asked(kind)).collect();
+    assert!(!routes.is_empty(), "{name}: it serves none of the kinds asked");
+    for route in routes {
         let (states, questions) = match route {
             (Kind::Records, _, served) if served.found == FoundRule::UndeterminedApart => {
                 assert_eq!(served, RECORDS_APART, "{name}: the arm as GitHub #1022 registered it");
@@ -403,22 +393,4 @@ async fn the_trellis_files_locate_holds_its_studys_floors_on_fresh_questions() {
 #[ignore = "GPU: Qwen4-35B-A3B's served NVFP4 file (machine-local)"]
 async fn the_nvfp4_files_locate_holds_its_studys_floors_on_fresh_questions() {
     file("nvfp4", ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)).await;
-}
-
-/// The floors' rule (GitHub #1022 registers it as GitHub #1012 ran it): a
-/// rate held at the questions it asks for, rounded up, and not judged under
-/// ten questions; on GitHub #1012's NVFP4 records, both misses by one.
-#[test]
-fn a_floor_holds_at_its_rate_rounded_up_and_says_by_how_many() {
-    let tally = |hits, n| Tally { hits, n };
-    assert_eq!((tally(43, 48).holds(RIGHT_RECORDS), tally(43, 48).held_by(RIGHT_RECORDS)), (false, -1));
-    assert_eq!((tally(44, 48).holds(RIGHT_RECORDS), tally(44, 48).held_by(RIGHT_RECORDS)), (true, 0));
-    assert_eq!((tally(64, 67).holds(SHORT_RECORDS), tally(64, 67).held_by(SHORT_RECORDS)), (false, -1));
-    assert_eq!((tally(65, 67).holds(SHORT_RECORDS), tally(65, 67).held_by(SHORT_RECORDS)), (true, 0));
-    // GitHub #1022's set: 96 long present, 133 short present, 24 absent.
-    assert_eq!((tally(87, 96).held_by(RIGHT_RECORDS), tally(86, 96).held_by(RIGHT_RECORDS)), (0, -1));
-    assert_eq!((tally(128, 133).held_by(SHORT_RECORDS), tally(127, 133).held_by(SHORT_RECORDS)), (0, -1));
-    assert_eq!((tally(22, 24).held_by(FLAGGED_RECORDS), tally(21, 24).held_by(FLAGGED_RECORDS)), (0, -1));
-    assert_eq!((tally(84, 88).holds(KEPT), tally(83, 88).holds(KEPT)), (true, false));
-    assert!(tally(0, 9).holds(RIGHT_RECORDS), "not judged under ten questions");
 }

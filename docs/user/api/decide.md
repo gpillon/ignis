@@ -104,7 +104,7 @@ answer.
 | Model | What it answers |
 |---|---|
 | Qwen3.8-27B | every question |
-| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, a `point` read off its attention heads on an image of at least its file's size and by the digit chain on a smaller one ([below](#pointing-from-the-heads-on-qwen4-35b-a3b)), and a `box` by the digit chain, on a text `state` and on an image; a `locate` over the kinds each file serves, logs on both standard files and records on the trellis file ([its own](#a-locate-on-qwen4-35b-a3b)) |
+| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, a `point` read off its attention heads on an image of at least its file's size and by the digit chain on a smaller one ([below](#pointing-from-the-heads-on-qwen4-35b-a3b)), and a `box` by the digit chain, on a text `state` and on an image; a `locate` over the kinds each file serves, logs on both standard files and records on all four files ([its own](#a-locate-on-qwen4-35b-a3b)) |
 | Qwen3.8-Flash-Next, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, and a `point` or `box` by the digit chain, on a text `state` and on an image |
 
 On Flash-Next no attention head is calibrated, so a `locate` is refused with
@@ -698,9 +698,10 @@ of 132, 80 of 132 and 29 of 44 read whole; 156 of 156, 121 of 156 and 40 of
 52 folded; records 90 of 96 right and 22 of 24 absent ones flagged. Each
 uncensored file serves, on its standard file's heads, rule and cut, what the
 same check passed on it: the trellis one's records 94 of 96, the NVFP4 one's
-folded logs 154 of 156, 109 of 156 and 39 of 52, and its records, by the arm
-and on the questions below, 90 of 96, 130 of 133 short arrays and 22 of 24
-absent ones flagged. Prose missed on every file:
+folded logs 154 of 156, 109 of 156 and 39 of 52, and its records, picked by
+the plain `choice` with `found` read apart, on the NVFP4 file's own fresh
+questions below, 90 of 96, 130 of 133 short arrays and 22 of 24 absent ones
+flagged. Prose missed on every file:
 the right paragraph was picked, but the pointers named the second half of a
 two-part answer too rarely (paragraph F1 0.64 and 0.66 against 0.75). Asked
 again through this endpoint on fresh questions, logs held every floor on both
@@ -711,7 +712,7 @@ every wrong pick made by the `choice` that read `found` too. Picked by the
 plain `choice` instead, `found` read apart from it, and asked on fresh
 questions of their own, they held every floor: 90 of 96 right, 129 of 133
 short arrays, 90 of 92 right picks kept and 23 of 24 absent ones flagged
-([the second arm](../../findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)).
+([their second check](../../findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)).
 
 **How `found` is read.** The 27B's "none" option rejected right picks on
 this model (a paraphrased record picked at 0.99999 and then answered "none"
@@ -731,8 +732,9 @@ at 0.84), so each kind reads the rule its study chose for it:
   `ranking`'s, the `pointers`' and the `confidence`; then the same `choice`
   is asked once more under `hidden`, over the same labelled records, and
   `found` is one minus that option's share. Two requests where the
-  undetermined option alone asks one: on its fresh questions a question took
-  0.61 s against that arm's 0.58 s.
+  undetermined option alone asks one, the second over the first's labelled
+  records: on its fresh questions a question took 0.61 s, on a card another
+  run shared, and the two rules were never timed on the same questions.
 
 Below the file's cut the answer names no segment and keeps its `ranking`, as
 on the 27B. The cuts are small: each is the least that flags the study's

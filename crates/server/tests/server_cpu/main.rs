@@ -31,6 +31,8 @@ mod kv_pool_pins_support;
 mod lanes;
 #[path = "../support/locate.rs"]
 mod locate;
+#[path = "../support/locate_floors.rs"]
+mod locate_floors_support;
 #[path = "../support/mod.rs"]
 mod support;
 #[path = "../support/model_routes.rs"]
@@ -99,6 +101,7 @@ mod instruction_policies;
 mod kv_disk_volume;
 mod kv_pool_pins;
 mod locate_auto;
+mod locate_floors;
 mod locate_segments;
 mod loop_guard_metrics;
 mod machine_local_tests;

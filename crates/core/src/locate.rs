@@ -192,6 +192,17 @@ impl FoundRule {
             Self::UndeterminedApart => "undetermined_apart",
         }
     }
+
+    /// Whether its route's cut is one a study chose on the file, which a
+    /// load's setting moves ([`LocateSettings`]): not spec 22's
+    /// [`FOUND_THRESHOLD`] under the "none" option, nor the cut no `found`
+    /// is read against.
+    pub fn has_study_cut(self) -> bool {
+        match self {
+            Self::Undetermined | Self::Picked | Self::UndeterminedApart => true,
+            Self::Unmeasured | Self::NoneOption => false,
+        }
+    }
 }
 
 /// Which of the heads' readings a route narrows its text by (spec 22, GitHub
@@ -291,9 +302,8 @@ impl Routes {
 
 /// A load's settings for a calibrated `locate` (GitHub #1012): each in place
 /// of the value its file's calibration gives, where set and where the route
-/// has one — a cut where a study chose it ([`FoundRule::Undetermined`],
-/// [`FoundRule::Picked`], [`FoundRule::UndeterminedApart`]), a length where
-/// the route is served to one.
+/// has one — a cut where a study chose it ([`FoundRule::has_study_cut`]), a
+/// length where the route is served to one.
 /// `None` keeps the calibrated value.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LocateSettings {
@@ -315,9 +325,8 @@ impl Route {
     /// This route with `cut` and `segments` in place of its own, each where
     /// set and where the route has one.
     fn with(self, cut: Option<f64>, segments: Option<u32>) -> Self {
-        let measured = matches!(self.found, FoundRule::Undetermined | FoundRule::Picked | FoundRule::UndeterminedApart);
         Self {
-            cut: cut.filter(|_| measured).unwrap_or(self.cut),
+            cut: cut.filter(|_| self.found.has_study_cut()).unwrap_or(self.cut),
             most_segments: self.most_segments.map(|own| segments.unwrap_or(own)),
             ..self
         }
@@ -1080,6 +1089,20 @@ mod tests {
         let moved = route.with(Some(0.25), Some(1_000));
         assert_eq!((moved.cut, moved.most_segments, moved.narrowing, moved.whole_prompt), (0.25, Some(1_000), Narrowing::EndPlusSum, false));
         assert!(!route.names(Some(0.1)) && route.names(Some(0.11)));
+    }
+
+    /// The rules whose cut a study chose, the ones a setting moves: not the
+    /// 27B's "none" option at spec 22's threshold, nor a route with no
+    /// `found`.
+    #[test]
+    fn a_setting_moves_the_cut_of_a_rule_a_study_cut_alone() {
+        let rules =
+            [FoundRule::Unmeasured, FoundRule::NoneOption, FoundRule::Undetermined, FoundRule::Picked, FoundRule::UndeterminedApart];
+        assert_eq!(rules.map(FoundRule::has_study_cut), [false, false, true, true, true]);
+        for found in rules {
+            let route = Route { found, cut: 0.5, most_segments: None, narrowing: Narrowing::End, whole_prompt: true };
+            assert_eq!(route.with(Some(0.25), None).cut, if found.has_study_cut() { 0.25 } else { 0.5 }, "{found:?}");
+        }
     }
 
     /// GitHub #1012 (spec #1017's review): a load that keeps no retained

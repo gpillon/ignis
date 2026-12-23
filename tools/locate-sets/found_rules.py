@@ -133,6 +133,23 @@ def right_count(rows, cut):
     return sum(1 for r in rows if r["pick_right"] and r["found"] is not None and r["found"] >= cut)
 
 
+def cut_figures(rows, rates):
+    """One candidate's cut on its calibration rows -- present ones
+    `{"pick_right", "found"}`, absent ones `{"absent": kind, "found"}`, every
+    `found` read -- and what it keeps: the right questions (the pick names a
+    target, `found >= cut`), the right picks it keeps, the right picks, the
+    present questions and each kind's flagged."""
+    present = [r["found"] for r in rows if not r.get("absent") and r["pick_right"]]
+    absent = {}
+    for r in rows:
+        if r.get("absent"):
+            absent.setdefault(r["absent"], []).append(r["found"])
+    cut, kept = choose_cut(present, absent, rates)
+    return {"cut": cut, "right": right_count(rows, cut), "kept": kept, "right_picks": len(present),
+            "present": sum(1 for r in rows if not r.get("absent")),
+            "flagged": {k: {"hits": sum(1 for v in vs if v < cut), "n": len(vs)} for k, vs in absent.items()}}
+
+
 def choose_found(by_candidate, rates, costs):
     """One candidate and its cut for a route of a kind and file.
     `by_candidate[c]` holds its calibration rows -- present ones
@@ -146,17 +163,7 @@ def choose_found(by_candidate, rates, costs):
         if any(r["found"] is None for r in rows):
             table[c] = {"eligible": False}
             continue
-        present = [r["found"] for r in rows if not r.get("absent") and r["pick_right"]]
-        absent = {}
-        for r in rows:
-            if r.get("absent"):
-                absent.setdefault(r["absent"], []).append(r["found"])
-        cut, kept = choose_cut(present, absent, rates)
-        n_present = sum(1 for r in rows if not r.get("absent"))
-        flagged = {k: {"hits": sum(1 for v in vs if v < cut), "n": len(vs)} for k, vs in absent.items()}
-        table[c] = {"eligible": True, "cut": cut, "right": right_count(rows, cut), "kept": kept,
-                    "right_picks": len(present), "present": n_present, "flagged": flagged,
-                    "prefills": costs[c]}
+        table[c] = {"eligible": True, **cut_figures(rows, rates), "prefills": costs[c]}
     eligible = [c for c in CANDIDATES if c in table and table[c]["eligible"]]
     if not eligible:
         return None, None, table
@@ -394,18 +401,7 @@ def apart_rows(plain, hidden):
 
 def apart_cut(rows, rates):
     """The arm's cut on its calibration rows (`apart_rows`), chosen as
-    GitHub #1019 chose every candidate's (`choose_cut`, an unanswered row
+    GitHub #1019 chose every candidate's (`cut_figures`, an unanswered row
     left out): the smallest that flags each kind of absent question at its
-    rate in `rates`. Returns the cut and what it keeps: the right questions
-    (the pick names a target, `found >= cut`), the right picks, the present
-    questions and each kind's flagged."""
-    rows = [r for r in rows if not r.get("unanswered")]
-    present = [r["found"] for r in rows if not r["absent"] and r["pick_right"]]
-    absent = {}
-    for r in rows:
-        if r["absent"]:
-            absent.setdefault(r["absent"], []).append(r["found"])
-    cut, _ = choose_cut(present, absent, rates)
-    return {"cut": cut, "right": right_count(rows, cut), "right_picks": len(present),
-            "present": sum(1 for r in rows if not r["absent"]),
-            "flagged": {k: {"hits": sum(1 for v in vs if v < cut), "n": len(vs)} for k, vs in absent.items()}}
+    rate in `rates`. Returns the cut and what it keeps, as `cut_figures`."""
+    return cut_figures([r for r in rows if not r.get("unanswered")], rates)
