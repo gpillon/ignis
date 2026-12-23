@@ -21,12 +21,13 @@
 //! - a `score` over a text;
 //! - the canary images (`fixtures/vision_canary/`) under every kind read
 //!   from the logits or drawn under a constraint, and the pointing scenes
-//!   (`fixtures/pointing/`, 4,096 px, past both files' sizes) as a `point`,
-//!   which the attention heads answer (GitHub #1011), and a `box`, which the
-//!   digit chain answers;
+//!   (`fixtures/pointing/`, 4,096 px) as a `point` and a `box`: the `box` by
+//!   the digit chain, the `point` by the attention heads on a served file,
+//!   calibrated past these scenes' size (GitHub #1011), and by the chain on
+//!   one nobody calibrated (the `.ninfer` source in `IGNIS_QWEN4_DIR`);
 //! - what the model does not serve, each refused by its code: a `locate`, a
 //!   `box` asked of the heads, a `point` asked of them on an image under the
-//!   file's size, thinking.
+//!   file's size or on a file nobody calibrated, thinking.
 //!
 //! Every line a set prints is what the finding records. Under
 //! `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the file is the one whose experts are
@@ -528,11 +529,12 @@ struct Scene {
 }
 
 /// An image as the `state`: the canaries read by a `choice` and two
-/// `number`s, each pointing scene's button by a `point` with no `method`,
-/// which the heads answer on these 4,096 px scenes (GitHub #1011), a `box`
-/// by the digit chain, a `box` asked of the heads refused (no file serves
-/// one), and a `point` asked of them on a canary, under the file's size.
-async fn images(app: &axum::Router, what: &str) {
+/// `number`s, each pointing scene's button by a `point` with no `method` —
+/// on a `calibrated` file the heads' on these 4,096 px scenes (GitHub #1011),
+/// the chain's on another — a `box` by the digit chain, a `box` asked of the
+/// heads refused (no file serves one), and a `point` asked of them on a
+/// canary, under a calibrated file's size.
+async fn images(app: &axum::Router, what: &str, calibrated: bool) {
     let colour = r#"{"type":"choice","instructions":"What colour is the square in the image?","criteria":{"green":"A green square","blue":"A blue square","red":"A red square","yellow":"A yellow square"}}"#;
     let (status, response) = decide(app, image_body(&fixture("vision_canary", "colour.png"), colour)).await;
     let answer = &response["answers"]["q"];
@@ -573,8 +575,9 @@ async fn images(app: &axum::Router, what: &str) {
             started.elapsed().as_secs_f64() * 1000.0,
             response["usage"]["input_tokens"],
         );
-        assert_eq!((status, answer["method"].as_str()), (200, Some("head")), "{what} {}: {response}", scene.id);
-        assert!(answer["extent"].is_object() && answer["region"]["share"].is_f64(), "{what} {}: {response}", scene.id);
+        let method = if calibrated { "head" } else { "chain" };
+        assert_eq!((status, answer["method"].as_str()), (200, Some(method)), "{what} {}: {response}", scene.id);
+        assert_eq!(answer["extent"].is_object(), calibrated, "{what} {}: {response}", scene.id);
         assert!(x >= left && x <= right && y >= top && y <= bottom, "{what} {}: the point is off its button: {response}", scene.id);
     }
     // A `box` with no `method` is the chain's too: four axes from one run,
@@ -591,7 +594,8 @@ async fn images(app: &axum::Router, what: &str) {
     println!("{what} box {}: {status} [{x0}, {y0}, {x1}, {y1}] over [{left}, {top}, {right}, {bottom}] IoU {iou:.3} method={}", scene.id, answer["method"]);
     assert_eq!((status, answer["method"].as_str()), (200, Some("chain")), "{what}: {response}");
     assert!(iou >= 0.5, "{what}: the box is off its button (IoU {iou:.3}): {response}");
-    for (png, kind, code) in [(&png, "box", "pointing_head_unavailable"), (&red, "point", "image_outside_head_size")] {
+    let small = if calibrated { "image_outside_head_size" } else { "pointing_head_unavailable" };
+    for (png, kind, code) in [(&png, "box", "pointing_head_unavailable"), (&red, "point", small)] {
         let question = format!(r#"{{"type":"{kind}","instructions":"click the blue button","method":"head"}}"#);
         let (status, response) = decide(app, image_body(png, &question)).await;
         println!("{what} refusal {kind} head: {status} {}", response["error"]["code"]);
@@ -628,7 +632,7 @@ async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_const
     authored_choices(app, &loaded.metrics, &what).await;
     widths(app, &loaded.metrics, &what).await;
     assert!(model.media.is_some(), "{what}: the profile's load takes images");
-    images(app, &what).await;
+    images(app, &what, model.calibration.is_some()).await;
 }
 
 /// The time one constrained decode takes through the route, asked ten times

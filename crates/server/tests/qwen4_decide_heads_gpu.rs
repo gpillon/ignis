@@ -40,6 +40,9 @@
 //! is not the one registered here — another side, seed, size or maker — is
 //! refused rather than read.
 //!
+//! The files are the served containers the study calibrated: the NVFP4 file
+//! in `IGNIS_QWEN4_NVFP4_DIR`, and the trellis file beside it.
+//!
 //! `IGNIS_POINT_OUT=<dir>` writes each set's answers as JSON. Machine-local:
 //! CI has neither the files, the scenes nor a card. Explicit GPU profile
 //! (ADR 0006): a missing file, scene set or GPU is a skip outside it, a
@@ -52,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use ignis_artifact::packer::{QWEN4_35B_A3B_ARTIFACT_FILE_NAME, QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME};
+use ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
 use ignis_core::pointing::PointingHead;
@@ -115,8 +118,14 @@ struct File {
     below: Set,
 }
 
+/// The served trellis file, the catalog's `qwen4_35b_a3b.ignis`: the
+/// container the study calibrated and keyed, not the `.ninfer` source in
+/// `IGNIS_QWEN4_DIR` it was converted from, whose content hash is another.
+/// It is read beside the NVFP4 file, where the model's two served files sit.
+const SERVED_TRELLIS_FILE_NAME: &str = "qwen4_35b_a3b.ignis";
+
 fn trellis_path() -> PathBuf {
-    ignis_core::flash_next::qwen4_dir().join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME)
+    ignis_core::flash_next::qwen4_nvfp4_dir().join(SERVED_TRELLIS_FILE_NAME)
 }
 
 fn nvfp4_path() -> PathBuf {
