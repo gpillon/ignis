@@ -57,9 +57,34 @@ A route with no `found` (the trellis file's records) is held to the first
 two, and names a segment on every question. A floor missed fails the test
 and is reported as a miss; nothing is moved.
 
+### Run 2, registered after run 1 and before its own first request
+
+Run 1 (below) loaded each file with the host's retained slots off
+(`--reuse-retained-host 0`, copied from the decide GPU test), so every
+question over a state read its whole prompt, where the served default and
+GitHub #1019's study read each one over the prefix its content-free baseline
+keeps. Run 2 asks the same routes on a load with the default reuse, on a new
+set made the same way with seeds 20261243 (short), 20261244 (logs) and
+20261245 (records), the same sizes, its JSON's sha256
+`82a45727c136ae3f30b43fd1db1577e42adf3427d7fd0dc18b8dc9bf2703745e`, held to the
+same floors. Run 1's set is not read again.
+
 ## Evidence
 
-Registered before the run; the figures follow it.
+- **Run 1** (2026-12-23, RTX 5090, the host's retained slots off, every
+  question its whole prompt; each floor's hits over its questions, held by in
+  brackets):
+
+  | File | Route | Right | Short states right | `found` kept | Absent flagged | Time |
+  |---|---|---|---|---|---|---|
+  | trellis | log read whole (undetermined, 0.002995) | 24/24 (+3) | 67/67 (+6) | 24/24 (+1) | removed 18/24 (+3), written 10/12 (+2) | 410 s |
+  | trellis | log folded (yes/no on the pick, 0.02763) | 30/30 (+4) | 67/67 (+6) | 30/30 (+1) | removed 23/30 (+5), written 12/15 (+2) | 87 s |
+  | trellis | records (no `found`) | 45/48 (+1) | **64/67 (-1) miss** | -- | -- (24 of 24 absent named a record) | 358 s |
+  | NVFP4 | log read whole (undetermined, 0.01173) | 24/24 (+3) | 67/67 (+6) | 24/24 (+1) | removed 16/24 (+1), written 10/12 (+2) | 329 s |
+  | NVFP4 | log folded (undetermined, 0.01537) | 30/30 (+4) | 67/67 (+6) | 30/30 (+1) | removed 26/30 (+8), written 13/15 (+3) | 71 s |
+  | NVFP4 | records (undetermined, 0.1101) | **41/48 (-3) miss** | **61/67 (-4) miss** | 41/42 (+1) | 22/24 (+0) | 287 s |
+
+  Loads 15 and 17 s; 869 and 705 s in all.
 
 ## Finding
 

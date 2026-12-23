@@ -8,12 +8,20 @@
 //! **The questions** (`fixtures/locate/qwen4-fresh.json.gz`) were made with
 //! the locate sets' tool (`tools/locate-sets`), seeds no study used, by
 //! `.scratch/1012/make_sets.py` (`generate.py`'s log and record makers,
-//! seed 20261240; `locate_found.log_hosts`, 20261241: two logs of 3,000
+//! seed 20261243; `locate_found.log_hosts`, 20261244: two logs of 3,000
 //! lines, two of 10,500 and one of 30,000, six asked events each, their
 //! removed twins and three written-absent questions each;
-//! `zd_records.build`, 20261242: arrays of 1,000 and 3,300 records of each
+//! `zd_records.build`, 20261245: arrays of 1,000 and 3,300 records of each
 //! kind, four targets and two absent values each): each state once, a
-//! removed twin as the lines it changes.
+//! removed twin as the lines it changes. The first set, seeds 20261240 to
+//! 20261242, was read once with the host's retained slots off, and is not
+//! read again (the finding has its figures).
+//!
+//! **The load is the server's default** but for its idle unload and loop
+//! guard: with the host's retained slots on, every question over a state
+//! claims the prefix its content-free baseline keeps, the reading the study
+//! measured. With them off each question reads its whole prompt, another
+//! reading of the heads, several times slower.
 //!
 //! **What is asked**, for each kind the loaded file serves, by its
 //! calibration's route: a log read whole over the logs of 3,000 and 10,500
@@ -90,13 +98,14 @@ impl Drop for Loaded {
     }
 }
 
-/// `main`'s load of `path` under `--profile rtx5090`, no config file read;
+/// `main`'s load of `path` under `--profile rtx5090`, its reuse the
+/// default's, no config file read;
 /// `None` where the profile allows a skip.
 fn load(path: &PathBuf) -> Option<Loaded> {
     if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
-    let args: Vec<String> = ["--profile", "rtx5090", "--reuse-retained-host", "0", "--model-idle-unload", "0", "--model-loop-guard", "off"]
+    let args: Vec<String> = ["--profile", "rtx5090", "--model-idle-unload", "0", "--model-loop-guard", "off"]
         .map(String::from)
         .to_vec();
     let ignis_server::config::ConfigOutcome::Config(config) = ignis_server::config::resolve(&args, |_| None).expect("the options resolve")
