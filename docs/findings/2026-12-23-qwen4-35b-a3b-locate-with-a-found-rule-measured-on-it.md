@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's `locate` with a `found` rule measured on it: the heads' shortlist and the labelled `choice` alone on fresh sets
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-23
 - Last verified: 2026-12-23
 - Scope: `/v1/decide` `locate` on Qwen4-35B-A3B, its served trellis and NVFP4 files and their two uncensored
@@ -17,7 +17,8 @@
     [`tools/locate-sets/found_rules.py`](../../tools/locate-sets/found_rules.py); the procedure,
     [`tools/locate-sets/locate_found.py`](../../tools/locate-sets/locate_found.py)
 - Superseded by: none
-- Summary: RTX 5090, fresh sets: logs pass by the heads' shortlist on both files (to 10,500 lines whole, 30,000 folded), records on NVFP4 and by the fallback on trellis; prose misses (pointer F1 0.64-0.66 vs 0.75).
+- Corrected by: [the served `locate` on fresh questions](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)
+- Summary: RTX 5090, fresh sets: logs pass by the heads' shortlist on both files (10,500 lines whole, 30,000 folded), records by the fallback on trellis; NVFP4 records passed, then missed through the endpoint; prose misses.
 
 ## Question
 
@@ -257,88 +258,117 @@ this branch, started with `--config` naming an empty file.
   **trellis**
 
   - `shortlist/read:logs` (`undetermined` cut 0.00299; to 10,500) -> **PASS**: right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 82/132 (+2); authored flagged 29/44 (+0); vs alone 45 vs 34
-    - by length: 3,000: right 66/66 (picks 66), removed 39/66, authored 14/22; 10,500: right 66/66 (picks 66), removed 43/66, authored 15/22
+    - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 39/66, authored 14/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 43/66, authored 15/22
   - `shortlist/read:prose` (`none` cut 0.000553, paragraph-choice; to 190,000) -> **MISS**: right 101/120 (-1) **miss**; short 57/67 (+1); found kept 101/107 (-1) **miss**; deleted flagged 86/120 (+26); cross flagged 18/20 (+0); F1 0.639 **miss**; gold in 16 120/120 (+6); vs alone 57 vs 50
     - the fallback, no `found` -> **MISS**: right 107/120 (+5); short 60/67 (+4); F1 0.677 **miss**; gold in 16 120/120 (+6); vs alone 60 vs 50
-    - by length: 16,000: right 24/30 (picks 26), deleted 21/30, cross 4/5, F1 0.6267; 64,000: right 25/30 (picks 25), deleted 23/30, cross 4/5, F1 0.6667; 128,000: right 25/30 (picks 28), deleted 23/30, cross 5/5, F1 0.6033; 190,000: right 27/30 (picks 28), deleted 19/30, cross 5/5, F1 0.6611
+    - by length: 16,000: right 24/30 (picks 26), found kept 24/26, deleted 21/30, cross 4/5, F1 0.6267; 64,000: right 25/30 (picks 25), found kept 25/25, deleted 23/30, cross 4/5, F1 0.6667; 128,000: right 25/30 (picks 28), found kept 25/28, deleted 23/30, cross 5/5, F1 0.6033; 190,000: right 27/30 (picks 28), found kept 27/28, deleted 19/30, cross 5/5, F1 0.6611
   - `shortlist/read:records` (`undetermined` cut 0.00303; to 3,300) -> **MISS**: right 92/96 (+5); short 63/67 (-2) **miss**; found kept 92/94 (+2); absent flagged 19/24 (-3) **miss**; vs alone 41 vs 38
     - the fallback, no `found` -> **PASS**: right 94/96 (+7); short 65/67 (+0); vs alone 43 vs 38
-    - by length: 1,000: right 47/48 (picks 47), absent 9/12; 3,300: right 45/48 (picks 47), absent 10/12
+    - by length: 1,000: right 47/48 (picks 47), found kept 47/47, absent 9/12; 3,300: right 45/48 (picks 47), found kept 45/47, absent 10/12
   - `shortlist/fold:logs` (`picked` cut 0.0276; to 30,000, fold up to 29 templates and 4662 rows) -> **PASS**: right 155/156 (+22); short 67/67 (+6); found kept 155/155 (+7); removed flagged 110/156 (+16); authored flagged 42/52 (+8)
-    - by length: 3,000: right 66/66 (picks 66), removed 47/66, authored 18/22; 10,500: right 65/66 (picks 65), removed 46/66, authored 18/22; 30,000: right 24/24 (picks 24), removed 17/24, authored 6/8
+    - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 47/66, authored 18/22; 10,500: right 65/66 (picks 65), found kept 65/65, removed 46/66, authored 18/22; 30,000: right 24/24 (picks 24), found kept 24/24, removed 17/24, authored 6/8
   - `choice/fold:logs` (`picked` cut 0.0192; to 30,000, fold up to 29 templates and 251 rows) -> **MISS**: right 156/156 (+23); short 66/67 (+5); found kept 156/156 (+7); removed flagged 62/156 (-32) **miss**; authored flagged 23/52 (-11) **miss**
-    - by length: 3,000: right 66/66 (picks 66), removed 47/66, authored 15/22; 10,500: right 66/66 (picks 66), removed 11/66, authored 6/22; 30,000: right 24/24 (picks 24), removed 4/24, authored 2/8
+    - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 47/66, authored 15/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 11/66, authored 6/22; 30,000: right 24/24 (picks 24), found kept 24/24, removed 4/24, authored 2/8
   - `choice/read:logs` (labelled `choice` alone, `undetermined` cut 0.00247): supported **16** segments -> **PASS**
     - 4: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 110/132 (+30); authored flagged 41/44 (+12)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 55/66, authored 21/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 55/66, authored 20/22
     - 8: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 94/132 (+14); authored flagged 36/44 (+7)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 50/66, authored 20/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 44/66, authored 16/22
     - 16: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 101/132 (+21); authored flagged 34/44 (+5)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 50/66, authored 19/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 51/66, authored 15/22
     - 32: misses -- right 124/132 (+11); short 62/67 (+1); found kept 124/124 (+6); removed flagged 43/132 (-37) **miss**; authored flagged 19/44 (-10) **miss**
+      - by length: 3,000: right 60/66 (picks 60), found kept 60/60, removed 20/66, authored 11/22; 10,500: right 64/66 (picks 64), found kept 64/64, removed 23/66, authored 8/22
   - `choice/read:prose` (labelled `choice` alone, `none` cut 0.00359): supported **None** segments -> **MISS**
     - 4: misses -- right 24/26 (+1); short 12/12 (+1); found kept 24/26 (-1) **miss**; deleted flagged 118/120 (+58); cross flagged 20/20 (+2); F1 0.692 **miss**
+      - by length: 16,000: right 10/10 (picks 10), found kept 10/10, deleted 29/30, cross 5/5, F1 0.7333; 64,000: right 4/5 (picks 5), found kept 4/5, deleted 30/30, cross 5/5, F1 0.5333; 128,000: right 3/3 (picks 3), found kept 3/3, deleted 29/30, cross 5/5, F1 0.8889; 190,000: right 7/8 (picks 8), found kept 7/8, deleted 30/30, cross 5/5, F1 0.6667
   - `choice/read:records` (labelled `choice` alone, `pick` cut 0.996): supported **None** segments -> **MISS**
     - 4: misses -- right 89/96 (+2); short 63/67 (-2) **miss**; found kept 89/96 (-3) **miss**; absent flagged 22/24 (+0)
+      - by length: 1,000: right 44/48 (picks 48), found kept 44/48, absent 11/12; 3,300: right 45/48 (picks 48), found kept 45/48, absent 11/12
 
   **nvfp4**
 
   - `shortlist/read:logs` (`undetermined` cut 0.0117; to 10,500) -> **PASS**: right 131/132 (+18); short 67/67 (+6); found kept 131/131 (+6); removed flagged 80/132 (+0); authored flagged 29/44 (+0); vs alone 45 vs 38
-    - by length: 3,000: right 66/66 (picks 66), removed 44/66, authored 13/22; 10,500: right 65/66 (picks 65), removed 36/66, authored 16/22
+    - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 44/66, authored 13/22; 10,500: right 65/66 (picks 65), found kept 65/65, removed 36/66, authored 16/22
   - `shortlist/read:prose` (`none` cut 0.0708, paragraph-choice; to 190,000) -> **MISS**: right 104/120 (+2); short 52/67 (-4) **miss**; found kept 104/108 (+1); deleted flagged 67/120 (+7); cross flagged 19/20 (+1); F1 0.659 **miss**; gold in 16 120/120 (+6); vs alone 52 vs 51
     - the fallback, no `found` -> **MISS**: right 108/120 (+6); short 57/67 (+1); F1 0.689 **miss**; gold in 16 120/120 (+6); vs alone 57 vs 51
-    - by length: 16,000: right 25/30 (picks 26), deleted 13/30, cross 5/5, F1 0.6056; 64,000: right 28/30 (picks 28), deleted 20/30, cross 5/5, F1 0.7244; 128,000: right 25/30 (picks 28), deleted 18/30, cross 5/5, F1 0.6278; 190,000: right 26/30 (picks 26), deleted 16/30, cross 4/5, F1 0.6767
+    - by length: 16,000: right 25/30 (picks 26), found kept 25/26, deleted 13/30, cross 5/5, F1 0.6056; 64,000: right 28/30 (picks 28), found kept 28/28, deleted 20/30, cross 5/5, F1 0.7244; 128,000: right 25/30 (picks 28), found kept 25/28, deleted 18/30, cross 5/5, F1 0.6278; 190,000: right 26/30 (picks 26), found kept 26/26, deleted 16/30, cross 4/5, F1 0.6767
   - `shortlist/read:records` (`undetermined` cut 0.11; to 3,300) -> **PASS**: right 90/96 (+3); short 65/67 (+0); found kept 90/93 (+1); absent flagged 22/24 (+0); vs alone 43 vs 38
-    - by length: 1,000: right 46/48 (picks 47), absent 12/12; 3,300: right 44/48 (picks 46), absent 10/12
+    - by length: 1,000: right 46/48 (picks 47), found kept 46/47, absent 12/12; 3,300: right 44/48 (picks 46), found kept 44/46, absent 10/12
   - `shortlist/fold:logs` (`undetermined` cut 0.0154; to 30,000, fold up to 29 templates and 4662 rows) -> **PASS**: right 156/156 (+23); short 67/67 (+6); found kept 156/156 (+7); removed flagged 121/156 (+27); authored flagged 40/52 (+6)
-    - by length: 3,000: right 66/66 (picks 66), removed 50/66, authored 17/22; 10,500: right 66/66 (picks 66), removed 49/66, authored 17/22; 30,000: right 24/24 (picks 24), removed 22/24, authored 6/8
+    - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 50/66, authored 17/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 49/66, authored 17/22; 30,000: right 24/24 (picks 24), found kept 24/24, removed 22/24, authored 6/8
   - `choice/fold:logs` (`undetermined` cut 0.0251; to 30,000, fold up to 29 templates and 251 rows) -> **MISS**: right 151/156 (+18); short 67/67 (+6); found kept 151/151 (+7); removed flagged 46/156 (-48) **miss**; authored flagged 16/52 (-18) **miss**
-    - by length: 3,000: right 65/66 (picks 65), removed 38/66, authored 10/22; 10,500: right 63/66 (picks 63), removed 4/66, authored 4/22; 30,000: right 23/24 (picks 23), removed 4/24, authored 2/8
+    - by length: 3,000: right 65/66 (picks 65), found kept 65/65, removed 38/66, authored 10/22; 10,500: right 63/66 (picks 63), found kept 63/63, removed 4/66, authored 4/22; 30,000: right 23/24 (picks 23), found kept 23/23, removed 4/24, authored 2/8
   - `choice/read:logs` (labelled `choice` alone, `undetermined` cut 0.203): supported **16** segments -> **PASS**
     - 4: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 128/132 (+48); authored flagged 44/44 (+15)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 64/66, authored 22/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 64/66, authored 22/22
     - 8: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 117/132 (+37); authored flagged 38/44 (+9)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 59/66, authored 18/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 58/66, authored 20/22
     - 16: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 117/132 (+37); authored flagged 40/44 (+11)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 60/66, authored 22/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 57/66, authored 18/22
     - 32: misses -- right 125/132 (+12); short 64/67 (+3); found kept 125/125 (+6); removed flagged 60/132 (-20) **miss**; authored flagged 20/44 (-9) **miss**
+      - by length: 3,000: right 62/66 (picks 62), found kept 62/62, removed 28/66, authored 13/22; 10,500: right 63/66 (picks 63), found kept 63/63, removed 32/66, authored 7/22
   - `choice/read:prose` (labelled `choice` alone, `undetermined` cut 0.353): supported **None** segments -> **MISS**
     - 4: misses -- right 25/26 (+2); short 11/12 (+0); found kept 25/26 (+0); deleted flagged 120/120 (+60); cross flagged 20/20 (+2); F1 0.718 **miss**
+      - by length: 16,000: right 9/10 (picks 10), found kept 9/10, deleted 30/30, cross 5/5, F1 0.6667; 64,000: right 5/5 (picks 5), found kept 5/5, deleted 30/30, cross 5/5, F1 0.7333; 128,000: right 3/3 (picks 3), found kept 3/3, deleted 30/30, cross 5/5, F1 0.7778; 190,000: right 8/8 (picks 8), found kept 8/8, deleted 30/30, cross 5/5, F1 0.7500
   - `choice/read:records` (labelled `choice` alone, `none` cut 0.0572): supported **16** segments -> **PASS**
     - 4: holds -- right 93/96 (+6); short 65/67 (+0); found kept 93/96 (+1); absent flagged 22/24 (+0)
+      - by length: 1,000: right 47/48 (picks 48), found kept 47/48, absent 11/12; 3,300: right 46/48 (picks 48), found kept 46/48, absent 11/12
     - 8: holds -- right 94/96 (+7); short 65/67 (+0); found kept 94/96 (+2); absent flagged 22/24 (+0)
+      - by length: 1,000: right 47/48 (picks 48), found kept 47/48, absent 12/12; 3,300: right 47/48 (picks 48), found kept 47/48, absent 10/12
     - 16: holds -- right 94/96 (+7); short 66/67 (+1); found kept 94/96 (+2); absent flagged 23/24 (+1)
+      - by length: 1,000: right 47/48 (picks 48), found kept 47/48, absent 12/12; 3,300: right 47/48 (picks 48), found kept 47/48, absent 11/12
     - 32: misses -- right 87/96 (+0); short 35/42 (-6) **miss**; found kept 87/87 (+4); absent flagged 12/24 (-10) **miss**
+      - by length: 1,000: right 44/48 (picks 44), found kept 44/44, absent 9/12; 3,300: right 43/48 (picks 43), found kept 43/43, absent 3/12
 
   **utrellis**
 
   - `shortlist/read:logs` (`undetermined` cut 0.00299; to 10,500) -> **MISS**: right 131/132 (+18); short 67/67 (+6); found kept 131/131 (+6); removed flagged 72/132 (-8) **miss**; authored flagged 22/44 (-7) **miss**; vs alone 45 vs 39
     - the fallback, no `found` -> **PASS**: right 131/132 (+18); short 67/67 (+6); vs alone 45 vs 39
-    - by length: 3,000: right 66/66 (picks 66), removed 37/66, authored 11/22; 10,500: right 65/66 (picks 65), removed 35/66, authored 11/22
+    - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 37/66, authored 11/22; 10,500: right 65/66 (picks 65), found kept 65/65, removed 35/66, authored 11/22
   - `shortlist/read:records` (`undetermined` cut 0.00303; to 3,300) -> **MISS**: right 94/96 (+7); short 65/67 (+0); found kept 94/94 (+4); absent flagged 17/24 (-5) **miss**; vs alone 42 vs 33
     - the fallback, no `found` -> **PASS**: right 94/96 (+7); short 66/67 (+1); vs alone 43 vs 33
-    - by length: 1,000: right 47/48 (picks 47), absent 10/12; 3,300: right 47/48 (picks 47), absent 7/12
+    - by length: 1,000: right 47/48 (picks 47), found kept 47/47, absent 10/12; 3,300: right 47/48 (picks 47), found kept 47/47, absent 7/12
   - `shortlist/fold:logs` (`picked` cut 0.0276; to 30,000, fold up to 29 templates and 4662 rows) -> **MISS**: right 156/156 (+23); short 66/67 (+5); found kept 156/156 (+7); removed flagged 87/156 (-7) **miss**; authored flagged 33/52 (-1) **miss**
     - the fallback, no `found` -> **PASS**: right 156/156 (+23); short 67/67 (+6)
-    - by length: 3,000: right 66/66 (picks 66), removed 32/66, authored 13/22; 10,500: right 66/66 (picks 66), removed 42/66, authored 14/22; 30,000: right 24/24 (picks 24), removed 13/24, authored 6/8
+    - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 32/66, authored 13/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 42/66, authored 14/22; 30,000: right 24/24 (picks 24), found kept 24/24, removed 13/24, authored 6/8
   - `choice/read:logs` (labelled `choice` alone, `undetermined` cut 0.00247): supported **16** segments -> **PASS**
     - 4: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 109/132 (+29); authored flagged 40/44 (+11)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 56/66, authored 20/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 53/66, authored 20/22
     - 8: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 91/132 (+11); authored flagged 36/44 (+7)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 48/66, authored 18/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 43/66, authored 18/22
     - 16: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 87/132 (+7); authored flagged 30/44 (+1)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 46/66, authored 15/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 41/66, authored 15/22
 
   **unvfp4**
 
   - `shortlist/read:logs` (`undetermined` cut 0.0117; to 10,500) -> **MISS**: right 131/132 (+18); short 67/67 (+6); found kept 131/131 (+6); removed flagged 69/132 (-11) **miss**; authored flagged 24/44 (-5) **miss**; vs alone 45 vs 37
     - the fallback, no `found` -> **PASS**: right 131/132 (+18); short 67/67 (+6); vs alone 45 vs 37
-    - by length: 3,000: right 66/66 (picks 66), removed 38/66, authored 11/22; 10,500: right 65/66 (picks 65), removed 31/66, authored 13/22
+    - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 38/66, authored 11/22; 10,500: right 65/66 (picks 65), found kept 65/65, removed 31/66, authored 13/22
   - `shortlist/read:records` (`undetermined` cut 0.11; to 3,300) -> **MISS**: right 93/96 (+6); short 62/67 (-3) **miss**; found kept 93/94 (+3); absent flagged 21/24 (-1) **miss**; vs alone 41 vs 38
     - the fallback, no `found` -> **MISS**: right 94/96 (+7); short 64/67 (-1) **miss**; vs alone 43 vs 38
-    - by length: 1,000: right 46/48 (picks 47), absent 11/12; 3,300: right 47/48 (picks 47), absent 10/12
+    - by length: 1,000: right 46/48 (picks 47), found kept 46/47, absent 11/12; 3,300: right 47/48 (picks 47), found kept 47/47, absent 10/12
   - `shortlist/fold:logs` (`undetermined` cut 0.0154; to 30,000, fold up to 29 templates and 4645 rows) -> **PASS**: right 154/156 (+21); short 67/67 (+6); found kept 154/154 (+7); removed flagged 109/156 (+15); authored flagged 39/52 (+5)
-    - by length: 3,000: right 65/66 (picks 65), removed 48/66, authored 17/22; 10,500: right 66/66 (picks 66), removed 43/66, authored 15/22; 30,000: right 23/24 (picks 23), removed 18/24, authored 7/8
+    - by length: 3,000: right 65/66 (picks 65), found kept 65/65, removed 48/66, authored 17/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 43/66, authored 15/22; 30,000: right 23/24 (picks 23), found kept 23/23, removed 18/24, authored 7/8
   - `choice/read:logs` (labelled `choice` alone, `undetermined` cut 0.203): supported **16** segments -> **PASS**
     - 4: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 123/132 (+43); authored flagged 43/44 (+14)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 63/66, authored 21/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 60/66, authored 22/22
     - 8: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 110/132 (+30); authored flagged 38/44 (+9)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 57/66, authored 19/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 53/66, authored 19/22
     - 16: holds -- right 132/132 (+19); short 67/67 (+6); found kept 132/132 (+6); removed flagged 108/132 (+28); authored flagged 36/44 (+7)
+      - by length: 3,000: right 66/66 (picks 66), found kept 66/66, removed 56/66, authored 19/22; 10,500: right 66/66 (picks 66), found kept 66/66, removed 52/66, authored 17/22
   - `choice/read:records` (labelled `choice` alone, `none` cut 0.0572): supported **None** segments -> **MISS**
     - 4: misses -- right 94/96 (+7); short 67/67 (+2); found kept 94/96 (+2); absent flagged 21/24 (-1) **miss**
+      - by length: 1,000: right 47/48 (picks 48), found kept 47/48, absent 11/12; 3,300: right 47/48 (picks 48), found kept 47/48, absent 10/12
     - 8: misses -- right 93/96 (+6); short 67/67 (+2); found kept 93/96 (+1); absent flagged 20/24 (-2) **miss**
+      - by length: 1,000: right 47/48 (picks 48), found kept 47/48, absent 11/12; 3,300: right 46/48 (picks 48), found kept 46/48, absent 9/12
     - 16: holds -- right 92/96 (+5); short 65/67 (+0); found kept 92/96 (+0); absent flagged 23/24 (+1)
+      - by length: 1,000: right 47/48 (picks 48), found kept 47/48, absent 12/12; 3,300: right 45/48 (picks 48), found kept 45/48, absent 11/12
 
+- **By length, added after spec #1017's review.** The `found kept` figure
+  of each by-length line, and the by-length lines under each rung of the
+  labelled `choice` alone, were added on 2026-12-23 from the same answers'
+  verdicts (`.scratch/1019/work/<file>/verdict-fresh.json`); no run, and no
+  verdict moved.
 - **Read after the runs, and how.** Four things in the code were set right
   after the fresh answers were in, each toward the text registered above and
   none moving a verdict: prose's pointer F1 had counted a pointer only under
@@ -360,8 +390,14 @@ Observed, by the bars registered before the first run, on the served files
 |---|---|---|---|---|
 | logs, read whole | shortlist **pass** (to 10,500 lines); `choice` alone **pass** to 16 | shortlist **pass** (to 10,500 lines); `choice` alone **pass** to 16 | shortlist **miss**; `choice` alone **pass** to 16 | shortlist **miss**; `choice` alone **pass** to 16 |
 | logs, folded | shortlist **pass** (to 30,000 lines); `choice` alone **miss** | shortlist **pass** (to 30,000 lines); `choice` alone **miss** | shortlist **miss** | shortlist **pass** (to 30,000 lines) |
-| records | shortlist **miss** with its `found`, **pass by the fallback** (to 3,300 records); `choice` alone **miss** at 4 | shortlist **pass** (to 3,300 records); `choice` alone **pass** to 16 | shortlist by the fallback **pass** | shortlist **miss**, its fallback too; `choice` alone **miss** at 4 |
+| records | shortlist **miss** with its `found`, **pass by the fallback** (to 3,300 records); `choice` alone **miss** at 4 | shortlist **pass** (to 3,300 records)\*; `choice` alone **pass** to 16 | shortlist by the fallback **pass** | shortlist **miss**, its fallback too; `choice` alone **miss** at 4 |
 | prose | **miss**, both arms and the fallback | **miss**, both arms and the fallback | not read | not read |
+
+\* Corrected 2026-12-23: asked again through the served route on fresh
+questions no study read, the NVFP4 file's records missed two floors by one
+question each (43 of 48 right, 64 of 67 short states), so they are not
+served ([the served check](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)).
+The pass above stands as this study's reading.
 
 `found` measured on this model works on logs and records where the 27B's
 "none" did not: the rule each standard file chose keeps every right pick on
@@ -415,11 +451,17 @@ What looked worth another look, observed:
   whole to 10,500 lines, folded to 30,000) with `found`, records by the
   shortlist (on the NVFP4 file with `found`, on the trellis file by the
   fallback with none: its answer always names a segment); on the uncensored
-  trellis file logs read whole by the labelled `choice` alone to 16
-  segments and records by the shortlist with no `found`; on the uncensored
-  NVFP4 file logs read whole by the labelled `choice` alone to 16 segments
-  and folded logs by the shortlist; prose nowhere, and every kind or
+  trellis file records by the shortlist with no `found`; on the uncensored
+  NVFP4 file folded logs by the shortlist; prose nowhere, and every kind or
   compression a file did not pass refused with the kinds it serves.
+  Corrected 2026-12-23 ([the served check](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md),
+  spec #1017's review): the NVFP4 file's records are not served, having
+  missed on fresh questions through the endpoint. And the labelled `choice`
+  alone, which passed logs read whole to 16 segments on both uncensored files
+  at their standard files' own cuts (the `choice/read:logs` cuts, 0.00247 and
+  0.203, not cuts of their own), is served on no file: it needs a code path
+  of its own, a departure from the spec left to the owner (branch
+  `prototype/997-1009-choice-unserved`).
 - The rule each serves is its standard file's calibration (candidate, cut,
   the records' narrowing by the end and sum readings): the shortlist's
   `.scratch/1017/NOTES.md` lists them per file, kind and route.
