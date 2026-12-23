@@ -11,7 +11,7 @@
   [Qwen4-35B-A3B's pointing heads by image size](2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md),
   [ADR 0117](../adr/0117-a-files-heads-answer-a-point-from-the-image-size-they-were-measured-to-pass-at.md)
 - Superseded by: none
-- Summary: RTX 5090, 240 + 240 fresh scenes a size: enlarged to the head size, Qwen4-35B-A3B's heads hold #1018's floors and beat the chain from 1,536 px (trellis; 1,024 px misses by one) and 1,024 px (NVFP4), at 1.4-4x its time.
+- Summary: RTX 5090, fresh sets of 240: enlarged to the head size, Qwen4-35B-A3B's heads hold #1018's floors and beat the chain from 1,536 px (trellis) and 1,024 px (NVFP4), at most 1.4-4x its time; 1,536 px held by 1-2 buttons, within seed noise.
 
 ## Question
 
@@ -156,7 +156,12 @@ there, built once (`cargo test -p ignis-server --features
 cuda,measurement --test qwen4_enlarged_point_gpu --no-run`): three legs
 under the GPU lock, the card held by each leg alone (the trellis file's
 2,048 px; its 1,536 and 1,024 px; the NVFP4 file's 1,536 and 1,024 px), each
-size read once, largest first. The host's CPU was shared with other work.
+size read once, largest first. The registration said one size a leg; legs 2
+and 3 each read two sizes, one test after the other in one process. Each
+size was still its own test and its own load of the file, and the smaller
+ran only after the larger one's summary was written and read for a clear
+miss, so the stopping rule held as registered. The host's CPU was shared
+with other work.
 The answers, one row a scene with both points, the mapped one and each
 request's time, are `.scratch/1023/out/1023-<set>.json` in the worktree,
 each size's summary `1023-<file>-<side>.json`, the legs' logs
@@ -166,7 +171,14 @@ each size's summary `1023-<file>-<side>.json`, the legs' logs
 Before the run, the harness's tests that are not ignored passed (8): the
 floors, the rule's pass, miss and clear-miss cases, the mapping, the edge
 rule, the median, and the enlargement against the processor at the five
-native and head sizes, which a filter with a = -0.75 fails.
+native and head sizes, which a filter with a = -0.75 fails. After the run,
+the code review reorganised the harness and measured no figure again: its
+copy of the filter, held patch for patch to the processor before the run,
+gave way to the processor's own `resize_bicubic`, now public in
+`ignis_artifact::vision`; the rule, the mapping, the median and the
+enlargement moved to `crates/server/tests/support/qwen4_enlarged_point.rs`;
+and the 8 tests moved to the server's CPU suite
+(`crates/server/tests/server_cpu/qwen4_enlarged_point.rs`), which CI runs.
 
 ### The verdicts
 
@@ -199,10 +211,12 @@ the enlargement in the client (the native PNG's decode and the resize).
 | trellis | 1,536 px | 1,070 | 146 | 432 | 2.5 times (2.8) |
 | trellis | 1,024 px | 1,073 | 125 | 270 | 4.0 times (4.4) |
 | NVFP4 | 1,536 px | 553 | 109 | 397 | 1.4 times (1.7) |
-| NVFP4 | 1,024 px | 549 | 86 | 249 | 2.2 times (2.5) |
+| NVFP4 | 1,024 px | 549 | 86 | 249 | 2.2 times (2.6) |
 
-The enlarged heads' request costs what the head size costs, whatever the
-native size: its prompt is the head size's (6,533 tokens at 2,560 px and
+The heads' times, and so the ratios, are upper bounds on what an
+enlargement would cost served (Limits). The enlarged heads' request costs
+what the head size costs, whatever the native size: its prompt is the
+head size's (6,533 tokens at 2,560 px and
 4,229 at 2,048 px, #1018), where the chain's is the native image's (4,229
 tokens at 2,048 px, 2,437 at 1,536 px, and 1,024 image cells with the same
 text at 1,024 px).
@@ -238,7 +252,9 @@ Observed, against the bars written before the run:
 - **Enlarged to the head size, the heads pass on the trellis file at
   2,048 and 1,536 px, and on the NVFP4 file at 1,536 and 1,024 px.** At
   each they meet both floors and beat the chain on the same scenes at their
-  own size, by 11 to 23 buttons and 0 to 5 rectangles.
+  own size, by 11 to 23 buttons and 0 to 5 rectangles. Both 1,536 px passes
+  clear the buttons' floor by little, 2 scenes on the trellis file and 1 on
+  the NVFP4 file, within what another seed could move (Limits).
 - **On the trellis file at 1,024 px they miss**, on the buttons' floor by
   one scene (229 of 240 against 230), still over the chain (213) by 16. Not a
   clear miss.
@@ -246,7 +262,7 @@ Observed, against the bars written before the run:
   1.07 s on the trellis file and 0.55 s on the NVFP4 file whatever the
   native size, against the chain's 0.25 to 0.73 s on the native image, 1.4
   to 4 times as long, and 0.09 to 0.17 s more for the enlargement in this
-  client.
+  client. These are upper bounds on a served enlargement's cost (Limits).
 - **The enlarged heads' misses, as the native size falls, are more and
   more near misses under thin buttons**: 0, 2 and 4 on the trellis file
   from 2,048 to 1,024 px, 5 and 6 on the NVFP4 file, each 3 px or less under
@@ -270,20 +286,24 @@ Inferred, not measured:
 ## Implications
 
 - **Serving it is the owner's decision**, accuracy against time: enlarged,
-  the heads beat the chain on every set read and hold the floors from
-  1,536 px on the trellis file and 1,024 px on the NVFP4 file, at 1.4 to 4
-  times the chain's time a question, and a prompt of the head size's tokens
-  in the context and the KV cache instead of the native image's. Nothing a
-  caller sees changed: below the head size the chain answers a `point`, and
-  `"method": "head"` there is refused (`image_outside_head_size`).
+  the heads beat the chain by the rule at every size read (over it on every
+  set but the trellis file's 1,536 px rectangles, where they are level, 239
+  and 239) and hold the floors from 1,536 px on the trellis file and
+  1,024 px on the NVFP4 file (the 1,536 px passes by 2 and 1 buttons, within
+  seed noise), at most 1.4 to 4 times the chain's time a question, and a
+  prompt of the head size's tokens in the context and the KV cache instead
+  of the native image's. Nothing a caller sees changed: below the head size
+  the chain answers a `point`, and `"method": "head"` there is refused
+  (`image_outside_head_size`).
 - **What serving would need**: the processor enlarging a `point`'s image
   below the head size to the head size for the heads' prefill alone (its
   `smart_resize` upscale to a lower pixel bound already uses this filter),
   the point and extent mapped back by the scale; the smallest native size
   served that way, per file, as a configuration field whose default is the
-  smallest size that passed here; a question asked of the chain beside the
-  heads in one request prefilled twice, the two prompts holding different
-  images; and a route test on fresh seeds before it is served.
+  smallest size that passed here (on the trellis file 1,536 px, a pass by 2
+  buttons); a question asked of the chain beside the heads in one request
+  prefilled twice, the two prompts holding different images; and a route
+  test on fresh seeds before it is served.
 
 What a miss left that is worth another look:
 
@@ -309,10 +329,20 @@ What a miss left that is worth another look:
   (opt-level 2), the card held by the leg alone and the host's CPU shared
   with other work; the enlargement's time is this client's, with a PNG
   decode a served enlargement would also do and no PNG encode.
+- The heads' times are upper bounds on a served enlargement's: each heads
+  request carries the already enlarged PNG, so the route parses and
+  base64-decodes its larger body and decodes the 2,560 or 2,048 px image,
+  which an enlargement done by the server, from the native image it decodes
+  anyway, would not. The ratio with the enlargement adds the native image's
+  decode on top, so it counts two decodes where a served enlargement does
+  one.
 - The chain was asked under `"undetermined": "off"`, #1018's prompt; the
   served default, `hidden`, offers one more option at its first step.
 
 ## Follow-ups
+
+Both tracked on [GitHub #1023](https://github.com/gpillon/ignis/issues/1023),
+where the owner decides on serving:
 
 - The owner decides whether, and from which native size, a `point` below
   the head size is enlarged for the heads; if so, a ticket serves it behind
