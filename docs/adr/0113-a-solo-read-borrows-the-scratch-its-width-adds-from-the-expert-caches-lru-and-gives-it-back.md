@@ -13,27 +13,31 @@ taken for the **solo read** alone:
   holds what the solo width adds, so writing has the cache a load at the chunk has.
 - **Out of the LRU for one span at a time.** The loan is lent to the cache's LRU, beside ADR 0107's staging ring
   and apart from it, from the load on; a span wider than the chunk takes it back and gives it back when it ends,
-  before any lane is decode-ready. A prompt read at the chunk while lanes write leaves it lent, as does an image
-  that fits the chunk's scratch; a larger image takes it as a wide span does, so a vision load's largest image is
-  the solo width's.
-- **Never the fixed part.** The fixed part is the one the cache keeps without the loan, and under
-  `vram.expert_lru_bytes` writing's LRU is the bytes asked. ADR 0107's rules hold: no fixed expert is lent or
-  evicted, and a prefill moves no extent. Nothing writes while the loan is out, so the cache is never below its
-  floor (ADR 0045) while anything writes.
-- **Every output bit stays.** A solo read runs the kernels at the width a scratch planned at load ran, on that
-  plan's cache. `IGNIS_SOLO_LOAN=0` is that plan, for a comparison.
+  before any lane is decode-ready. A prompt read at the chunk leaves it lent, as does an image the chunk's scratch
+  holds; a larger one takes it as a wide span does, so a vision load's largest image is the solo width's.
+- **Never the fixed part.** The fixed part is the one the cache keeps without the loan, expert for expert, and
+  under `vram.expert_lru_bytes` writing's LRU is the bytes asked. ADR 0107's rules hold: no fixed expert is lent
+  or evicted, and a prefill moves no extent.
+- **The decode minimum while anything writes.** With the loan out a class keeps its fixed experts and its widest
+  decode step's selection, not always its lookahead, taking slots from the classes with the most spare bytes where
+  short; lent, the loan gives every class back that step. Only a prefill runs with the loan out, so the cache is
+  never below its floor (ADR 0045) while anything writes. Where giving the loan back fails, writing runs on the
+  cache less the loan: a decode step finds its selection's room, its lookahead may find none, so it is slower,
+  never refused.
+- **Every output bit stays.** A solo read runs the kernels at the width a scratch planned at load ran.
+  `IGNIS_SOLO_LOAN=0` is that plan, for a comparison.
 - **Where it runs.** A load whose experts stream, which lends its ring, and whose solo width is wider than its
-  chunk. The plan decides it once; a load that cannot run it is refused, never run on a plan sized for it.
+  chunk. The plan decides it once; a load that cannot run it is refused, never run on a plan sized for it, as is a
+  loan the cache does not hold as above (`SoloLoanUnheld`): `auto` takes a narrower width.
 
 ## Considered Options
 
-- **The KV pool's free pages first**, as #356's loan to the speech model plans (ADR 0067): a page's bytes are cut
-  over every attention layer's planes and the indexer's keys, in pieces of tens of MB against the scratch's
-  hundreds. It needs the scratch cut to those pieces, or the pool mapped a second time into one range; left to the
-  owner.
+- **The KV pool's free pages first** (ADR 0067): a page's bytes are cut over every attention plane, in pieces
+  of tens of MB against the scratch's hundreds; left to the owner.
 - **The scratch planned at load**: writing pays for a read it is not doing.
-- **Lent with the ring as one**: every prefill and encode would hand the loan back too, and a prompt read at the
-  chunk while lanes write would run on the cache less the loan.
+- **Lent with the ring as one**: every prefill and encode would hand the loan back, and a prompt read while lanes
+  write would run on the cache less the loan.
+- **Every class's whole decode step while the loan is out**: the fixed part shrinks, for writing too (#1016).
 
 ## Consequences
 
@@ -41,9 +45,6 @@ taken for the **solo read** alone:
   the ring.
 - Each wide span pays the loan's hand-back (the coldest experts of its slots evicted, the rest copied on the card)
   and its lend after it; between the spans of one read nothing fills its slots.
-- Qwen4-35B-A3B's `auto` solo width widens only on a plan that keeps the loan (#935), within the bound
-  `model.prefill_chunk_solo_wait` sets on a request's wait during a solo read; a served measurement decides that
-  bound's default, and the served measurement of #926 holds the default the field carries: a short request's wait 
-  stays inside it, at no loss in KLD past #866's rule 
-  ([finding](../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md)). `rtx-16gb` names its own bound, from
-  #946's measurement, until #946 makes the width adapt.
+- Qwen4-35B-A3B's `auto` solo width widens only on a plan that keeps the loan (#935), each span adapting below it
+  within `model.prefill_solo_wait_ms` (#946): a short request's wait stays inside that bound, at no loss in KLD
+  past #866's rule ([finding](../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md)).

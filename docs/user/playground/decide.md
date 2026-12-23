@@ -73,6 +73,63 @@ The order of a choice's options is part of the prompt, and kept as written.
 **JSON** switches the bench to the request body itself, for anything the
 builder does not cover; it is exactly what **Decide** sends.
 
+## When the evidence does not settle it, and a reasoning first
+
+From 0.12.2. A row between the evidence and the questions sets what the
+request asks of every question:
+
+- **Undetermined**: the
+  [undetermined option](../api/decide.md#when-the-evidence-does-not-settle-the-question),
+  one more answer standing for "the evidence does not settle this".
+  **server default** sends no field, and the server's `decide.undetermined`
+  applies: `hidden` unless it is configured otherwise. **hidden**, **answer**
+  and **off** send `"undetermined"` with that value; the sentence under the
+  row says what the one chosen does.
+- **Reasoning**: a
+  [reasoned decision](../api/decide.md#reasoning-before-the-answer). Each
+  question writes a reasoning first, at that effort, and its answer is then
+  read as an unreasoned one is, never parsed from the text. **none** sends no
+  field; the other efforts are the loaded model's own, the ones the chat's
+  settings offer, sent as `"reasoning_effort"`.
+- **Show the reasoning**, there once a question reasons: sends
+  `"include_reasoning": true`, and each reasoned answer comes back with its
+  reasoning's text.
+
+Under a card's **Answer name**, **More** holds the same two choices for that
+question alone, and wins over the row: its first choice, **request's (…)**,
+names what the question takes from the request and sends no field, and a
+question's own **none** reads it with no reasoning whatever the request asks.
+More is open on a question that has a choice of its own. A `locate` keeps its
+own not-found, so it is offered the reasoning alone. A `point` or `box` asked
+of the heads by name reads no "no value": the request's setting passes it by,
+so More names **off (heads)** and offers **off** alone, the one the server
+takes there. A `point` with no method follows the load, the heads where it has
+a calibrated pointing head, which nothing the Playground reads says: More
+keeps every value and says so, and on such a load the server refuses its own
+`hidden` or `answer`, naming why, while the request's passes it by.
+
+![The request's row set to a reasoning at low with its text shown, and each answer with the undetermined share under it](../images/playground/decide-request.png)
+
+The answers show what came back:
+
+- **The undetermined share**, when the answer carries one: a hatched bar under
+  a rule, below the options' bars and on the same scale from 0 to 1. Beside a
+  `noul`, a `choice` or a `score` the probabilities are shares of the whole,
+  so the options' own add to less than 1 and to 1 with it; a score's value
+  reads its levels alone. Beside a `number`, `scalar`, `point` or `box` it is
+  the share the first step gave "no value", the digits keeping theirs. An
+  answer asked under `off` carries none and shows none.
+- **An answer with no value**, under `answer`: a choice the option won reads
+  **undetermined (no option chosen)**, its confidence the option's share, and
+  a `number`, `scalar`, `point` or `box` that drew "no value" reads
+  **no value**, both in grey where a winner is in orange: an answer, not an
+  error.
+- **A reasoned answer** carries **reasoned · low** (its effort) beside its
+  type and, when **Show the reasoning** was ticked, a closed **Reasoning**
+  holding the text. The cost under the answers names the **reasoning
+  tokens**, which are among the generated ones; the response counts them for
+  the whole request, not per question.
+
 ## Dictating a question or the evidence
 
 Each prose field has a mic of its own: a question's card on its top row
@@ -103,18 +160,20 @@ Answers come back in the request's order:
 - a **number** or **scalar** shows the value with its spread and a **digit trace**: the probability of each digit the model wrote; a negative **scalar** also shows how sure the model was of its sign;
 - a **point** or **box** is drawn on the picture with its uncertainty, beside a table in pixels;
 - a **locate** shows the line it picked, the lines around it, how the candidates ranked, and a strip of the whole text with the pick marked;
-- an answer with no value says so in words: "no option chosen" for a **choice** the undetermined option won, "no value" for a **number**, **scalar**, **point** or **box** that drew "no value", both under `"undetermined": "answer"` ([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)).
+- the undetermined share, an answer with no value and a reasoned answer read as [above](#when-the-evidence-does-not-settle-it-and-a-reasoning-first).
 
 ![A point and a box on an image](../images/playground/decide-image.png)
 
 ![A locate over a log: the line it picked and how the candidates ranked](../images/playground/decide-log.png)
 
 Under them: the prompt tokens, the tokens generated (zero when every answer
-is a readout), the time the browser measured, and the model. **Response body**
+is a readout and nothing reasoned), the reasoning tokens when a question
+reasoned, the time the browser measured, and the model. **Response body**
 opens the raw JSON. These probabilities are shared among the answers the
 prompt offered; under the server's default one of those stands for "the
 evidence does not settle this", and its share, the response's `undetermined`,
-is not among them, so they may add to less than 1
+is the hatched bar under an answer, so the options' own may add to less
+than 1
 ([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)).
 How much of the model's own distribution the offered answers held, the
 **answer mass**, is in the [Monitor](monitor.md) and the metric

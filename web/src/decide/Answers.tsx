@@ -6,13 +6,14 @@ import {
   type Compression,
   DEFAULT_CEILING,
   type Draft,
+  effortOf,
   evidenceImage,
   type LocateMethod,
   locateTarget,
   type Question,
   type ResolvedKind,
 } from "./model.ts";
-import { type Answer, AXES, levelOrder, type Run } from "./request.ts";
+import { type Answer, type Answered, AXES, levelOrder, type Run } from "./request.ts";
 import { Strip } from "./Strip.tsx";
 
 // What came back (GitHub #247), read in the order the request declared.
@@ -23,7 +24,6 @@ import { Strip } from "./Strip.tsx";
 // panel walks the sent draft instead and parses a level key as a number.
 
 export function Answers({ draft, run }: { draft: Draft; run: Run }) {
-  const anyGenerated = run.response.usage.output_tokens > 0;
   return (
     <div className="flex min-w-0 flex-col gap-5">
       <ol className="flex flex-col">
@@ -36,7 +36,7 @@ export function Answers({ draft, run }: { draft: Draft; run: Run }) {
       {/* The receipt, under what it paid for: what the request cost, what the
           answers cannot say, and the bytes they came back as. */}
       <footer className="flex flex-col gap-3 border-t border-line pt-4">
-        <Cost run={run} anyGenerated={anyGenerated} located={draft.questions.some((q) => q.kind === "locate")} />
+        <Cost run={run} located={draft.questions.some((q) => q.kind === "locate")} />
         <AnswerMassNote />
         <Raw run={run} />
       </footer>
@@ -44,9 +44,19 @@ export function Answers({ draft, run }: { draft: Draft; run: Run }) {
   );
 }
 
-/** The wire cost, and what it says about which primitives were asked. */
-function Cost({ run, anyGenerated, located }: { run: Run; anyGenerated: boolean; located: boolean }) {
+/**
+ * The wire cost, and what it says about which primitives were asked.
+ *
+ * A reasoned decision's tokens (GitHub #1002) are among the generated ones,
+ * and named apart beside them: the response counts them for the whole
+ * request, never per question, so they are a figure of the receipt and not
+ * of an answer.
+ */
+function Cost({ run, located }: { run: Run; located: boolean }) {
   const { input_tokens, output_tokens } = run.response.usage;
+  const reasoned = run.response.usage.output_tokens_details?.reasoning_tokens ?? 0;
+  // What the constrained decodes wrote, the rest of the generated tokens.
+  const drawn = output_tokens - reasoned;
   return (
     <div>
       <p className="flex flex-wrap items-baseline gap-x-4 gap-y-1 font-display text-[13px] tabular-nums text-ash">
@@ -56,15 +66,24 @@ function Cost({ run, anyGenerated, located }: { run: Run; anyGenerated: boolean;
         <span>
           <span className="text-ink">{output_tokens.toLocaleString()}</span> generated
         </span>
+        {reasoned > 0 && (
+          <span>
+            <span className="text-ink">{reasoned.toLocaleString()}</span> reasoning tokens
+          </span>
+        )}
         <span>
           <span className="text-ink">{Math.round(run.elapsedMs)}</span> ms
         </span>
         <span className="text-ash/80">{run.response.model}</span>
       </p>
       <p className="mt-1.5 text-[12px] leading-snug text-ash">
-        {anyGenerated
-          ? "A number, and a point or a box answered by the digit chain, generate a digit per step, and a scalar generates until its number is complete, so those tokens are real. The readouts beside them generated none, and neither did a point or a box read off the calibrated heads, or a locate."
-          : "Nothing was generated: out of a single prefill of the evidence, every answer was read from the logits of one position — or, for a point or a box off the calibrated heads, from their attention, and for a locate from the heads' attention and then a labelled choice's logits."}
+        {output_tokens === 0 &&
+          "Nothing was generated: out of a single prefill of the evidence, every answer was read from the logits of one position — or, for a point or a box off the calibrated heads, from their attention, and for a locate from the heads' attention and then a labelled choice's logits."}
+        {drawn > 0 &&
+          "A number, and a point or a box answered by the digit chain, generate a digit per step, and a scalar generates until its number is complete, so those tokens are real. The readouts beside them generated none, and neither did a point or a box read off the calibrated heads, or a locate."}
+        {drawn > 0 && reasoned > 0 && " "}
+        {reasoned > 0 &&
+          "A reasoned question wrote a reasoning first, as a chat does, and its answer was then read as an unreasoned one is: the reasoning tokens are among the generated."}
         {/* A locate's baselines and steps are real prefill the caller pays
             for, and inputs the figure above holds that no question asked. */}
         {located &&
@@ -80,11 +99,16 @@ const METHOD_TITLE: Record<"head" | "chain", string> = {
   chain: "Written one digit at a time under a constrained decode — one decode round per digit",
 };
 
-function AnswerPanel({ question, answer, draft }: { question: Question; answer: Answer | undefined; draft: Draft }) {
+function AnswerPanel({ question, answer, draft }: { question: Question; answer: Answered | undefined; draft: Draft }) {
   // What was asked is the heading. The name is how the answer is *keyed*,
   // which matters to the caller writing code against it and not to the reader
   // looking at the answer, so it sits beside the primitive as a label.
   const asked = asText(question.instructions).trim();
+  // A reasoned decision (GitHub #1002) is the sent request's fact: the answer
+  // reads the same with or without one, and says nothing of it unless its
+  // text was asked for.
+  const answered = answer !== undefined && answer.type !== "error";
+  const effort = answered ? effortOf(draft, question) : null;
   return (
     <section>
       <header className="flex items-baseline justify-between gap-3">
@@ -102,6 +126,14 @@ function AnswerPanel({ question, answer, draft }: { question: Question; answer: 
               {answer.method}
             </span>
           )}
+          {effort && (
+            <span
+              className="cut bg-surface px-2 py-0.5 [--cut-size:5px]"
+              title={`Reasoned at ${effort} before its answer was read, which was then read as an unreasoned one is. The request's reasoning tokens are in the cost below.`}
+            >
+              {`reasoned · ${effort}`}
+            </span>
+          )}
         </span>
       </header>
       <div className="mt-3">
@@ -113,6 +145,16 @@ function AnswerPanel({ question, answer, draft }: { question: Question; answer: 
           <Body question={question} answer={answer} draft={draft} />
         )}
       </div>
+      {/* The reasoning's text, when the request asked for it: closed, the way
+          the chat shows one, because the answer above is what was decided. */}
+      {answered && answer.reasoning_content !== undefined && (
+        <details className="reasoning mt-3">
+          <summary className="cursor-pointer select-none font-display text-[13px] font-medium text-ash hover:text-ink">Reasoning</summary>
+          <pre className="mt-2 max-h-80 overflow-y-auto border-l-2 border-line pl-3 whitespace-pre-wrap break-words font-sans text-[13px] leading-normal text-ash">
+            {answer.reasoning_content}
+          </pre>
+        </details>
+      )}
     </section>
   );
 }
@@ -126,17 +168,69 @@ function Body({ question, answer, draft }: { question: Question; answer: Answer;
     case "score":
       return <ScoreBody question={question} answer={answer} />;
     case "number":
-      return <NumberBody answer={answer} />;
+      return (
+        <Drawn share={answer.undetermined}>
+          <NumberBody answer={answer} />
+        </Drawn>
+      );
     case "scalar":
-      return <ScalarBody question={question} answer={answer} />;
+      return (
+        <Drawn share={answer.undetermined}>
+          <ScalarBody question={question} answer={answer} />
+        </Drawn>
+      );
     case "point":
     case "box":
-      return <SpatialBody answer={answer} draft={draft} />;
+      return (
+        <Drawn share={answer.undetermined}>
+          <SpatialBody answer={answer} draft={draft} />
+        </Drawn>
+      );
     case "locate":
       return <LocateBody question={question} answer={answer} draft={draft} />;
     default:
       return null;
   }
+}
+
+/**
+ * The undetermined option's share (GitHub #998, #1001), under a rule below
+ * what it stands beside and on the same 0–1 scale as the options' bars:
+ * hatched in the ash, because it is no option's. `note` says what it is a
+ * share of, which is not one thing: beside a readout the probabilities are
+ * shares of the whole and add to 1 with it; beside a constrained decode it is
+ * what the first step gave `null`, the digits keeping theirs among
+ * themselves.
+ */
+function UndeterminedShare({ value, note, detail }: { value: number; note: string; detail: string }) {
+  return (
+    <div className="mt-2 border-t border-line pt-1">
+      <ul>
+        <DistributionRow label="undetermined" detail={detail} value={value} winner={false} hatched />
+      </ul>
+      <p className="text-[12px] leading-snug text-ash">{note}</p>
+    </div>
+  );
+}
+
+/** What a readout's share means, said once for the three of them. */
+const READOUT_SHARE =
+  "The undetermined option's share: “the evidence does not settle this”. The probabilities above are shares of the whole, so with this one they add to 1. A reading of the model, not a calibrated probability.";
+
+/** A constrained decode's answer, and under it its share where the answer carries one: none under `off`. */
+function Drawn({ share, children }: { share: number | undefined; children: ReactNode }) {
+  return (
+    <>
+      {children}
+      {share !== undefined && (
+        <UndeterminedShare
+          value={share}
+          note="the first step's share, beside the digits"
+          detail="The share the first step gave null: the evidence does not give the value. Under hidden the value is drawn from the digits all the same, and they keep their probabilities among themselves; under answer null may be drawn."
+        />
+      )}
+    </>
+  );
 }
 
 /**
@@ -158,13 +252,20 @@ function NoulBody({ question, answer }: { question: Question; answer: Extract<An
     <div>
       <NoulMark value={answer.noul >= pNo ? 1 : 0} yes={yes} no={no} />
       <Confidence value={Math.max(answer.noul, pNo)} note={`p(yes) = ${answer.noul.toFixed(3)}`} />
+      {answer.undetermined !== undefined && (
+        <UndeterminedShare value={answer.undetermined} note="shares of the whole: yes, no and this add to 1" detail={READOUT_SHARE} />
+      )}
     </div>
   );
 }
 
-/** A choice the undetermined option won, or a constrained decode that drew "no value": said in words. */
-function NoValue({ text }: { text: string }) {
-  return <p className="text-[13px] text-ash">{text}</p>;
+/**
+ * A choice the undetermined option won, or a constrained decode that drew "no
+ * value" (GitHub #998, #1001): the answer, in the headline's place and size,
+ * in the ash — a reading of the evidence, neither a winner nor a fault.
+ */
+function NoValue({ children }: { children: ReactNode }) {
+  return <p className="font-display text-[28px] font-semibold leading-none text-ash">{children}</p>;
 }
 
 function ChoiceBody({ question, answer }: { question: Question; answer: Extract<Answer, { type: "choice" }> }) {
@@ -174,7 +275,9 @@ function ChoiceBody({ question, answer }: { question: Question; answer: Extract<
   return (
     <div>
       {answer.choice === null ? (
-        <NoValue text="no option chosen" />
+        <NoValue>
+          undetermined <span className="text-[15px] font-medium">(no option chosen)</span>
+        </NoValue>
       ) : (
         <p className="font-display text-[28px] font-semibold leading-none text-ember">{answer.choice}</p>
       )}
@@ -189,11 +292,22 @@ function ChoiceBody({ question, answer }: { question: Question; answer: Extract<
           />
         ))}
       </ol>
-      <Confidence
-        value={answer.confidence}
-        note="the winner's own share"
-        detail="A choice's confidence is the chosen option's own probability, nothing more."
-      />
+      {answer.undetermined !== undefined && (
+        <UndeterminedShare value={answer.undetermined} note="shares of the whole: the options above and this add to 1" detail={READOUT_SHARE} />
+      )}
+      {answer.choice === null ? (
+        <Confidence
+          value={answer.confidence}
+          note="the undetermined option's share"
+          detail="The undetermined option won, under answer: the confidence is its own share of the whole, and no option was chosen."
+        />
+      ) : (
+        <Confidence
+          value={answer.confidence}
+          note="the winner's own share"
+          detail="A choice's confidence is the chosen option's own probability, nothing more."
+        />
+      )}
     </div>
   );
 }
@@ -210,6 +324,13 @@ function ScoreBody({ question, answer }: { question: Question; answer: Extract<A
   return (
     <div>
       <ScoreMark score={answer.score} levels={levels} probabilities={levels.map((l) => l.probability)} />
+      {answer.undetermined !== undefined && (
+        <UndeterminedShare
+          value={answer.undetermined}
+          note="shares of the whole: the levels and this add to 1, and the score reads the levels alone"
+          detail={READOUT_SHARE}
+        />
+      )}
       <Confidence
         value={answer.confidence}
         note="how tightly the levels cluster"
@@ -224,7 +345,7 @@ function ScoreBody({ question, answer }: { question: Question; answer: Extract<A
 }
 
 function NumberBody({ answer }: { answer: Extract<Answer, { type: "number" }> }) {
-  if (answer.number === null) return <NoValue text="no value" />;
+  if (answer.number === null) return <NoValue>no value</NoValue>;
   return (
     <div>
       <p className="font-display text-[34px] font-semibold leading-none tabular-nums text-ember">
@@ -255,7 +376,7 @@ function NumberBody({ answer }: { answer: Extract<Answer, { type: "number" }> })
  * unless the field it did *not* have to fill is named beside it.
  */
 function ScalarBody({ question, answer }: { question: Question; answer: Extract<Answer, { type: "scalar" }> }) {
-  if (answer.value === null || answer.text === undefined) return <NoValue text="no value" />;
+  if (answer.value === null || answer.text === undefined) return <NoValue>no value</NoValue>;
   // What the run spent, read off the spelling: one token per character, plus
   // the brace that closed the object. The response bills the whole request in
   // one figure and never per question, so this is derived rather than
@@ -351,7 +472,7 @@ function headNote(kind: "point" | "box", extent: boolean): string {
  */
 function SpatialBody({ answer, draft }: { answer: Extract<Answer, { type: "point" | "box" }>; draft: Draft }) {
   const pixels = answer.pixels;
-  if (pixels === null) return <NoValue text="no value" />;
+  if (pixels === null) return <NoValue>no value</NoValue>;
   const uncertainty = answer.uncertainty ?? {};
   const normalized = answer.normalized ?? {};
   const image = evidenceImage(draft.evidence);
@@ -836,7 +957,8 @@ function Failed({ code, message }: { code: string; message: string }) {
  * The probabilities are shared out among the answers the prompt offered: the
  * declared options, and under the server's default (GitHub #998) one more
  * standing for "the evidence does not settle this", whose share the response
- * carries as `undetermined` and these leave out. Nothing in the body can say
+ * carries as `undetermined`, drawn hatched under its answer (GitHub #1013).
+ * Nothing in the body can say
  * how much of the model's own distribution the offered answers held. That
  * figure is the endpoint's single silent failure, and it is a histogram on
  * the metrics listener instead.
@@ -845,7 +967,8 @@ function AnswerMassNote() {
   return (
     <p className="text-[12px] leading-snug text-ash">
       These probabilities are shared out among the answers the prompt offered. Under the server's default one of those stands for
-      "the evidence does not settle this", and its share is not among them, so they may add to less than 1. How much of the
+      "the evidence does not settle this": its share is the hatched bar under an answer, so the options' own may add to less
+      than 1. How much of the
       model's own distribution the offered answers actually held — the answer mass — is not in the response; the Monitor charts
       it.
     </p>

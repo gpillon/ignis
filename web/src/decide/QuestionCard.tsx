@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { ReasoningEffort } from "../api/request.ts";
 import { DictationMic, DictationStrip, HintText, toneClass } from "../speech/Dictation.tsx";
 import { dictationHint } from "../speech/dictation.ts";
 import { type Dictation, dictationKeys, useDictationState } from "../speech/useDictation.ts";
@@ -6,7 +7,7 @@ import { caption, field, fieldLook } from "../ui/classes.ts";
 import { IconClose, IconPlus, IconTrash } from "../ui/icons.tsx";
 import { asText, jsonString, writeOrdered } from "./json.ts";
 import {
-  chooseRoute,
+  chooseField,
   COMPRESSION_BLURB,
   COMPRESSIONS,
   DEFAULT_COMPRESSION,
@@ -36,6 +37,16 @@ import {
   type Primitive,
   type Question,
   questionProse,
+  DEFAULT_UNDETERMINED,
+  headsAnswer,
+  offeredEfforts,
+  offeredUndetermined,
+  REASONING_BLURB,
+  takesUndetermined,
+  UNDETERMINED_BLURB,
+  UNDETERMINED_HEADS,
+  UNDETERMINED_POINT_NOTE,
+  type Undetermined,
 } from "./model.ts";
 
 // One question in the builder (GitHub #247).
@@ -54,6 +65,8 @@ export function QuestionCard({
   faults,
   first,
   last,
+  inherited,
+  efforts,
   onChange,
   onRemove,
   onMove,
@@ -63,6 +76,10 @@ export function QuestionCard({
   /** What the question is asked over: a `locate` shows the segments its target cuts into. */
   evidence: Evidence;
   faults: Fault[];
+  /** What the request asks of every question, which this one takes unless it has its own (GitHub #998, #1002). */
+  inherited?: Inherited;
+  /** The loaded model's reasoning efforts, where it names them. */
+  efforts?: ReasoningEffort[];
   first: boolean;
   last: boolean;
   onChange: (next: Question) => void;
@@ -262,6 +279,8 @@ export function QuestionCard({
           className={`${fieldLook} min-w-0 flex-1 py-1 font-mono text-[12px]`}
         />
       </label>
+
+      <OwnSettings question={question} inherited={inherited ?? {}} efforts={efforts} onChange={onChange} />
 
       {bad && (
         <ul className="mt-2 flex flex-col gap-1">
@@ -491,47 +510,111 @@ function LocateRoute({ question, evidence, onChange }: { question: Question; evi
   const records = cut?.ok === true && cut.target.records;
   return (
     <>
-      <RouteField
+      <SelectField
         label="Text kind"
         aria="The kind of text this locate reads"
         name={`${question.uid}-kind`}
         value={question.textKind}
         empty="auto"
         values={NAMED_KINDS}
-        onChange={(textKind) => onChange(chooseRoute(question, "textKind", textKind))}
+        onChange={(textKind) => onChange(chooseField(question, "textKind", textKind))}
       >
         {question.textKind === null
           ? `${LOCATE_KIND_BLURB.auto}${records ? " This target is an array of JSON objects: auto reads it as records." : ""}`
           : LOCATE_KIND_BLURB[question.textKind]}
-      </RouteField>
-      <RouteField
+      </SelectField>
+      <SelectField
         label="Answered by"
         aria="How this locate is answered"
         name={`${question.uid}-method`}
         value={question.locateMethod}
         empty="shortlist"
         values={NAMED_METHODS}
-        onChange={(locateMethod) => onChange(chooseRoute(question, "locateMethod", locateMethod))}
+        onChange={(locateMethod) => onChange(chooseField(question, "locateMethod", locateMethod))}
       >
         {LOCATE_METHOD_BLURB[question.locateMethod ?? "shortlist"]}
-      </RouteField>
-      <RouteField
+      </SelectField>
+      <SelectField
         label="Compression"
         aria="What this locate's text is read as"
         name={`${question.uid}-compression`}
         value={question.compression}
         empty={DEFAULT_COMPRESSION.label}
         values={COMPRESSIONS}
-        onChange={(compression) => onChange(chooseRoute(question, "compression", compression))}
+        onChange={(compression) => onChange(chooseField(question, "compression", compression))}
       >
         {question.compression === null ? DEFAULT_COMPRESSION.blurb : COMPRESSION_BLURB[question.compression]}
-      </RouteField>
+      </SelectField>
     </>
   );
 }
 
-/** One selector of a locate's route: the empty choice first, then the values it can name. */
-function RouteField<T extends string>({
+/** The request's own fields, as a question that names none of its own takes them. */
+type Inherited = { undetermined?: Undetermined; reasoningEffort?: ReasoningEffort };
+
+/**
+ * The question's own undetermined option and effort (GitHub #998, #1002),
+ * each winning over the request's, under a More: most questions take the
+ * request's. Each empty choice names what the request gives it, and is sent
+ * as no field. A `locate` keeps its own not-found, so it is offered the
+ * effort alone; a `point` or a `box` the heads answer reads no "no value",
+ * so it is offered `off` alone, which is what applies to it. A `point` with
+ * no method follows the load, which nothing the tab reads describes: it keeps
+ * every value, and says where the server refuses them.
+ *
+ * Open on a question that has one of its own, read once when the card
+ * mounts: a disclosure that closed as the reader chose the request's again
+ * would be the control moving under their hand.
+ */
+function OwnSettings({
+  question,
+  inherited,
+  efforts,
+  onChange,
+}: {
+  question: Question;
+  inherited: Inherited;
+  efforts?: ReasoningEffort[];
+  onChange: (next: Question) => void;
+}) {
+  const [open] = useState(question.undetermined !== undefined || question.reasoningEffort !== undefined);
+  const effort = question.reasoningEffort;
+  const heads = headsAnswer(question);
+  return (
+    <details className="mt-2" open={open}>
+      <summary className="cursor-pointer select-none font-display text-[12px] text-ember hover:underline">More</summary>
+      {takesUndetermined(question.kind) && (
+        <SelectField
+          label="Undetermined"
+          aria="This question's undetermined option"
+          name={`${question.uid}-undetermined`}
+          value={question.undetermined ?? null}
+          empty={heads ? UNDETERMINED_HEADS.label : `request's (${inherited.undetermined ?? DEFAULT_UNDETERMINED.label})`}
+          values={offeredUndetermined(question)}
+          onChange={(undetermined) => onChange(chooseField(question, "undetermined", undetermined ?? undefined))}
+        >
+          {heads
+            ? UNDETERMINED_HEADS.blurb
+            : `${question.undetermined ? UNDETERMINED_BLURB[question.undetermined] : "The request's, which every question takes unless it has its own."}${heads === null ? ` ${UNDETERMINED_POINT_NOTE}` : ""}`}
+        </SelectField>
+      )}
+      <SelectField
+        label="Reasoning"
+        aria="The effort this question reasons at"
+        name={`${question.uid}-reasoning`}
+        value={effort ?? null}
+        empty={`request's (${inherited.reasoningEffort ?? "none"})`}
+        values={["none", ...offeredEfforts(efforts, effort)]}
+        onChange={(chosen) => onChange(chooseField(question, "reasoningEffort", chosen ?? undefined))}
+      >
+        {effort === undefined ? "The request's." : effort === "none" ? "Read with no reasoning, whatever the request asks." : REASONING_BLURB}
+      </SelectField>
+    </details>
+  );
+}
+
+/** One selector of a question's chosen field: the empty choice first, then the values it can name. */
+function SelectField<T extends string>({
   label,
   aria,
   name,

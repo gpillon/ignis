@@ -825,6 +825,11 @@
   .bar-end {
     clip-path: polygon(0 0, calc(100% - 3px) 0, 100% 3px, 100% 100%, 0 100%);
   }
+  /* The undetermined option's share (GitHub #1013): no option's, so hatched
+     in the ash on the options' own scale rather than filled in the ember. */
+  .bar-hatch {
+    background: repeating-linear-gradient(135deg, var(--ash) 0 1.5px, transparent 1.5px 4px);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -215,6 +215,22 @@ Qwen4-35B-A3B's NVFP4 file has the family's floor, the trellis
 file's, in the same bytes of cache
 ([the VRAM plan](concepts/vram-plan.md)).
 
+### A named solo width is refused because the expert cache does not hold its loan
+
+From 0.12.2, a Qwen4-35B-A3B start at a `--model-prefill-chunk-solo` wider
+than the prefill chunk, with part of the experts in RAM, is refused with
+`the expert cache does not hold the solo read's …-byte loan beside its
+…-byte fixed part, each class keeping its widest decode step's selection
+with the loan out and the whole step with it lent`. The scratch that width
+adds is lent from the expert cache's LRU, never its fixed part
+([the solo read's loan](configuration/vram-and-kv-pool.md#the-solo-reads-loan)),
+and a small `--vram-expert-lru-bytes`, or a cache left little memory, keeps
+too few LRU slots beside the fixed experts for it. 0.12.1 started such a load
+with fewer fixed experts, for writing too. Name a narrower solo width, or
+leave it `auto`, which takes the widest one whose loan the cache holds; or
+give the LRU more bytes, or the cache more memory with the knobs of the
+entry above ([ADR 0113](../adr/0113-a-solo-read-borrows-the-scratch-its-width-adds-from-the-expert-caches-lru-and-gives-it-back.md)).
+
 ### `the routed experts are in the expert format nvfp4, whose kernels run on a card of the Blackwell generation (…) only: … is of the … generation`
 
 A Qwen4-35B-A3B file whose routed experts are NVFP4,

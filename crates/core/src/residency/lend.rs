@@ -13,7 +13,7 @@
 //! the VRAM plan changes size.
 
 use super::class::{ExpertCatalog, KClass};
-use super::plan::{plan_expert_cache, ExpertCacheRequest, ExpertCachePlanError};
+use super::plan::{expected_hit_rate, plan_expert_cache, ClassPool, ExpertCachePlan, ExpertCacheRequest, ExpertCachePlanError};
 use super::policy::Lend;
 
 /// The decode rounds with no prefill a load waits before it lends by
@@ -55,15 +55,88 @@ pub fn lend_slots(request: &ExpertCacheRequest<'_>, lent_bytes: u64) -> Result<L
 /// `larger` less `now`, per class, trimmed to `bytes`.
 fn fit_slots(catalog: &ExpertCatalog, now: [u32; KClass::COUNT], larger: [u32; KClass::COUNT], bytes: u64) -> Lend {
     let mut lend = Lend { slots: std::array::from_fn(|c| larger[c].saturating_sub(now[c])) };
-    let slot = |c: usize| catalog.slot_bytes_at(c);
     while lend.bytes(catalog) > bytes {
-        let most = (0..KClass::COUNT)
-            .filter(|&c| lend.slots[c] > 0)
-            .max_by_key(|&c| (u64::from(lend.slots[c]) * slot(c), std::cmp::Reverse(c)))
-            .expect("some class lends bytes");
+        let most = most_bytes(catalog, |c| lend.slots[c]).expect("some class lends bytes");
         lend.slots[most] -= 1;
     }
     lend
+}
+
+/// The class whose `slots(c)` slots weigh the most bytes over `catalog`, of
+/// those with any; ties to the lower class.
+fn most_bytes(catalog: &ExpertCatalog, slots: impl Fn(usize) -> u32) -> Option<usize> {
+    (0..KClass::COUNT)
+        .filter(|&c| slots(c) > 0)
+        .max_by_key(|&c| (u64::from(slots(c)) * catalog.slot_bytes_at(c), std::cmp::Reverse(c)))
+}
+
+/// GitHub #1016 (ADR 0113): a load's own pools on the solo read's loan, and
+/// the LRU slots per class the loan is lent as. `request` asks for the cache
+/// less the loan's `lent_bytes`, every class first given its widest decode
+/// step's slots (its `min_slots`); `whole` is the split of the cache with the
+/// loan, and `pinned` the fixed part it holds per class, which the own pools
+/// keep expert for expert.
+///
+/// The own pools are `request`'s split, each class holding beside its fixed
+/// experts `selection` LRU slots (that step's selection, its lookahead aside)
+/// or every projection it has outside them: a class short of that takes the
+/// slots, one at a time, from the class with the most bytes above it. Their
+/// expected hit rate is their own, and they are short of their cache by less
+/// than two slots. With the loan out only a prefill runs, which stages what
+/// finds no free slot, and a decode step after the loan's lend failed finds
+/// its selection's room ([`ResidencyModel::step`](super::ResidencyModel::step)
+/// refuses one that does not).
+///
+/// The loan is lent as the slots that give each class back its pool of
+/// `whole`, in no more than `lent_bytes`. Where they take more, a slot of the
+/// class lending the most bytes goes: dropped where the class still writes
+/// with its step's slots, else moved into the own pools where their bytes
+/// hold it. `None` where the loan is not held: the cache less the loan cannot
+/// hold the fixed part with each class's selection beside it, or the loan's
+/// slots cannot give every class back its step.
+pub fn solo_loan_pools(
+    request: &ExpertCacheRequest<'_>,
+    lent_bytes: u64,
+    whole: [u32; KClass::COUNT],
+    pinned: [u32; KClass::COUNT],
+    selection: u32,
+) -> Result<Option<(ExpertCachePlan, Lend)>, ExpertCachePlanError> {
+    let smaller = plan_expert_cache(request)?;
+    let catalog = request.catalog;
+    let (slot, counts) = (|c: usize| catalog.slot_bytes_at(c), catalog.class_counts());
+    // The slots a class holds for its pins and `lru` LRU slots, or every projection it has outside the pins.
+    let holding = |c: usize, lru: u32| pinned[c] + (counts[c] - u64::from(pinned[c])).min(u64::from(lru)) as u32;
+    let (read, step) = (|c: usize| holding(c, selection), |c: usize| holding(c, request.min_slots));
+    let mut own = smaller.capacity();
+    let mut pooled = smaller.pooled_bytes();
+    for c in 0..KClass::COUNT {
+        if own[c] < read(c) {
+            pooled += u64::from(read(c) - own[c]) * slot(c);
+            own[c] = read(c);
+        }
+    }
+    while pooled > smaller.pooled_bytes() {
+        let Some(donor) = most_bytes(catalog, |c| own[c] - read(c)) else { return Ok(None) };
+        own[donor] -= 1;
+        pooled -= slot(donor);
+    }
+    let mut lend = Lend { slots: std::array::from_fn(|c| whole[c].saturating_sub(own[c])) };
+    while lend.bytes(catalog) > lent_bytes {
+        let room = smaller.cache_bytes - pooled;
+        if let Some(c) = most_bytes(catalog, |c| if own[c] + lend.slots[c] > step(c) { lend.slots[c] } else { 0 }) {
+            lend.slots[c] -= 1;
+        } else if let Some(c) = most_bytes(catalog, |c| if slot(c) <= room { lend.slots[c] } else { 0 }) {
+            lend.slots[c] -= 1;
+            own[c] += 1;
+            pooled += slot(c);
+        } else {
+            return Ok(None);
+        }
+    }
+    let slots: [u64; KClass::COUNT] = std::array::from_fn(|c| u64::from(own[c]));
+    let pools = std::array::from_fn(|c| ClassPool { slots: own[c], bytes: slots[c] * slot(c) });
+    let expected_hit_rate = expected_hit_rate(catalog, request.traffic, &slots);
+    Ok(Some((ExpertCachePlan { pools, expected_hit_rate, ..smaller }, lend)))
 }
 
 /// When a load lends and hands back: it lends before a decode round once
@@ -205,5 +278,51 @@ mod tests {
         // 5000: then class 0 (3000), then a three-way tie at 2000, to the lowest class.
         assert_eq!(fit_slots(&catalog, now, larger, 5000).slots, [1, 0, 0, 1, 4, 0, 0, 0]);
         assert!(fit_slots(&catalog, now, larger, 0).is_empty());
+    }
+
+    /// GitHub #1016 (ADR 0113): the loan's slots never leave a class writing
+    /// below its widest decode step. Two classes of 64 projections, 1,500 and
+    /// 750 bytes a slot, each with 10 fixed experts, a decode step of 4 slots
+    /// and a selection of 2: the cache with the loan, 31,500 bytes, gives
+    /// each class 14 slots, its fixed experts and that step exactly, and the
+    /// own pools keep 12, the fixed experts and the selection. A loan of
+    /// 4,500 bytes is lent as 2 slots a class, and writing has 14. One byte
+    /// moved from the loan to the own pools, the 2 slots a class no longer
+    /// fit the loan, no class writes above its step, and the own pools have
+    /// no room for a slot: the loan is not held, rather than one class
+    /// writing with 13.
+    #[test]
+    fn the_loan_s_slots_never_leave_a_class_writing_below_its_decode_step() {
+        let catalog = ExpertCatalog::new(1, 64, vec![(KBits::K3, KBits::K3); 64], [1000, 1250, 1500, 2000, 500, 625, 750, 1000])
+            .expect("catalog");
+        let traffic = crate::residency::ExpertTraffic::new(&catalog, vec![1; 64]).expect("traffic");
+        let (step, selection) = (4, 2);
+        let mut pinned = [0; KClass::COUNT];
+        (pinned[2], pinned[6]) = (10, 10);
+        let request = |budget_bytes: u64| ExpertCacheRequest {
+            budget_bytes,
+            planned_bytes: 0,
+            staging_ring_bytes: 0,
+            table_bytes: 0,
+            floor_bytes: 0,
+            allow_below_floor: false,
+            catalog: &catalog,
+            traffic: &traffic,
+            min_slots: step,
+        };
+        let whole = plan_expert_cache(&request(31_500)).expect("the cache with the loan").capacity();
+        assert_eq!((whole[2], whole[6]), (14, 14), "each class its fixed experts and its decode step");
+        for (own_bytes, lent_bytes) in [(27_000, 4500), (27_001, 4499)] {
+            let pools = solo_loan_pools(&request(own_bytes), lent_bytes, whole, pinned, selection).expect("the splits");
+            if lent_bytes == 4500 {
+                let (own, lend) = pools.expect("held");
+                assert_eq!((own.pools[2].slots, own.pools[6].slots, lend.slots[2], lend.slots[6]), (12, 12, 2, 2));
+                assert_eq!(own.cache_bytes - own.pooled_bytes(), 0, "{own:?}");
+                let slots = std::array::from_fn(|c| u64::from(own.pools[c].slots));
+                assert_eq!(own.expected_hit_rate, expected_hit_rate(&catalog, &traffic, &slots), "its own pools' rate");
+            } else {
+                assert_eq!(pools, None, "not held: one class would write with 13 slots");
+            }
+        }
     }
 }
