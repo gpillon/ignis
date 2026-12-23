@@ -191,7 +191,10 @@ Buttons inside, heads against the chain:
 
 Rectangles land inside 237 to 240 of 240 at every size read. Under the
 served sizes the heads still land inside more scenes than the chain and miss
-only the floor. Their box, read in the point's pass, missed the buttons'
+only the floor. Asked again through this route on scenes no study read, one
+size above each file's, the trellis file's heads landed inside 231 of 240
+buttons and 239 of 240 rectangles at 3,072 px against the chain's 209 and
+233, and the NVFP4 file's 237 and 240 at 2,560 px against 219 and 236. Their box, read in the point's pass, missed the buttons'
 floor at 4,096 px (213 and 211 of 240), though it lands inside more boxes
 than the chain's box.
 
