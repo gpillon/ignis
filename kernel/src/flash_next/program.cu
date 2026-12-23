@@ -2123,21 +2123,23 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
   // placeholder rows take.
   if (const std::string why = multimodal_refusal(*model, *options, num_tokens); !why.empty()) return refuse(why);
   // GitHub #1020: the attention readout, read at the span's last position into the load's page-locked
-  // staging, made at the first prefill that names one; a prefill that names none arms nothing.
-  const bool reads_attention = readout::names_readout(*options);
-  if (reads_attention && fn.readout_staging == nullptr) {
-    try {
-      fn.readout_staging = std::make_unique<ninfer::PinnedHostBuffer>(readout::staging_bytes(g, attention_layers(fn)));
-    } catch (const std::exception &e) {
-      return refuse(std::string("the attention readout's staging: ") + e.what());
-    }
-  }
+  // staging, made at the first prefill that arms one; a prefill that names none arms nothing.
   readout::Armed attention;
-  if (const std::string why = readout::arm(
-          g, attention_layers(fn), fn.max_context_tokens, *options, static_cast<int64_t>(start_position + num_tokens) - 1,
-          reads_attention ? static_cast<uint8_t *>(fn.readout_staging->data()) : nullptr, &attention);
+  if (const std::string why = readout::arm(g, attention_layers(fn), fn.max_context_tokens, *options,
+                                           static_cast<int64_t>(start_position + num_tokens) - 1, &attention);
       !why.empty()) {
     return refuse(why);
+  }
+  const bool reads_attention = readout::names_readout(*options);
+  if (reads_attention) {
+    if (fn.readout_staging == nullptr) {
+      try {
+        fn.readout_staging = std::make_unique<ninfer::PinnedHostBuffer>(readout::staging_bytes(g, attention_layers(fn)));
+      } catch (const std::exception &e) {
+        return refuse(std::string("the attention readout's staging: ") + e.what());
+      }
+    }
+    attention.staging = static_cast<uint8_t *>(fn.readout_staging->data());
   }
   const bool multimodal = options->mrope_positions != nullptr;
   const bool shifted = !multimodal && seq->rope_delta != 0;

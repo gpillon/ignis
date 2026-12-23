@@ -1689,6 +1689,7 @@ pub fn prefill_flash_next_attention(
         keeps_draw,
         // A readout's question is never held to a grammar.
         false,
+        // Nothing of its prompt follows its span, which draws: no next span's graph to ready.
         0,
         drafter_floor,
         draw,
@@ -1775,11 +1776,8 @@ fn prefill_span_call(
     }
     // GitHub #1020: the attention readout, armed as on the 27B's program.
     let mut read = 0i32;
-    let mut slots = SetSlots::of(attention.as_ref().map(|readout| readout.query));
-    let attention_set = match attention {
-        Some(readout) => Some(arm_attention("prefill_flash_next", &mut options, readout, &mut slots, &mut read)?),
-        None => None,
-    };
+    let mut slots = SetSlots::default();
+    let attention_set = arm_attention("prefill_flash_next", &mut options, attention, &mut slots, &mut read)?;
     let mut share = f32::NAN;
     let (params, measures) = draw.to_prefill_ffi("prefill_flash_next", &mut share)?;
     let logits = match out_logits {
@@ -3323,8 +3321,8 @@ struct SetSlots {
 }
 
 impl SetSlots {
-    fn of(query: Option<&crate::pointing::AttentionQuery>) -> Self {
-        let Some(set) = query.and_then(|query| query.set.as_ref()) else {
+    fn of(query: &crate::pointing::AttentionQuery) -> Self {
+        let Some(set) = query.set.as_ref() else {
             return Self::default();
         };
         Self {
@@ -3336,20 +3334,25 @@ impl SetSlots {
     }
 }
 
-/// `readout` armed in `options` (GitHub #260, #263, #264, #275), on either
-/// program (GitHub #1020): its layer, head and span, its score slots and
-/// `read`, and its head set from `slots`, with the peaks and the neighbours of
-/// an image's set or the rows of a set read in rows. `slots` and `read` must
-/// outlive the prefill call the options go to. Returns where the set's argmax
-/// goes, for [`hand_back_argmax`] after that call.
+/// `attention`, if any, armed in `options` (GitHub #260, #263, #264, #275),
+/// on either program (GitHub #1020): its layer, head and span, its score
+/// slots and `read`, and its head set through `slots`, with the peaks and the
+/// neighbours of an image's set or the rows of a set read in rows. `slots`
+/// and `read` must outlive the prefill call the options go to. Returns where
+/// the set's argmax goes, for [`hand_back_argmax`] after that call; `None`
+/// with no readout, which arms nothing and allocates nothing.
 fn arm_attention<'r>(
     what: &str,
     options: &mut ffi::IgnisPrefillOptions,
-    readout: AttentionReadout<'r>,
+    attention: Option<AttentionReadout<'r>>,
     slots: &mut SetSlots,
     read: &mut i32,
-) -> Result<&'r mut [u32], String> {
+) -> Result<Option<&'r mut [u32]>, String> {
     use crate::pointing::SetRead;
+    let Some(readout) = attention else {
+        return Ok(None);
+    };
+    *slots = SetSlots::of(readout.query);
     if readout.scores.len() != readout.query.key_count as usize {
         return Err(format!(
             "{what}: {} score slots for an attention readout of {} keys",
@@ -3400,7 +3403,7 @@ fn arm_attention<'r>(
             SetRead::Rows => options.out_attention_set_rows = readout.set_rows.as_mut_ptr(),
         }
     }
-    Ok(readout.set_argmax)
+    Ok(Some(readout.set_argmax))
 }
 
 /// The set's argmax the leaf wrote into `slots`, into the readout's own
@@ -3450,11 +3453,8 @@ fn prefill_program_reading(
     if let Some(span) = span {
         arm_multimodal(what, &mut options, span, token_ids.len())?;
     }
-    let mut slots = SetSlots::of(attention.as_ref().map(|readout| readout.query));
-    let attention_set = match attention {
-        Some(readout) => Some(arm_attention(what, &mut options, readout, &mut slots, &mut read)?),
-        None => None,
-    };
+    let mut slots = SetSlots::default();
+    let attention_set = arm_attention(what, &mut options, attention, &mut slots, &mut read)?;
     let logits_ptr = match out_logits {
         Some(buf) => buf.as_mut_ptr(),
         None => std::ptr::null_mut(),

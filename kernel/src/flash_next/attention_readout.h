@@ -88,10 +88,11 @@ bool names_readout(const ignis_prefill_options &options);
 // `attention_layers` attention layers and `max_context` tokens: what the host can never mean -- a model
 // with no readout (Flash-Next), a layer or head the model does not have, a head named twice, a set
 // without its peak and neighbour buffers or grid, rows past IGNIS_ATTENTION_MAX_ROW_HEADS heads, more
-// than 32 excluded keys or one outside the span, a span past the context -- is refused by name, before
-// any device work. Sets `*options.out_attention_read` to 0. `staging` is the load's block.
+// than 32 excluded keys (ignis_step.h's bound) or one outside the span, a span past the context -- is
+// refused by name, before any device work. Sets `*options.out_attention_read` to 0. The caller gives
+// `out->staging` the load's block before the span runs.
 std::string arm(const Geometry &g, int32_t attention_layers, uint64_t max_context, const ignis_prefill_options &options,
-                int64_t query, uint8_t *staging, Armed *out);
+                int64_t query, Armed *out);
 
 // After the attention of attention layer `attn_ordinal` in the chunk that holds the query (its last row):
 // `q` the call's query rows (BF16 [rows][q_heads][256]) and where the attention read every key --
@@ -106,7 +107,8 @@ std::string record(Armed &readout, const Geometry &g, int32_t attn_ordinal, cons
                    const Selection &selection, ninfer::DeviceArena &scratch, cudaStream_t stream);
 
 // After the query's chunk synchronized: the results into the options' buffers, and `*read` 1 when every
-// armed layer was seen and every head of the set peaked on a key of the span its row read.
+// armed layer was seen, the pointing head's row read a key of the span, and every head of the set peaked on
+// a key of the span its row read.
 void finish(Armed &readout);
 
 }  // namespace ignis::flash_next::readout

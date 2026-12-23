@@ -338,20 +338,22 @@ fn check_against_tap(case: &Case, scores: &AttentionScores, tapped: &Tapped) {
     assert!(tapped.seen.iter().all(|&s| s), "{label}: the tap scored every layer");
     let listed = visible > DENSE_KEYS;
     for (layer, &read) in tapped.read_keys.iter().enumerate() {
-        match listed {
-            true => assert!(
+        if listed {
+            assert!(
                 read > 0 && read <= DENSE_KEYS as i64,
                 "{label}: layer {layer} read {read} of {visible} keys, past {DENSE_KEYS} at most {DENSE_KEYS}"
-            ),
-            false => assert_eq!(read, visible as i64, "{label}: layer {layer} reads every key below {DENSE_KEYS}"),
+            );
+        } else {
+            assert_eq!(read, visible as i64, "{label}: layer {layer} reads every key below {DENSE_KEYS}");
         }
     }
     let point = tap_row(tapped, case.query.head);
     assert!(same_bits(&scores.scores, point), "{label}: the pointing head {} is not the tap's read reading", case.query.head);
     let finite = scores.scores.iter().filter(|s| s.is_finite()).count();
-    match listed {
-        true => assert!(finite <= DENSE_KEYS, "{label}: {finite} keys carry mass, past the {DENSE_KEYS} a row reads"),
-        false => assert_eq!(finite, scores.scores.len(), "{label}: below {DENSE_KEYS} keys every key is scored"),
+    if listed {
+        assert!(finite <= DENSE_KEYS, "{label}: {finite} keys carry mass, past the {DENSE_KEYS} a row reads");
+    } else {
+        assert_eq!(finite, scores.scores.len(), "{label}: below {DENSE_KEYS} keys every key is scored");
     }
     let set = case.query.set.as_ref().expect("a set");
     match &set.read {

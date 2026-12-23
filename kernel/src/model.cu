@@ -1926,7 +1926,9 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
 
   // GitHub #302: Flash-Next binds its own schema (kernel/src/flash_next/
   // bind.cu) into its own program (kernel/src/flash_next/program.h), and has
-  // no drafter or attention readouts. Its decode lanes and its residency are
+  // no drafter and no readout room in its plan (GitHub #1020: Qwen4-35B-A3B's
+  // readout takes a block of its layer's scratch, kernel/src/flash_next/
+  // attention_readout.h). Its decode lanes and its residency are
   // its options alone. GitHub #557: with vision, its embedding pool is the
   // 27B's rule -- floored at the envelope's own output, whole pages, in VRAM
   // or mapped host memory by the vision residency -- at its own hidden width;
@@ -1952,7 +1954,8 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
       return nullptr;
     }
     if (attention_text_max_keys != 0) {
-      set_error("ignis_model_load: Qwen3.8-Flash-Next has no attention readouts");
+      set_error("ignis_model_load: attention_text_max_keys is the 27B's: the Flash-Next program's attention readout "
+                "reserves no room at load");
       return nullptr;
     }
     const uint64_t vision_pool_bytes =

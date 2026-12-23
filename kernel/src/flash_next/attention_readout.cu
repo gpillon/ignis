@@ -32,6 +32,11 @@ constexpr int32_t kWarpsPerBlock = 8;
 constexpr int32_t kMaxLayerHeads = 32;
 // The layer block's header: its count, padded.
 constexpr std::size_t kHeader = 16;
+// The most excluded keys a set names: ignis_step.h's bound on attention_excluded_count (the 27B's
+// kReadoutMaxExcluded).
+constexpr uint32_t kMaxExcluded = 32;
+// What one arena allocation may lose to its alignment (DeviceArena::alloc_bytes's 256 bytes).
+constexpr std::size_t kArenaAlignment = 256;
 
 std::size_t aligned16(std::size_t bytes) { return (bytes + 15) / 16 * 16; }
 
@@ -70,8 +75,10 @@ struct ScoreArgs {
   float *scores;  // [heads][width]
 };
 
-// Key `pos` of KV head `head` where the attention read it for row `at`: attention_tap.cu's key_row (the
-// page, the row by position, or the prompt route's rows by its rule for that row).
+// Key `pos` of KV head `head` where the attention read it for row `at`: the page (qsa_dense.cu's key_row),
+// the row by position, or the prompt route's rows by its rule for that row (qsa_sparse.h's PromptRows,
+// qsa_sparse.cu's staged_prompt_attend_kernel). The test tap's key_row (attention_tap.cu) is the same rule,
+// and the readout's GPU test holds the two to each other.
 __device__ __forceinline__ const __nv_bfloat16 *key_row(const ScoreArgs &a, int32_t head, int32_t pos) {
   if (a.from == kPages) {
     const int32_t page = a.block_tables[static_cast<int64_t>(a.slot) * a.logical_pages + (pos >> 6)];
@@ -129,14 +136,9 @@ bool names_readout(const ignis_prefill_options &options) {
 }
 
 std::string arm(const Geometry &g, int32_t attention_layers, uint64_t max_context, const ignis_prefill_options &options,
-                int64_t query, uint8_t *staging, Armed *out) {
+                int64_t query, Armed *out) {
   const bool rows = options.out_attention_set_rows != nullptr;
   const uint32_t set = options.attention_set_count;
-  const std::string asked = "an attention readout of attention layer " + std::to_string(options.attention_gqa_ordinal) +
-                            ", head " + std::to_string(options.attention_query_head) + ", over " +
-                            std::to_string(options.attention_key_count) + " keys from " +
-                            std::to_string(options.attention_key_begin) + " with a head set of " + std::to_string(set) +
-                            (rows ? " read in rows" : "");
   // The 27B's rule: a head set rides the readout; named without it, it is a caller that meant one and
   // would silently get none.
   if (!names_readout(options)) {
@@ -155,7 +157,7 @@ std::string arm(const Geometry &g, int32_t attention_layers, uint64_t max_contex
   bool ok = options.out_attention_read != nullptr &&
             is_head(options.attention_gqa_ordinal, options.attention_query_head) && options.attention_key_begin >= 0 &&
             options.attention_key_count > 0 && static_cast<uint64_t>(key_end) <= max_context &&
-            set <= static_cast<uint32_t>(attention_layers * g.q_heads) && options.attention_excluded_count <= 32 &&
+            set <= static_cast<uint32_t>(attention_layers * g.q_heads) && options.attention_excluded_count <= kMaxExcluded &&
             (options.attention_excluded_count == 0 || (set > 0 && options.attention_excluded != nullptr)) &&
             (!rows || (set > 0 && set <= IGNIS_ATTENTION_MAX_ROW_HEADS));
   if (ok && set > 0) {
@@ -177,9 +179,13 @@ std::string arm(const Geometry &g, int32_t attention_layers, uint64_t max_contex
     }
   }
   if (!ok) {
-    return asked + " cannot be armed on this load (its read flag, attention layers 0.." +
+    return "an attention readout of attention layer " + std::to_string(options.attention_gqa_ordinal) + ", head " +
+           std::to_string(options.attention_query_head) + ", over " + std::to_string(options.attention_key_count) +
+           " keys from " + std::to_string(options.attention_key_begin) + " with a head set of " + std::to_string(set) +
+           (rows ? " read in rows" : "") + " cannot be armed on this load (its read flag, attention layers 0.." +
            std::to_string(attention_layers - 1) + " and query heads 0.." + std::to_string(g.q_heads - 1) +
-           ", each head of the set once, at most 32 excluded keys inside the span, a span inside the load's " +
+           ", each head of the set once, at most " + std::to_string(kMaxExcluded) +
+           " excluded keys inside the span, a span inside the load's " +
            std::to_string(max_context) +
            " tokens, and with a set its peak and neighbour buffers and an image grid of 1.." +
            std::to_string(options.attention_key_count) + " columns, or its rows: at most " +
@@ -192,7 +198,6 @@ std::string arm(const Geometry &g, int32_t attention_layers, uint64_t max_contex
   r.q_heads = g.q_heads;
   r.width = g.selection_width();
   r.layers.assign(static_cast<std::size_t>(attention_layers), Layer{});
-  r.staging = staging;
   r.stride = block_bytes(r.width, g.q_heads);
   r.scores = options.out_attention_scores;
   r.read = options.out_attention_read;
@@ -281,9 +286,9 @@ std::string record(Armed &readout, const Geometry &g, int32_t attn_ordinal, cons
   const std::size_t bytes = block_bytes(readout.width, a.heads);
   // The block's room beside the layer's own: a scratch without it leaves the readout unread, and the
   // prefill goes on in the room it was planned in.
-  if (scratch.capacity() - scratch.used() < bytes + 256) return {};
+  if (scratch.capacity() - scratch.used() < bytes + kArenaAlignment) return {};
   auto scope = scratch.scope();
-  auto *block = static_cast<uint8_t *>(scratch.alloc_bytes(bytes).data);
+  auto *block = static_cast<uint8_t *>(scratch.alloc_bytes(bytes, kArenaAlignment).data);
   a.count_out = reinterpret_cast<int32_t *>(block);
   a.positions = reinterpret_cast<int32_t *>(block + kHeader);
   a.scores = reinterpret_cast<float *>(block + kHeader + positions_bytes(readout.width));
@@ -323,18 +328,25 @@ void finish(Armed &r) {
     blocks[l].positions = reinterpret_cast<const int32_t *>(at + kHeader);
     blocks[l].scores = reinterpret_cast<const float *>(at + kHeader + positions_bytes(r.width));
   }
-  // Head `index` of layer `l`'s scores over the span into `row` (`-inf` where its row read no key).
+  // Head `index` of layer `l`'s scores over the span into `row` (`-inf` where its row read no key): how many
+  // keys of the span it read.
   const auto place = [&](std::size_t l, int32_t index, float *row) {
     std::fill(row, row + span, none);
     const Block &b = blocks[l];
     const float *scores = b.scores + static_cast<std::size_t>(index) * r.width;
+    int32_t placed = 0;
     for (int32_t j = 0; j < b.count; ++j) {
       const int64_t k = b.positions[j] - r.key_begin;
-      if (k >= 0 && k < r.key_count) row[k] = scores[j];
+      if (k >= 0 && k < r.key_count) {
+        row[k] = scores[j];
+        ++placed;
+      }
     }
+    return placed;
   };
+  // A pointing head whose row read no key of the span has no softmax over it: a failed question, unread.
   for (std::size_t l = 0; l < r.layers.size(); ++l) {
-    if (r.layers[l].point >= 0) place(l, r.layers[l].point, r.scores);
+    if (r.layers[l].point >= 0 && place(l, r.layers[l].point, r.scores) == 0) return;
   }
   for (uint32_t i = 0; i < r.set_count; ++i) {
     const auto l = static_cast<std::size_t>(r.set_layer[i]);

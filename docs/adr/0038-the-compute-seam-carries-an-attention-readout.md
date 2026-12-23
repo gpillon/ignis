@@ -33,9 +33,8 @@ to read, and exactly that comes back.
   scores those and no other: a key the indexer did not list carries no mass, `-inf` in a row, never a peak, and as a
   neighbour absent, as off the grid. No second pass runs over the span, which is what the pointing study measured
   ([finding](../findings/2026-12-22-qwen4-35b-a3bs-attention-heads-held-to-the-27bs-pointing-bars.md)). Its room is
-  a block per armed layer in that layer's own scratch, bounded by the indexer's list and not by the span, and a
-  page-locked staging the load makes at its first readout: no line in the plan, and a scratch without the block's
-  room leaves the readout unread. Flash-Next's program refuses one.
+  bounded by the indexer's list, not by the span, and taken from the layer's own scratch: no line in the plan, and a
+  scratch without that room leaves the readout unread. Flash-Next's program refuses one.
 - **A read the leaf cannot make is a failed question, never a wrong point and never a partial set.** The small-T
   route materializes no keys, and a span past the history has none: the leaf then reports the readout unread,
   the prefill itself stands, and the scheduler ends that request with an error. The readout is read only when every
