@@ -3814,8 +3814,7 @@ mod tests {
             }
         }
         assert_eq!(widest, 32, "the drafter's 32 rows, the widest decode step a profile ships");
-        assert!(held > 0 && edges > 0, "{held} loans held, {edges} classes below their decode step with the loan out: the edge went untested");
-        eprintln!("{held} loans held; {edges} classes below their decode step with the loan out, the closest {tightest} slots from refusal");
+        assert!(held > 0 && edges > 0, "{held} loans held, {edges} classes below their decode step with the loan out, the closest {tightest} slots from refusal: the edge went untested");
     }
 
     #[test]
