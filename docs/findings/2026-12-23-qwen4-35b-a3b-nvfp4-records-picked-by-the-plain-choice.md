@@ -136,18 +136,32 @@ arm is tried.
   On the NVFP4 file 155 s for 253 questions, 0.61 s a question, every
   question of a state in one request; GitHub #1012's run 2 of the arm it
   served took 80 s for 139 questions on the same file (0.58 s a question),
-  one prefill fewer in each last step, on its own fresh questions. The uncensored file's leg ran the same
+  one prefill fewer in each last step, on its own fresh questions. The
+  uncensored file's leg ran the same
   test binary with `IGNIS_QWEN4_NVFP4_DIR` naming a directory where that
   file was hard-linked under the standard file's name (the test reads that
   name; the load looks its calibration up by content hash), the link removed
   after. The logs: `.scratch/1022/leg1-nvfp4.log` and
-  `.scratch/1022/leg2-uncensored-nvfp4.log` in the worktree.
+  `.scratch/1022/leg2-uncensored-nvfp4.log` in the worktree; the second
+  prints no content hash, so it does not show which file was loaded.
+- **The uncensored file's check, run again** (2026-12-24, spec #1017's
+  review, the served test on commit 3acb544cf asking records alone,
+  `IGNIS_QWEN4_LOCATE_KINDS=records`, through the same kind of hard link in
+  the worktree's `.scratch/1022/`, removed after): the load read content
+  hash `6aa9216c2da81ea13c1968c930b62f18819351aba7be4aa8ff7da394a200453f`,
+  the uncensored NVFP4 file's key in the calibration table, and the link's
+  other name was `qwen4_35b_a3b_abliterated_nvfp4.ignis`
+  (`fsutil hardlink list`, in the log). Its records answered as the first
+  leg's: 90/96 right, 130/133 short arrays, 90/92 kept, 22/24 absent
+  flagged, in 167 s (`.scratch/1022/review-leg3-uncensored-nvfp4.log`).
 - **Served** (2026-12-24, the serving commit's GPU test, the NVFP4 file, no
   override): its records answer the same on the same set, 90/96, 129/133,
   90/92 and 23/24 in 154 s, beside its logs on GitHub #1012's set as that
   check read them (24/24, 66/67, 24/24, 16/24, 10/12 read whole; 29/30,
   66/67, 29/30, 24/30, 13/15 folded); 337 s for the file
-  (`.scratch/1022/leg3-final-nvfp4.log`).
+  (`.scratch/1022/leg3-final-nvfp4.log`). Again in the review, on commit
+  3acb544cf, content hash `a090c014...`: the same figures, records in 168 s,
+  373 s for the file (`.scratch/1022/review-leg2-nvfp4.log`).
 
 ## Finding
 
