@@ -39,6 +39,10 @@ decides, with a reading per kind of text, and the vote stays as the other method
 - **The vote is kept unchanged** under `vote` with no compression, bounded by its measured ceiling. The calibration
   table gains the end heads, the sum heads and the window per artifact, and both methods need it: a load with no
   `locate` calibration refuses both.
+- **A file serves what its own study passed** (GitHub #1012): its calibration names, for each kind read each way,
+  the route (the narrowing, the **found rule** and its cut, the longest target measured) and every other way is
+  refused by name before any prefill. Qwen4-35B-A3B reads `found` by its own rules, in one window, with no vote and
+  no reasoning; the 27B serves every route as above.
 - **The fold, the readings, the windows, `auto`, the renders and the `found` rules are pure host functions** held to
   the Python that measured them by golden cases. The fold is reversible through its map and computed once per target
   per request.

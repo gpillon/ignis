@@ -968,9 +968,27 @@ pub struct LoadMethods {
 /// whether a `locate` will be answered, and why not when it will not.
 pub fn locate_summary(calibration: Option<ignis_core::locate::LocateCalibration>) -> &'static str {
     match calibration {
-        Some(_) => "`locate` answers by a shortlist: the calibrated end or sum heads narrow the text window by window, a labelled `choice` decides; the head vote stays one field away",
+        Some(calibration) if calibration.vote => "`locate` answers by a shortlist: the calibrated end or sum heads narrow the text window by window, a labelled `choice` decides; the head vote stays one field away",
+        Some(_) => "`locate` answers by a shortlist, for the kinds this artifact serves up to the lengths it was measured on: the calibrated heads narrow the text in one window, a labelled `choice` decides, `found` read by its rule; the head vote is refused",
         None => "no calibrated `locate` heads for this artifact: `/v1/decide` refuses a `locate`",
     }
+}
+
+/// What the `ignis.decide.locate` event says of one kind read one way
+/// (GitHub #1012): `refused`, or its arm, its `found` rule and cut and its
+/// length — `shortlist found=undetermined cut=0.002995 segments=10500`.
+pub fn route_summary(route: Option<ignis_core::locate::Route>) -> String {
+    let Some(route) = route else {
+        return "refused".to_owned();
+    };
+    let mut out = format!("shortlist found={}", route.found.label());
+    if route.finds() {
+        out.push_str(&format!(" cut={}", route.cut));
+    }
+    if let Some(most) = route.segments {
+        out.push_str(&format!(" segments={most}"));
+    }
+    out
 }
 
 /// [`LoadMethods`] for a load with `calibration`, with or without vision.
@@ -1075,6 +1093,8 @@ pub fn log_load_heads(model: &crate::ActiveModel) {
     let names = |heads: &[ignis_core::pointing::PointingHead]| {
         heads.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
     };
+    use ignis_core::locate::{Compression, Kind};
+    let route = |kind, compression| model.locate.map(|calibration| route_summary(calibration.routes.get(kind, compression)));
     tracing::info!(
         name: "ignis.decide.locate",
         available = model.locate.is_some(),
@@ -1083,6 +1103,13 @@ pub fn log_load_heads(model: &crate::ActiveModel) {
         sum_heads = model.locate.map(|calibration| names(calibration.heads)),
         end_heads = model.locate.map(|calibration| names(calibration.end_heads)),
         window_keys = model.locate.map(|calibration| calibration.window_keys),
+        // GitHub #1012: each kind's arm, `found` rule and length.
+        vote = model.locate.map(|calibration| calibration.vote),
+        log = route(Kind::Log, Compression::None),
+        folded_log = route(Kind::Log, Compression::TemplateFold),
+        prose = route(Kind::Prose, Compression::None),
+        records = route(Kind::Records, Compression::None),
+        folded_records = route(Kind::Records, Compression::TemplateFold),
         artifact = %engine.artifact(),
         "{}",
         locate_summary(model.locate)
@@ -3230,7 +3257,7 @@ pub fn score_confidence(probabilities: &[f64]) -> f64 {
 
 Eight primitives. Read at one position: `noul` (yes/no, answered with the probability of yes), `choice` (one option from a declared set, with the distribution over all of them) and `score` (a probability-weighted value across ordered levels, which can land between them). Generated a digit at a time under a constrained decode: `number`, `point` and `box` -- the last two in the submitted image's own pixels -- and `scalar`, which closes its own object as soon as the number is complete, so `digits` is a ceiling the caller can leave out and the answer may have a decimal part. Read from attention: `locate`.
 
-A `locate` names the **segment** of a JSON `state` the instruction asks for -- a line of a string, split on `\\n`, or an element of an array, `within` an optional JSON Pointer -- without writing anything into the state and without generating. By default (`method: shortlist`, ADR 0042) the loaded artifact's calibrated attention heads narrow the text to a few candidates and a labelled `choice` decides among them, and the text may be far longer than the context: prose and record arrays are read in windows of at most 200,000 keys, each with a content-free baseline. `kind` names the reading -- `auto` (default: `records` for an array of JSON objects, else `log` when the fold of its first 2,000 segments with content puts at least half of them in shared templates, else `prose`), `log`, `prose` or `records` -- and `compression` whether a log is folded into templates first (`template_fold`, the default for `log`: no long prefill) or read as it is (`none`, the default for prose and records). `method: vote` is the head vote of ADR 0041, unchanged, over at most the span it was measured on (`locate_too_long`). The answer names the resolved `kind`, `method` and `compression`; the segment's index into the state as sent, its `value`, a `confidence` and a `ranking` (the `choice`'s probabilities -- not calibrated), and `pointers`: every candidate at a share of 0.05 or more, the pick first. `found` (on `log` + `template_fold`, `prose` + `none`, `records` + `none`) says whether the text answers at all: below 0.5 the answer names no segment and keeps its ranking. Every prefill -- windows, their content-free baselines, a fold's levels, the `choice`s -- is counted in `usage.input_tokens`.
+A `locate` names the **segment** of a JSON `state` the instruction asks for -- a line of a string, split on `\\n`, or an element of an array, `within` an optional JSON Pointer -- without writing anything into the state and without generating. By default (`method: shortlist`, ADR 0042) the loaded artifact's calibrated attention heads narrow the text to a few candidates and a labelled `choice` decides among them, and the text may be far longer than the context: prose and record arrays are read in windows of at most 200,000 keys, each with a content-free baseline. `kind` names the reading -- `auto` (default: `records` for an array of JSON objects, else `log` when the fold of its first 2,000 segments with content puts at least half of them in shared templates, else `prose`), `log`, `prose` or `records` -- and `compression` whether a log is folded into templates first (`template_fold`, the default for `log`: no long prefill) or read as it is (`none`, the default for prose and records). `method: vote` is the head vote of ADR 0041, unchanged, over at most the span it was measured on (`locate_too_long`). The answer names the resolved `kind`, `method` and `compression`; the segment's index into the state as sent, its `value`, a `confidence` and a `ranking` (the `choice`'s probabilities -- not calibrated), and `pointers`: every candidate at a share of 0.05 or more, the pick first. `found` (on `log` + `template_fold`, `prose` + `none`, `records` + `none`) says whether the text answers at all: below 0.5 the answer names no segment and keeps its ranking. On Qwen4-35B-A3B a file serves the kinds its study passed, each up to the length it was measured on and in one window, and reads `found` by the rule and the cut chosen for that kind and file (the `ignis.decide.locate` start event names them; the configuration moves each cut and length); a kind served with no `found` always names a segment, and the head vote and a reasoned `locate` are refused. Every prefill -- windows, their content-free baselines, a fold's levels, the `choice`s -- is counted in `usage.input_tokens`.
 
 A `point` is answered **in one pass** by default (ADR 0038): the prefill that forces its `{\"x\":` reads the loaded artifact's calibrated heads over the image and the server turns their maps into an answer, with no decode round (`method: head`). The pointing head names which object -- its `region.share` is the confidence to act on, and a near-flat map (about 0.03) is nothing found -- and the head set outlines it: the point is the centre of the object's `extent`, which the answer carries as `x0`, `y0`, `x1`, `y1` in pixels of the submitted image. Its `uncertainty` is one image token per axis. A load calibrated with the pointing head alone answers without `extent`, at the part of the object that head reads. `\"method\": \"chain\"` asks for the digit chain instead -- finer than one token, with a per-digit trace -- and a load with no calibrated head answers every `point` by chain.
 
@@ -3250,7 +3277,7 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
         (status = 200, description = "One answer per question, under the ids the caller chose.", body = DecideResponse),
         (status = 400, description = "The loaded model serves no `/v1/decide` (`model_unsupported`), naming it: a model with no readouts. Every text model has them: the 27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next.", body = crate::api::ApiError),
         (status = 401, description = "The server was started with `--server-api-key` and the request carried no matching bearer token.", body = crate::api::ApiError),
-        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set or none admitted), or `head` asked of a `point` or `box` over an image outside the size the loaded file's heads answer from, in image cells (`image_outside_head_size`), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate`, or `hidden` or `answer` on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `point` or `box` asked of the heads by name or on a `locate` by the vote where the loaded artifact's calibration does not admit its heads after a reasoning (`heads_uncalibrated_after_reasoning`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
+        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set or none admitted), or `head` asked of a `point` or `box` over an image outside the size the loaded file's heads answer from, in image cells (`image_outside_head_size`), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`), or the loaded artifact's calibration does not serve it (GitHub #1012): a kind it serves no way (`locate_kind_unserved`, naming the kinds it serves), a compression it does not serve that kind with (`compression_unsupported`), the head vote where it serves none (`locate_vote_unserved`), a target with more segments than its kind is served to (`locate_too_long`), or a reasoning effort where its `found` was measured on unreasoned steps (`locate_uncalibrated_after_reasoning`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate`, or `hidden` or `answer` on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `point` or `box` asked of the heads by name or on a `locate` by the vote where the loaded artifact's calibration does not admit its heads after a reasoning (`heads_uncalibrated_after_reasoning`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
             body = crate::api::ApiError),
         (status = 409, description = "The model that would serve the decision is the image model: the one loaded, with no `model` naming a text model to switch to, or the one `model` names (`model_kind_mismatch`).", body = crate::api::ApiError),
         (status = 503, description = "The engine is at capacity and the request was not admitted; or a model switch is under way (`model_switching`, with `Retry-After`); or the model was unloaded, while idle or on request, and loading it again failed (`model_load_failed`); or the server began to stop while the request waited for a switch or a load (`server_stopping`, with `Retry-After`).", body = crate::api::ApiError),
@@ -3527,6 +3554,18 @@ async fn serve(
         resolved_kinds.push(resolved);
         auto_ms.push(spent);
     }
+    // GitHub #1012: the route each `locate` takes on this file, and every
+    // way of reading it the file does not serve refused, before any
+    // prefill.
+    let mut routes: Vec<Option<ignis_core::locate::Route>> = Vec::with_capacity(prepared.len());
+    for (question, resolved) in prepared.iter().zip(&resolved_kinds) {
+        routes.push(match (locate, &evidence, question.locate, resolved) {
+            (Some(calibration), Evidence::Json(state), Some(ask), Some(resolved)) => {
+                locate_route(calibration, state, question, ask, *resolved)?
+            }
+            _ => None,
+        });
+    }
 
     // Render every question first. This is the last thing that can refuse
     // the whole request, and it is all CPU: the chat template, the
@@ -3555,14 +3594,15 @@ async fn serve(
     let mut to_the_chain: Vec<(usize, PreparedQuestion)> = Vec::new();
     for (slot, question) in prepared.iter().enumerate() {
         match (locate, &evidence, resolved_kinds[slot], question.locate) {
-            (Some(calibration), Evidence::Json(state), Some((kind, compression)), Some(ask)) => match ask.method {
-                ignis_core::locate::Method::Vote => {
+            (Some(calibration), Evidence::Json(state), Some((kind, compression)), Some(ask)) => match (ask.method, routes[slot]) {
+                (ignis_core::locate::Method::Vote, _) => {
                     let (ready, plan) =
                         render_locate(server, state, question, model.clone(), calibration, kind, &mut baselines).await?;
                     main.push((slot, ready));
                     plans.push(Some(plan));
                 }
-                ignis_core::locate::Method::Shortlist => {
+                (ignis_core::locate::Method::Shortlist, route) => {
+                    let route = route.expect("a shortlist's route was resolved");
                     let planned = shortlist::plan(
                         server,
                         state,
@@ -3570,6 +3610,7 @@ async fn serve(
                         slot,
                         kind,
                         compression,
+                        route,
                         calibration,
                         model.clone(),
                         &mut shared,
@@ -3843,6 +3884,105 @@ fn resolve_locate(
     Ok(((kind, compression), spent))
 }
 
+/// The configuration field that moves a route's length (GitHub #1012).
+fn length_field(kind: ignis_core::locate::Kind, compression: ignis_core::locate::Compression) -> &'static str {
+    use ignis_core::locate::{Compression, Kind};
+    match (kind, compression) {
+        (Kind::Log, Compression::None) => "locate_log_lines",
+        (Kind::Log, Compression::TemplateFold) => "locate_folded_log_lines",
+        _ => "locate_records_count",
+    }
+}
+
+/// The kinds `calibration` serves, and how: what a refusal names.
+fn kinds_served(calibration: ignis_core::locate::LocateCalibration) -> String {
+    let served: Vec<String> = calibration
+        .routes
+        .served()
+        .map(|(kind, compression, route)| {
+            let unit = match kind {
+                ignis_core::locate::Kind::Log => "lines",
+                ignis_core::locate::Kind::Prose => "segments",
+                ignis_core::locate::Kind::Records => "records",
+            };
+            let length = route.segments.map(|most| format!(" to {most} {unit}")).unwrap_or_default();
+            format!("{} with compression {:?}{length}", kind.label(), compression.label())
+        })
+        .collect();
+    served.join(", ")
+}
+
+/// The route a `locate` takes on this load (GitHub #1012): `None` for a
+/// vote, which reads no route, and for a shortlist the route its file's
+/// calibration serves its resolved kind and compression with — or its
+/// refusal, before any prefill: a vote on a file that serves none
+/// (`locate_vote_unserved`), a kind it serves no way (`locate_kind_unserved`,
+/// naming the kinds served), a compression it does not serve that kind with
+/// (`compression_unsupported`), and a target with more segments with
+/// content than the route was admitted to (`locate_too_long`).
+fn locate_route(
+    calibration: ignis_core::locate::LocateCalibration,
+    state: &OrderedValue,
+    question: &PreparedQuestion,
+    ask: LocateAsk,
+    (kind, compression): (ignis_core::locate::Kind, ignis_core::locate::Compression),
+) -> Result<Option<ignis_core::locate::Route>, Refusal> {
+    let id = question.id.as_str();
+    if ask.method == ignis_core::locate::Method::Vote {
+        return match calibration.vote {
+            true => Ok(None),
+            false => Err(Refusal::new(
+                "locate_vote_unserved",
+                format!("question {id:?} asks for a locate by the head vote, which the loaded artifact does not serve: it missed its floors there. Ask for \"method\": \"shortlist\", or omit `method`"),
+            )),
+        };
+    }
+    let told = match ask.kind {
+        None => "`auto` reads its target as",
+        Some(_) => "it names",
+    };
+    let Some(route) = calibration.routes.get(kind, compression) else {
+        let other = calibration.routes.served().any(|(served, _, _)| served == kind);
+        return Err(match other {
+            true => Refusal::new(
+                "compression_unsupported",
+                format!(
+                    "question {id:?}: the loaded artifact does not serve a {} read with compression {:?}; it serves {}",
+                    kind.label(),
+                    compression.label(),
+                    kinds_served(calibration)
+                ),
+            ),
+            false => Refusal::new(
+                "locate_kind_unserved",
+                format!(
+                    "question {id:?}: {told} {}, a kind the loaded artifact does not serve a `locate` over; it serves {}",
+                    kind.label(),
+                    kinds_served(calibration)
+                ),
+            ),
+        });
+    };
+    if let Some(most) = route.segments {
+        let within = question.within.as_deref().unwrap_or("");
+        let target = crate::locate::segmentable_target(state, within)
+            .map_err(|error| Refusal::new(error.code(), format!("question {id:?}: {error}")))?;
+        let held = crate::locate::content_flags(target).iter().filter(|&&content| content).count();
+        if held > most as usize {
+            return Err(Refusal::new(
+                "locate_too_long",
+                format!(
+                    "question {id:?}: its target holds {held} segments with content, past the {most} a {} read with compression {:?} is served to on the loaded artifact, the longest it was measured on (`model.{}`)",
+                    kind.label(),
+                    compression.label(),
+                    length_field(kind, compression)
+                ),
+            ));
+        }
+    }
+    Ok(Some(route))
+}
+
 /// Count and log one answered `locate` (GitHub #275, #278): a decision with
 /// no answer mass (ADR 0017), a series of `ignis_locates_total`, and a line
 /// of the request log with what produced it.
@@ -3853,9 +3993,11 @@ fn record_locate(
     summary: Option<&shortlist::Summary>,
     auto_ms: Option<f64>,
 ) {
+    // GitHub #1012: against the cut its route read it by.
+    let cut = summary.map_or(ignis_core::locate::FOUND_THRESHOLD, |summary| summary.cut);
     let found_of = |found: Option<f64>| match found {
         None => crate::metrics::LocateFound::Unmeasured,
-        Some(found) if found >= ignis_core::locate::FOUND_THRESHOLD => crate::metrics::LocateFound::True,
+        Some(found) if found >= cut => crate::metrics::LocateFound::True,
         Some(_) => crate::metrics::LocateFound::False,
     };
     match answer {
@@ -3879,6 +4021,7 @@ fn record_locate(
                 segment = *segment,
                 p_none = summary.and_then(|s| s.stats.p_none),
                 p_yes = summary.and_then(|s| s.stats.p_yes),
+                undetermined = summary.and_then(|s| s.stats.undetermined),
                 windows = summary.map(|s| s.stats.windows),
                 templates = summary.and_then(|s| s.stats.templates),
                 template = summary.and_then(|s| s.stats.template),
@@ -4167,10 +4310,22 @@ fn reasoning_for(
         )
     };
     // A load with no `locate` calibration refuses the vote as uncalibrated,
-    // whatever its effort, in `serve`.
+    // whatever its effort, in `serve`; one that serves no vote refuses it by
+    // name there too.
     let vote = question.locate.is_some_and(|ask| ask.method == ignis_core::locate::Method::Vote);
-    if vote && locate.is_some_and(|calibration| !calibration.vote_after_reasoning) {
+    if vote && locate.is_some_and(|calibration| calibration.vote && !calibration.vote_after_reasoning) {
         return Err(heads_refused("a locate by the head vote".to_owned(), ", or ask the locate by \"method\": \"shortlist\""));
+    }
+    // GitHub #1012: a `found` chosen on unreasoned steps is not read after a
+    // reasoning.
+    let shortlist = question.locate.is_some_and(|ask| ask.method == ignis_core::locate::Method::Shortlist);
+    if shortlist && locate.is_some_and(|calibration| !calibration.shortlist_after_reasoning) {
+        return Err(Refusal::new(
+            "locate_uncalibrated_after_reasoning",
+            format!(
+                "question {id:?} is a locate asked with a reasoning, and the loaded artifact's `locate` was measured on unreasoned steps alone: its `found` rule and cut were chosen with no reasoning before them. Write \"reasoning_effort\": \"none\" on the question"
+            ),
+        ));
     }
     if let Some(heads) = question.head {
         let admitted = match question.kind {
@@ -4871,7 +5026,7 @@ async fn render_reading(
     instruction: &OrderedValue,
     id: &str,
     model: Option<String>,
-    heads: &'static [ignis_core::pointing::PointingHead],
+    heads: &[ignis_core::pointing::PointingHead],
 ) -> Result<LocatePrompt, Refusal> {
     let target = crate::locate::evidence_within(state, within)
         .map_err(|error| Refusal::new(error.code(), format!("question {id:?}: {error}")))?;

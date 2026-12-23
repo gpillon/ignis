@@ -586,6 +586,8 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
     if let Some(acquirer) = acquirer {
         active = active.with_media(acquirer);
     }
+    // GitHub #1012: a `locate`'s cuts and lengths, where the load sets them.
+    active = active.with_locate_settings(config.locate.settings());
     Ok(LoadedModel { model: active, reservations })
 }
 

@@ -7119,3 +7119,57 @@ vision:
         assert!(started.for_family(ModelFamily::Qwen38_27b).unwrap().vision.is_none(), "no other model's");
     }
 }
+
+/// GitHub #1012: a `locate`'s cuts and lengths, each unset by default — the
+/// loaded file's calibrated value — and each model's own, read from a flag,
+/// the environment and a file's family section; a cut kept to nine places,
+/// a probability, and a length of at least two segments.
+#[test]
+fn a_locates_cuts_and_lengths_are_unset_by_default_each_models_own_and_bounded() {
+    assert_eq!(config(&[]).locate, LocateFields::default(), "the file's calibration decides");
+    let flags = config(&[
+        "--model-locate-log-cut",
+        "0.002994984",
+        "--model-locate-folded-log-cut",
+        "0.5",
+        "--model-locate-records-cut",
+        "1",
+        "--model-locate-log-lines",
+        "12000",
+        "--model-locate-folded-log-lines",
+        "40000",
+        "--model-locate-records-count",
+        "5000",
+    ]);
+    assert_eq!(
+        flags.locate,
+        LocateFields {
+            log_cut: Some(2_994_984),
+            folded_log_cut: Some(500_000_000),
+            records_cut: Some(1_000_000_000),
+            log_lines: Some(12_000),
+            folded_log_lines: Some(40_000),
+            records_count: Some(5_000),
+        }
+    );
+    let settings = flags.locate.settings();
+    assert_eq!((settings.log_cut, settings.records_cut, settings.records), (Some(0.002994984), Some(1.0), Some(5_000)));
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_LOCATE_RECORDS_CUT", "0.25")])).expect("resolve"));
+    assert_eq!(env.locate.records_cut, Some(250_000_000));
+    let files = MemFiles::with(&[("c.yaml", "model:
+  qwen435ba3b:
+    locate_log_cut: 0.01
+    locate_log_lines: 9000
+")]);
+    let file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
+    assert_eq!(file.locate, LocateFields::default(), "the general value");
+    let qwen4 = file.for_family(ModelFamily::Qwen4_35bA3b).unwrap().locate;
+    assert_eq!((qwen4.log_cut, qwen4.log_lines), (Some(10_000_000), Some(9_000)), "Qwen4-35B-A3B's own");
+    assert_eq!(file.for_family(ModelFamily::Qwen38_27b).unwrap().locate, LocateFields::default(), "not the 27B's");
+    let scoped = config(&["--qwen435ba3b-model-locate-folded-log-cut", "0.03"]);
+    assert_eq!(scoped.for_family(ModelFamily::Qwen4_35bA3b).unwrap().locate.folded_log_cut, Some(30_000_000));
+    for (flag, bad) in [("--model-locate-log-cut", "1.5"), ("--model-locate-records-cut", "-0.1"), ("--model-locate-log-lines", "1")] {
+        let err = refused(&[flag, bad]);
+        assert!(err.contains(flag) && err.contains(bad), "{flag} {bad}: {err}");
+    }
+}

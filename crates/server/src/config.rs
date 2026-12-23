@@ -696,6 +696,10 @@ pub struct Config {
     /// Qwen4-35B-A3B's dense matrices in six bits (`model.dense_six_bit`,
     /// GitHub #881); ignored on other models.
     pub dense_six_bit: bool,
+    /// A `locate`'s cuts and lengths in place of the loaded file's
+    /// calibrated ones (`model.locate_*`, GitHub #1012); `None` each keeps
+    /// the file's own.
+    pub locate: LocateFields,
     /// The decode lanes (`--spec-decode-lanes`, GitHub #306; the 27B's too
     /// since GitHub #336), 1..=[`ignis_core::N_DECODE_LANES`], family-scoped.
     /// `None`: the model's own default
@@ -1813,6 +1817,7 @@ fn derive(
         draft_round_costs: s.spec.draft_round_costs,
         draft_vocab: s.spec.draft_vocab,
         dense_six_bit: s.model.dense_six_bit,
+        locate: locate_settings(&s.model),
         decode_lanes: s.spec.decode_lanes,
         vision,
         rope_scaling,
@@ -1878,6 +1883,46 @@ struct FamilyFit<'a> {
 /// chunk, and the load's `ignis.runtime.prefill_chunk_solo` line says so
 /// (`EngineShape::solo_width`). `auto` refuses nothing: it is resolved at
 /// load.
+/// The `model.locate_*` fields as resolved (GitHub #1012): the cuts in
+/// billionths, as [`kind::Probability`] keeps them; `None` each keeps the
+/// loaded file's calibrated value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocateFields {
+    pub log_cut: Option<u32>,
+    pub folded_log_cut: Option<u32>,
+    pub records_cut: Option<u32>,
+    pub log_lines: Option<u32>,
+    pub folded_log_lines: Option<u32>,
+    pub records_count: Option<u32>,
+}
+
+impl LocateFields {
+    /// As a load's calibration reads them.
+    pub fn settings(&self) -> ignis_core::locate::LocateSettings {
+        let cut = |billionths: Option<u32>| billionths.map(|cut| f64::from(cut) / f64::from(kind::Probability::ONE));
+        ignis_core::locate::LocateSettings {
+            log_cut: cut(self.log_cut),
+            folded_log_cut: cut(self.folded_log_cut),
+            records_cut: cut(self.records_cut),
+            log_lines: self.log_lines,
+            folded_log_lines: self.folded_log_lines,
+            records: self.records_count,
+        }
+    }
+}
+
+/// The load's `model.locate_*` fields (GitHub #1012).
+fn locate_settings(model: &schema::ModelGroup) -> LocateFields {
+    LocateFields {
+        log_cut: model.locate_log_cut,
+        folded_log_cut: model.locate_folded_log_cut,
+        records_cut: model.locate_records_cut,
+        log_lines: model.locate_log_lines,
+        folded_log_lines: model.locate_folded_log_lines,
+        records_count: model.locate_records_count,
+    }
+}
+
 fn derive_solo_width(resolution: &Resolution, spelled: &impl Fn(&str, &str) -> String) -> Result<(), ConfigError> {
     let model = &resolution.settings.model;
     let SoloWidth::Tokens(solo) = model.prefill_chunk_solo else {

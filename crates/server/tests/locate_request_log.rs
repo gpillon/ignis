@@ -219,3 +219,73 @@ async fn a_reasoned_locate_logs_the_candidates_it_has_without_an_effort() {
     assert_eq!(candidates[0].split(';').count(), 2, "both choices of a fold's two levels: {lines:?}");
     assert_eq!(candidates[0], candidates[1], "the same candidates reasoned or not: {lines:?}");
 }
+
+/// A load of Qwen4-35B-A3B's trellis file (GitHub #1012), its content hash
+/// as GitHub #1019's finding keys it.
+fn qwen4_trellis() -> Server {
+    let hex = "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508";
+    let bytes: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+    let compute = Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity {
+        artifact: ignis_core::identity::ArtifactHash::from_bytes(bytes.try_into().unwrap()),
+        ..ignis_core::BlobIdentity::UNSET
+    }));
+    let scheduler = ConcreteScheduler::with_config(SchedulerConfig { model: "test-model".into(), ..SchedulerConfig::default() }, compute);
+    Server::new(Engine::new(Box::new(scheduler)), Box::new(LocatingTemplate))
+        .with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b)
+}
+
+/// GitHub #1012: a load says at start, for each kind, the route its file
+/// serves it by — the arm, the `found` rule and cut, the length — or that it
+/// is refused, and that the vote is not served; a setting the load read
+/// moves what it says.
+#[tokio::test]
+async fn qwen4s_load_names_each_kinds_route_found_rule_and_length() {
+    let sink = Arc::new(MemorySink::new());
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone())),
+    );
+    let server = qwen4_trellis();
+    ignis_server::decide::log_load_heads(&server.active());
+    server.update_active(|model| {
+        *model = model.clone().with_locate_settings(ignis_core::locate::LocateSettings { log_lines: Some(9_000), ..Default::default() })
+    });
+    ignis_server::decide::log_load_heads(&server.active());
+    let events: Vec<Value> = sink
+        .lines()
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event_name"] == "ignis.decide.locate")
+        .map(|event| event["attributes"].clone())
+        .collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let at_start = &events[0];
+    assert_eq!(at_start["available"], true, "{at_start}");
+    assert_eq!(at_start["vote"], false, "{at_start}");
+    assert_eq!(at_start["log"], "shortlist found=undetermined cut=0.002994983996525924 segments=10500", "{at_start}");
+    assert_eq!(at_start["folded_log"], "shortlist found=picked cut=0.02763479397457661 segments=30000", "{at_start}");
+    assert_eq!(at_start["records"], "shortlist found=none segments=3300", "{at_start}");
+    assert_eq!((at_start["prose"].as_str(), at_start["folded_records"].as_str()), (Some("refused"), Some("refused")), "{at_start}");
+    assert_eq!(events[1]["log"], "shortlist found=undetermined cut=0.002994983996525924 segments=9000", "{:?}", events[1]);
+}
+
+/// A `locate` whose `found` is read by the undetermined option logs that
+/// option's share, and its `found` is one minus it.
+#[tokio::test]
+async fn a_locate_read_by_the_undetermined_option_logs_its_share() {
+    let sink = Arc::new(MemorySink::new());
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone())),
+    );
+    let body = format!(
+        r#"{{"state":{},"questions":{{"q":{{"type":"locate","instructions":"which pod failed on node3","compression":"none"}}}}}}"#,
+        log()
+    );
+    let (status, response) = decide(&qwen4_trellis().app(), &body).await;
+    assert_eq!(status, 200, "{response}");
+    let lines = located(&sink);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let share = lines[0]["undetermined"].as_f64().expect("the undetermined share");
+    let found = response["answers"]["q"]["found"].as_f64().expect("found");
+    assert!((found - (1.0 - share)).abs() < 1e-12, "{lines:?} {response}");
+    assert_eq!(lines[0]["found"].as_f64(), Some(found));
+}

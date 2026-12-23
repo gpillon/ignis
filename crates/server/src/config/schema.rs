@@ -703,6 +703,32 @@ config_group! {
         /// the speed options, `speed.options` turns it on where this field
         /// is not set. On other models it is ignored.
         dense_six_bit: Bool = false, NO_RULE, QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
+        /// The cut on `found` under which a `locate` over a log read whole
+        /// (`compression: none`) names no segment, where the loaded file's
+        /// study chose one (GitHub #1019). Unset, the file's own: on
+        /// Qwen4-35B-A3B 0.002995 on the trellis file and 0.01173 on the
+        /// NVFP4 file. A file whose rule chose none ignores it: the 27B
+        /// keeps spec 22's 0.5, and a route that carries no `found` has no
+        /// cut.
+        locate_log_cut: Opt<Probability> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The same for a folded log (`template_fold`): on Qwen4-35B-A3B
+        /// 0.02763 on the trellis file, read on the yes/no on the pick, and
+        /// 0.01537 on the NVFP4 file and its uncensored twin.
+        locate_folded_log_cut: Opt<Probability> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The same for a records array: on Qwen4-35B-A3B 0.1101 on the
+        /// NVFP4 file; the trellis file's records carry no `found`.
+        locate_records_cut: Opt<Probability> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The most lines with content a `locate` reads a log whole over; a
+        /// longer one is refused (`locate_too_long`). Unset, the longest its
+        /// study read on the loaded file: 10,500 on Qwen4-35B-A3B. A file
+        /// served at any length ignores it: the 27B reads one window by
+        /// window.
+        locate_log_lines: Opt<Segments> = None, at_least(2), ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The same for a folded log: 30,000 on Qwen4-35B-A3B.
+        locate_folded_log_lines: Opt<Segments> = None, at_least(2), ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The same for a records array, in records: 3,300 on
+        /// Qwen4-35B-A3B.
+        locate_records_count: Opt<Segments> = None, at_least(2), ALL, [Visible, Patchable, ReloadRequired, Scoped];
     }
 }
 

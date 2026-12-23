@@ -266,7 +266,13 @@ and 4,096 px. The NVFP4 file missed at 2,048 px (228 of 240 buttons against
 230), where the model's NVFP4 file passes, so it answers from 6,400 cells
 where that one answers from 4,096
 ([the study](../../findings/2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md)).
-A `box` is the digit chain's, and a `locate` is refused.
+A `box` is the digit chain's. A `locate` reads, on its standard file's heads,
+`found` rule and cut, what the same check passed on each file, on the fresh
+sets its standard files were judged on: on the trellis file records alone, to
+3,300 and with no `found` (94 of 96 right), on the NVFP4 file folded logs
+alone, to 30,000 lines (154 of 156 right, 109 of 156 removed lines and 39 of
+52 written-absent questions flagged); every other kind is refused naming
+these ([a locate on Qwen4-35B-A3B](../api/decide.md#a-locate-on-qwen4-35b-a3b)).
 
 ### What was checked
 

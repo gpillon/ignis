@@ -286,6 +286,8 @@ async fn main() {
         draft_vocab: _,
         // GitHub #881: read through `EngineShape`.
         dense_six_bit: _,
+        // Read at a load, into its `locate` calibration (GitHub #1012).
+        locate: _,
         decode_lanes: _,
         // Read by the load, through `start_options`.
         vision: _,

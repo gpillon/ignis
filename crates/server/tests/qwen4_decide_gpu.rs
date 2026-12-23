@@ -25,7 +25,9 @@
 //!   the digit chain, the `point` by the attention heads on a served file,
 //!   calibrated past these scenes' size (GitHub #1011), and by the chain on
 //!   one nobody calibrated (the `.ninfer` source in `IGNIS_QWEN4_DIR`);
-//! - what the model does not serve, each refused by its code: a `locate`, a
+//! - what the model does not serve, each refused by its code: a `locate`
+//!   over prose (GitHub #1012: refused as a kind its study did not pass on a
+//!   served file, as uncalibrated on the `.ninfer` source), a
 //!   `box` asked of the heads, a `point` asked of them on an image under the
 //!   file's size or on a file nobody calibrated, thinking.
 //!
@@ -603,10 +605,12 @@ async fn images(app: &axum::Router, what: &str, calibrated: bool) {
     }
 }
 
-/// What the model does not serve, each refused by its code.
-async fn refusals(app: &axum::Router, what: &str) {
+/// What the model does not serve, each refused by its code: a `locate`
+/// over prose, by its kind on a file calibrated for `locate`.
+async fn refusals(app: &axum::Router, what: &str, locates: bool) {
+    let prose = if locates { "locate_kind_unserved" } else { "locate_uncalibrated" };
     let bodies = [
-        ("locate_uncalibrated", format!(r#"{{"model":{},"state":"Grass is green.\nThe sky is blue.","questions":{{"q":{{"type":"locate","instructions":"Which line says the sky is blue?"}}}}}}"#, quoted(model()))),
+        (prose, format!(r#"{{"model":{},"state":"Grass is green.\nThe sky is blue.","questions":{{"q":{{"type":"locate","instructions":"Which line says the sky is blue?"}}}}}}"#, quoted(model()))),
         ("thinking_unsupported", format!(r#"{{"model":{},"enable_thinking":true,"state":"The sky is blue.","questions":{{"q":{{"type":"noul","instructions":"Is the sky blue?"}}}}}}"#, quoted(model()))),
     ];
     for (code, body) in bodies {
@@ -627,7 +631,7 @@ async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_const
     let app = loaded.app();
     let model = loaded.model.as_ref().expect("the model is only taken by Drop");
     println!("{what} answer labels of one token: {}", model.alphabet.len());
-    refusals(app, &what).await;
+    refusals(app, &what, model.locate.is_some()).await;
     score(app, &what).await;
     authored_choices(app, &loaded.metrics, &what).await;
     widths(app, &loaded.metrics, &what).await;

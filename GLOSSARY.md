@@ -2128,7 +2128,20 @@ content-parts shape (every element with a string `type`): what `auto` reads as
 Whether a `locate`'s text answers at all (spec 22 § Not found): the last
 `choice` asked again with a "none" option, and for a folded log a yes/no; `1 -
 p(none)`, averaged with `p(yes)` for a log. Below 0.5 the answer names no
-segment and keeps its ranking.
+segment and keeps its ranking. That is the 27B's **found rule**;
+Qwen4-35B-A3B reads its own, against its own cut.
+
+**Found rule**:
+How a **locate** reads **found** on a file, for each kind of evidence read
+each way, chosen by a measurement on that file and keyed to its content hash
+as its heads are (GitHub #1019, #1012): the 27B's "none" option; the
+**undetermined option**'s share in the last `choice`, asked once under
+`hidden`, `found` being one minus it; or a yes/no on the pick. Each is read
+against a **cut** chosen so the study's absent questions are flagged at the
+27B's rates; below it the answer names no segment. A kind served by its
+picks alone, every rule having missed (the **fallback**), has none: its
+answer always names a segment.
+_Avoid_: threshold (a cut is its rule's, on one file), confidence
 
 **Segment**:
 One place a **locate** can answer with: a line of a string state, split on `\n`

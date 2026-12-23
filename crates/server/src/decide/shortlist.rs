@@ -22,6 +22,15 @@
 //!   yes/no: [`ignis_core::locate::found_log`] and
 //!   [`ignis_core::locate::found_by_none`].
 //!
+//! GitHub #1012: a file's calibration says which kind is served read which
+//! way ([`Route`]), and how its `found` is read
+//! ([`ignis_core::locate::FoundRule`]): on Qwen4-35B-A3B by the undetermined
+//! option's share in the last `choice` asked under `hidden`, or by a yes/no
+//! asked once that `choice` has picked, against a cut its study chose; its
+//! records narrowed by the end and sum readings together; its rows read
+//! with the keys its attention did not read carrying no mass, in one
+//! window.
+//!
 //! Every step before the first prefill — the target, the fold, every
 //! reading prompt a question can be asked before it has read anything — is
 //! rendered while the request can still be refused ([`plan`]). A step that
@@ -40,18 +49,21 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ignis_core::locate::fold::{Fold, fold};
-use ignis_core::locate::reading::{Merge, Reading, cut_windows, merge, shortlist, window_scores};
+use ignis_core::locate::reading::{
+    Merge, Reading, cut_windows, end_plus_sum, merge, shortlist, window_scores, window_scores_listed,
+};
 use ignis_core::locate::render::{in_paragraphs, labelled, rows_first_lines};
 use ignis_core::locate::{
-    Compression, FOUND_QUESTION, FOUND_THRESHOLD, Kind, LocateCalibration, NONE_LINE, NONE_SENTENCE, POINTER_SHARE,
-    RANKING_LEN, SHORTLIST_LEN, SHORTLIST_TEMPLATES, found_by_none, found_log,
+    Compression, FOUND_QUESTION, FoundRule, Kind, LocateCalibration, NONE_LINE, NONE_SENTENCE, Narrowing, POINTER_SHARE,
+    RANKING_LEN, Route, SHORTLIST_LEN, SHORTLIST_TEMPLATES, found_by_none, found_log, picked_question,
 };
-use ignis_core::pointing::AttentionScores;
+use ignis_core::pointing::{AttentionScores, PointingHead};
 
 use super::{
-    Answer, Collect, Evidence, LocateCompression, LocateKind, LocateMethod, LocatePointer, LocatePrompt, LocateRank,
-    OrderedValue, PreparedOption, PreparedQuestion, QuestionKind, Reasoning, Refusal, Rendered, Reply, failed, in_waves,
-    keep_reasoning_prompts, led, render, render_reading, too_few_segments, within_context,
+    Answer, Collect, DEFAULT_UNDETERMINED_WORDING, Evidence, LocateCompression, LocateKind, LocateMethod, LocatePointer,
+    LocatePrompt, LocateRank, OrderedValue, PreparedOption, PreparedQuestion, QuestionKind, Reasoning, Refusal, Rendered,
+    Reply, Undetermined, UndeterminedOption, failed, in_waves, keep_reasoning_prompts, led, render, render_reading,
+    too_few_segments, within_context,
 };
 
 /// Keys a window leaves unused below `LOCATE_WINDOW_KEYS` — at most an
@@ -62,9 +74,18 @@ const WINDOW_MARGIN: u32 = 256;
 /// A text the heads read, cut into windows (spec 22 § Windows), each with
 /// its content-free baseline — shared by every question that reads it.
 struct Text {
-    reading: Reading,
+    narrowing: Narrowing,
     merge: Merge,
-    heads: usize,
+    /// The heads its prefills read rows of, each once, in the rows' order
+    /// ([`LocateCalibration::heads_read`]).
+    heads: Vec<PointingHead>,
+    /// The end heads' rows and the sum heads' among them: where each
+    /// reading of [`Narrowing::EndPlusSum`] finds its own.
+    end_rows: Vec<usize>,
+    sum_rows: Vec<usize>,
+    /// Whether a row may hold keys the attention did not read
+    /// ([`LocateCalibration::listed_keys`]).
+    listed: bool,
     /// The segments of the text, windowed or not.
     segments: usize,
     windows: Vec<Window>,
@@ -108,6 +129,9 @@ pub(super) struct Planned {
     within: String,
     kind: Kind,
     compression: Compression,
+    /// How this file serves its kind read its way (GitHub #1012): the
+    /// narrowing, the `found` rule and its cut.
+    route: Route,
     /// The target's segments as the caller sent them, and as text.
     values: Vec<OrderedValue>,
     texts: Vec<String>,
@@ -148,33 +172,20 @@ pub(super) struct Stats {
     pub(super) candidates: Vec<Vec<usize>>,
     pub(super) p_none: Option<f64>,
     pub(super) p_yes: Option<f64>,
+    /// The undetermined option's share in the last `choice`, where `found`
+    /// is read by it (GitHub #1012).
+    pub(super) undetermined: Option<f64>,
     /// The plan's host time — the fold, when this question made it, and
     /// every render asked before the first prefill — in milliseconds.
     pub(super) plan_ms: f64,
 }
 
 impl Planned {
-    fn reading(&self) -> Reading {
-        match self.kind {
-            Kind::Prose => Reading::Sum,
-            Kind::Log | Kind::Records => Reading::End,
-        }
-    }
-
     fn merge(&self) -> Merge {
         match self.kind {
             Kind::Prose => Merge::Prose,
             Kind::Log | Kind::Records => Merge::Records,
         }
-    }
-
-    /// Whether this route carries `found` (spec 22 § Not found): the three
-    /// measured ones.
-    fn finds(&self) -> bool {
-        matches!(
-            (self.kind, self.compression),
-            (Kind::Log, Compression::TemplateFold) | (Kind::Prose, Compression::None) | (Kind::Records, Compression::None)
-        )
     }
 
     fn fail(&mut self, answer: Answer) {
@@ -206,6 +217,7 @@ pub(super) async fn plan(
     slot: usize,
     kind: Kind,
     compression: Compression,
+    route: Route,
     calibration: LocateCalibration,
     model: Option<String>,
     shared: &mut Shared,
@@ -239,6 +251,7 @@ pub(super) async fn plan(
         within: within.clone(),
         kind,
         compression,
+        route,
         values,
         texts,
         steps: Steps::Read,
@@ -270,7 +283,7 @@ pub(super) async fn plan(
                 let lines: Vec<String> = folded.fold.level1.iter().map(|line| one_line(line)).collect();
                 let key = format!("level1\u{0}{within}");
                 let text = open_level(server, shared, key, &lines, true, calibration, model.clone(), id).await?;
-                planned.prompts = prompts_for(server, &shared.texts[text], &planned.instruction, calibration, model, id).await?;
+                planned.prompts = prompts_for(server, &shared.texts[text], &planned.instruction, model, id).await?;
                 planned.first = Some(text);
             }
             planned.steps = Steps::Folded(folded);
@@ -280,16 +293,25 @@ pub(super) async fn plan(
             let text = match shared.by_key.get(&key) {
                 Some(&text) => text,
                 None => {
-                    let reading = planned.reading();
-                    let opened =
-                        open_text(server, state, &within, reading, planned.merge(), 2, false, calibration, model.clone(), id)
-                            .await?;
+                    let opened = open_text(
+                        server,
+                        state,
+                        &within,
+                        route.narrowing,
+                        planned.merge(),
+                        2,
+                        false,
+                        calibration,
+                        model.clone(),
+                        id,
+                    )
+                    .await?;
                     shared.texts.push(opened);
                     shared.by_key.insert(key, shared.texts.len() - 1);
                     shared.texts.len() - 1
                 }
             };
-            planned.prompts = prompts_for(server, &shared.texts[text], &planned.instruction, calibration, model, id).await?;
+            planned.prompts = prompts_for(server, &shared.texts[text], &planned.instruction, model, id).await?;
             planned.first = Some(text);
         }
     }
@@ -316,7 +338,7 @@ async fn open_level(
     }
     let state = OrderedValue::String(lines.join("\n"));
     let opened =
-        open_text(server, &state, "", Reading::End, Merge::Records, 1, within_the_context, calibration, model, id).await?;
+        open_text(server, &state, "", Narrowing::End, Merge::Records, 1, within_the_context, calibration, model, id).await?;
     shared.texts.push(opened);
     shared.by_key.insert(key, shared.texts.len() - 1);
     Ok(shared.texts.len() - 1)
@@ -329,13 +351,15 @@ async fn open_level(
 /// load whose context would not hold that many keys with the prompt around
 /// them: the text's length is bounded by the request, not the context.
 /// `within_the_context` refuses a text whose whole render is past the
-/// context instead of windowing it.
+/// context instead of windowing it, and a calibration that reads no second
+/// window ([`LocateCalibration::windows`], GitHub #1012) refuses one past a
+/// window (`locate_too_long`).
 #[allow(clippy::too_many_arguments)]
 async fn open_text(
     server: &crate::Server,
     state: &OrderedValue,
     within: &str,
-    reading: Reading,
+    narrowing: Narrowing,
     merge_rule: Merge,
     least: usize,
     within_the_context: bool,
@@ -343,8 +367,25 @@ async fn open_text(
     model: Option<String>,
     id: &str,
 ) -> Result<Text, Refusal> {
-    let heads = calibration.heads_for(reading);
-    let whole = render_reading(server, state, within, &content_free(), id, model.clone(), heads).await?;
+    let heads = calibration.heads_read(narrowing);
+    let rows_of = |set: &[PointingHead]| -> Vec<usize> {
+        match narrowing {
+            Narrowing::EndPlusSum => set.iter().map(|head| heads.iter().position(|h| h == head).expect("read")).collect(),
+            Narrowing::End | Narrowing::Sum => Vec::new(),
+        }
+    };
+    let (end_rows, sum_rows) = (rows_of(calibration.end_heads), rows_of(calibration.heads));
+    let text = |windows| Text {
+        narrowing,
+        merge: merge_rule,
+        heads: heads.clone(),
+        end_rows: end_rows.clone(),
+        sum_rows: sum_rows.clone(),
+        listed: calibration.listed_keys,
+        segments: 0,
+        windows,
+    };
+    let whole = render_reading(server, state, within, &content_free(), id, model.clone(), &heads).await?;
     too_few_segments(id, &whole.keys, least)?;
     if within_the_context {
         within_context(server, id, &whole)?;
@@ -356,7 +397,16 @@ async fn open_text(
         within_context(server, id, &whole)?;
         let LocatePrompt { ready, span, keys, .. } = whole;
         let window = Window { first: 0, state: state.clone(), within: within.to_owned(), span, keys, baseline: Some(ready), rows: None };
-        return Ok(Text { reading, merge: merge_rule, heads: heads.len(), segments, windows: vec![window] });
+        return Ok(Text { segments, ..text(vec![window]) });
+    }
+    if !calibration.windows {
+        return Err(Refusal::new(
+            "locate_too_long",
+            format!(
+                "question {id:?}: the target spans {} keys, past the {window} this artifact's heads read in one window, and it reads no second one",
+                whole.span.len()
+            ),
+        ));
     }
     // Each segment's keys in the whole render, its separator included: what
     // a window of it will cost.
@@ -394,7 +444,7 @@ async fn open_text(
             OrderedValue::Array(items) => OrderedValue::Array(items[range.clone()].to_vec()),
             _ => unreachable!("a segmented target is a string or an array"),
         };
-        let baseline = render_reading(server, &window_state, "", &content_free(), id, model.clone(), heads).await?;
+        let baseline = render_reading(server, &window_state, "", &content_free(), id, model.clone(), &heads).await?;
         if baseline.span.len() > window {
             // A window holds one segment past the budget only when that
             // segment alone is: nothing smaller can be cut from it.
@@ -416,7 +466,7 @@ async fn open_text(
         let LocatePrompt { ready, span, keys, .. } = baseline;
         windows.push(Window { first: range.start, state: window_state, within: String::new(), span, keys, baseline: Some(ready), rows: None });
     }
-    Ok(Text { reading, merge: merge_rule, heads: heads.len(), segments, windows })
+    Ok(Text { segments, ..text(windows) })
 }
 
 /// A question's reading prompt over every window of `text`, each checked
@@ -427,14 +477,13 @@ async fn prompts_for(
     server: &crate::Server,
     text: &Text,
     instruction: &OrderedValue,
-    calibration: LocateCalibration,
     model: Option<String>,
     id: &str,
 ) -> Result<Vec<Option<Rendered>>, Refusal> {
-    let heads = calibration.heads_for(text.reading);
     let mut prompts = Vec::with_capacity(text.windows.len());
     for window in &text.windows {
-        let mut prompt = render_reading(server, &window.state, &window.within, instruction, id, model.clone(), heads).await?;
+        let mut prompt =
+            render_reading(server, &window.state, &window.within, instruction, id, model.clone(), &text.heads).await?;
         within_context(server, id, &prompt)?;
         if (&prompt.span, &prompt.keys) != (&window.span, &window.keys) {
             prompt.ready.answered = Some(failed(
@@ -499,15 +548,55 @@ fn rows_of(reply: Reply) -> Result<AttentionScores, Answer> {
     }
 }
 
+/// `rows`' rows of the heads at `at`, in that order: `[heads][span]`
+/// row-major as the readout returns them. Empty when the rows are not a
+/// whole number of the text's heads, which the reading then refuses.
+fn rows_at(rows: &[f32], heads: usize, at: &[usize]) -> Vec<f32> {
+    if heads == 0 || rows.len() % heads != 0 {
+        return Vec::new();
+    }
+    let span = rows.len() / heads;
+    at.iter().flat_map(|&h| rows[h * span..(h + 1) * span].iter().copied()).collect()
+}
+
+/// One window's reading of `question`'s rows against `baseline`'s, as the
+/// text's narrowing reads it: the end or the sum reading of every head it
+/// read, or both readings of their own heads (GitHub #1012); over rows that
+/// may hold keys the attention did not read where the calibration says so.
+fn window_readings(text: &Text, question: &[f32], baseline: &[f32], keys: &[Option<Range<usize>>]) -> Option<Vec<Vec<f64>>> {
+    let read = |question: &[f32], baseline: &[f32], heads: usize, reading: Reading| match text.listed {
+        true => window_scores_listed(question, baseline, heads, keys, reading),
+        false => window_scores(question, baseline, heads, keys, reading),
+    };
+    let heads = text.heads.len();
+    match text.narrowing {
+        Narrowing::End => Some(vec![read(question, baseline, heads, Reading::End)?]),
+        Narrowing::Sum => Some(vec![read(question, baseline, heads, Reading::Sum)?]),
+        Narrowing::EndPlusSum => {
+            let (end, sum) = (&text.end_rows, &text.sum_rows);
+            let end = read(&rows_at(question, heads, end), &rows_at(baseline, heads, end), end.len(), Reading::End)?;
+            let sum = read(&rows_at(question, heads, sum), &rows_at(baseline, heads, sum), sum.len(), Reading::Sum)?;
+            Some(vec![end, sum])
+        }
+    }
+}
+
 /// A question's merged reading of `text`: every window's rows read against
 /// its baseline's ([`window_scores`]), merged ([`merge`]); `None` for a segment
 /// no window read. Or the failure of the first window that did not read.
+/// GitHub #1012: under [`Narrowing::EndPlusSum`] the end and sum readings
+/// are merged each on its own and summed over the segments that own keys
+/// ([`end_plus_sum`]).
 fn scores_of(
     text: &Text,
     index: usize,
     rows: &HashMap<(usize, usize), Result<AttentionScores, Answer>>,
 ) -> Result<(Vec<f64>, Vec<bool>), Answer> {
-    let mut windows = Vec::with_capacity(text.windows.len());
+    let readings = match text.narrowing {
+        Narrowing::EndPlusSum => 2,
+        Narrowing::End | Narrowing::Sum => 1,
+    };
+    let mut windows: Vec<Vec<(usize, Vec<f64>)>> = vec![Vec::with_capacity(text.windows.len()); readings];
     let mut owned = vec![false; text.segments];
     for (w, window) in text.windows.iter().enumerate() {
         let asked = match rows.get(&(index, w)) {
@@ -524,24 +613,32 @@ fn scores_of(
             None => return Err(failed("not_completed", "this `locate`'s content-free baseline was never read".to_owned())),
         };
         let read = match (asked.set_rows.as_deref(), baseline.set_rows.as_deref()) {
-            (Some(q), Some(na)) => window_scores(q, na, text.heads, &window.keys, text.reading),
+            (Some(q), Some(na)) => window_readings(text, q, na, &window.keys),
             _ => None,
         };
         let Some(scores) = read else {
             return Err(failed(
                 "attention_malformed",
                 format!(
-                    "the heads' rows were not {} whole rows over a window's key span in both this question's prefill and its content-free baseline's",
-                    text.heads
+                    "the heads' rows were not {} whole rows over a window's key span in both this question's prefill and its content-free baseline's, with a key read",
+                    text.heads.len()
                 ),
             ));
         };
         for (j, keys) in window.keys.iter().enumerate() {
             owned[window.first + j] = keys.is_some();
         }
-        windows.push((window.first, scores));
+        for (reading, scores) in windows.iter_mut().zip(scores) {
+            reading.push((window.first, scores));
+        }
     }
-    Ok((merge(text.merge, text.segments, &windows), owned))
+    let merged: Vec<Vec<f64>> = windows.iter().map(|reading| merge(text.merge, text.segments, reading)).collect();
+    let scores = match merged.as_slice() {
+        [end, sum] => end_plus_sum(end, sum, &owned),
+        [one] => one.clone(),
+        _ => unreachable!("one reading, or the end and the sum"),
+    };
+    Ok((scores, owned))
 }
 
 /// A labelled `choice` over `count` candidates the evidence names by
@@ -580,16 +677,59 @@ fn choice_step(
     }
 }
 
-/// The yes/no a folded log's last request asks (spec 22 § Not found).
-fn found_step(id: &str, instruction: &OrderedValue, alphabet: &ignis_core::decision::AnswerAlphabet) -> PreparedQuestion {
-    let asked = match instruction {
+/// The labelled `choice` over `count` candidates with the **undetermined
+/// option** under `hidden` (GitHub #1012, [`FoundRule::Undetermined`]): in
+/// its default wording, the one GitHub #1019 measured, whatever the server's
+/// `decide.undetermined_wording` says.
+fn hidden_step(
+    id: &str,
+    instruction: &OrderedValue,
+    alphabet: &ignis_core::decision::AnswerAlphabet,
+    count: usize,
+) -> PreparedQuestion {
+    let step = choice_step(id, instruction, alphabet, count, None);
+    let answer = alphabet.take(count + 1).expect("the alphabet was checked at plan")[count].clone();
+    PreparedQuestion {
+        undetermined: Some(UndeterminedOption {
+            setting: Undetermined::Hidden,
+            description: DEFAULT_UNDETERMINED_WORDING.to_owned(),
+            answer,
+        }),
+        ..step
+    }
+}
+
+/// An instruction as a yes/no's text carries it.
+fn instruction_text(instruction: &OrderedValue) -> String {
+    match instruction {
         OrderedValue::String(text) => text.clone(),
         other => other.to_text(),
-    };
+    }
+}
+
+/// The yes/no a folded log's last request asks (spec 22 § Not found).
+fn found_step(id: &str, instruction: &OrderedValue, alphabet: &ignis_core::decision::AnswerAlphabet) -> PreparedQuestion {
+    yes_no(id, format!("{FOUND_QUESTION}{}", instruction_text(instruction)), alphabet)
+}
+
+/// The yes/no on the pick labelled `label` (GitHub #1012,
+/// [`FoundRule::Picked`]): asked once its `choice` has picked, over the same
+/// labelled text.
+fn picked_step(
+    id: &str,
+    instruction: &OrderedValue,
+    label: &str,
+    alphabet: &ignis_core::decision::AnswerAlphabet,
+) -> PreparedQuestion {
+    yes_no(id, picked_question(label, &instruction_text(instruction)), alphabet)
+}
+
+/// A yes/no step asking `asked`.
+fn yes_no(id: &str, asked: String, alphabet: &ignis_core::decision::AnswerAlphabet) -> PreparedQuestion {
     PreparedQuestion {
         id: id.to_owned(),
         kind: QuestionKind::Noul,
-        instructions: OrderedValue::String(format!("{FOUND_QUESTION}{asked}")),
+        instructions: OrderedValue::String(asked),
         options: super::NOUL_DEFAULT
             .iter()
             .map(|(name, description)| PreparedOption { name: (*name).to_owned(), description: (*description).to_owned() })
@@ -637,6 +777,8 @@ struct Last {
     labels: Vec<String>,
     /// Each label's segment of the target.
     segments: Vec<usize>,
+    /// The labelled text its steps are asked over.
+    evidence: Evidence,
     steps: Vec<PreparedQuestion>,
     prompts: Vec<Rendered>,
 }
@@ -757,7 +899,7 @@ pub(super) async fn answer_all(
             let opened =
                 open_level(server, &mut shared, key, &lines, false, calibration, model.clone(), &question.id).await;
             let prompts = match opened {
-                Ok(text) => prompts_for(server, &shared.texts[text], &question.instruction, calibration, model.clone(), &question.id)
+                Ok(text) => prompts_for(server, &shared.texts[text], &question.instruction, model.clone(), &question.id)
                     .await
                     .map(|prompts| (text, prompts)),
                 Err(refusal) => Err(refusal),
@@ -831,24 +973,55 @@ pub(super) async fn answer_all(
             }
         }
     }
-    let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
-    let leaders: Vec<_> = leaders.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
-    let followers: Vec<_> = followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
     let mut replies: HashMap<(usize, usize), Answer> = HashMap::new();
     let mut reasonings: HashMap<(usize, usize), Reasoning> = HashMap::new();
-    let mut answered = in_waves(server, leaders, class).await;
-    answered.extend(in_waves(server, followers, class).await);
-    for (slot, reply) in answered {
-        let step = (slot / STEPS, slot % STEPS);
-        let answer = match reply {
-            Reply::Reasoned(answer, reasoning) => {
-                reasonings.insert(step, reasoning);
-                answer
-            }
-            reply => answer_of(reply),
+    let mut take = |answered: Vec<(usize, Reply)>, replies: &mut HashMap<(usize, usize), Answer>| {
+        for (slot, reply) in answered {
+            let step = (slot / STEPS, slot % STEPS);
+            let answer = match reply {
+                Reply::Reasoned(answer, reasoning) => {
+                    reasonings.insert(step, reasoning);
+                    answer
+                }
+                reply => answer_of(reply),
+            };
+            replies.insert(step, answer);
+        }
+    };
+    let answered = {
+        let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
+        let leaders: Vec<_> = leaders.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
+        in_waves(server, leaders, class).await
+    };
+    take(answered, &mut replies);
+    // GitHub #1012: the yes/no on each pick, once its `choice` has picked,
+    // over the same labelled text — a follower that claims it.
+    for (index, (question, last)) in questions.iter_mut().zip(lasts.iter_mut()).enumerate() {
+        let Some(last) = last.as_mut().filter(|_| question.route.found == FoundRule::Picked) else {
+            continue;
         };
-        replies.insert(step, answer);
+        // A `choice` that failed is the question's failure, which
+        // `assemble` reads.
+        let Some(Ok((p, _))) = replies.get(&(index, 0)).map(|reply| probabilities(reply, &last.labels)) else {
+            continue;
+        };
+        let step = picked_step(&question.id, &question.instruction, &last.labels[pick(&p)], &server.active().alphabet);
+        match render(server, &last.evidence, &step, model.clone(), false).await {
+            Ok(ready) => {
+                spent = spent.saturating_add(ready.prompt_tokens);
+                question.tokens = question.tokens.saturating_add(ready.prompt_tokens);
+                followers.push((index * STEPS + last.steps.len(), ready));
+                last.steps.push(step);
+            }
+            Err(refusal) => question.fail(failed(refusal.code, refusal.message)),
+        }
     }
+    let answered = {
+        let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
+        let followers: Vec<_> = followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
+        in_waves(server, followers, class).await
+    };
+    take(answered, &mut replies);
 
     let mut out = Vec::with_capacity(count);
     for (index, (mut question, last)) in questions.into_iter().zip(lasts).enumerate() {
@@ -863,6 +1036,7 @@ pub(super) async fn answer_all(
         let summary = Summary {
             kind: question.kind,
             compression: question.compression,
+            cut: question.route.cut,
             stats: std::mem::take(&mut question.stats),
             tokens: question.tokens,
             reasoning,
@@ -935,12 +1109,20 @@ async fn last_request(
             (labelled(&lines, &labels), segments)
         }
     };
-    let mut steps = vec![choice_step(&question.id, &question.instruction, &server.active().alphabet, segments.len(), None)];
-    if question.finds() {
+    let alphabet = &server.active().alphabet;
+    let mut steps = match question.route.found {
+        // GitHub #1012: one request, its pick and its `found` both.
+        FoundRule::Undetermined => vec![hidden_step(&question.id, &question.instruction, alphabet, segments.len())],
+        // The plain `choice`; under `Picked` its yes/no follows its answer.
+        FoundRule::Unmeasured | FoundRule::Picked | FoundRule::NoneOption => {
+            vec![choice_step(&question.id, &question.instruction, alphabet, segments.len(), None)]
+        }
+    };
+    if question.route.found == FoundRule::NoneOption {
         let none = if question.kind == Kind::Prose { NONE_SENTENCE } else { NONE_LINE };
-        steps.push(choice_step(&question.id, &question.instruction, &server.active().alphabet, segments.len(), Some(none)));
+        steps.push(choice_step(&question.id, &question.instruction, alphabet, segments.len(), Some(none)));
         if question.compression == Compression::TemplateFold {
-            steps.push(found_step(&question.id, &question.instruction, &server.active().alphabet));
+            steps.push(found_step(&question.id, &question.instruction, alphabet));
         }
     }
     // GitHub #1003: asked with an effort, each of these steps reasons before
@@ -956,7 +1138,7 @@ async fn last_request(
             .map_err(|refusal| failed(refusal.code, refusal.message))?;
         prompts.push(ready);
     }
-    Ok(Last { labels: labels[..segments.len()].to_vec(), segments, steps, prompts })
+    Ok(Last { labels: labels[..segments.len()].to_vec(), segments, evidence, steps, prompts })
 }
 
 /// The first `k` candidates of a question's merged reading of text
@@ -975,6 +1157,8 @@ fn shortlisted(
 pub(super) struct Summary {
     pub(super) kind: Kind,
     pub(super) compression: Compression,
+    /// The cut its `found` was read against (GitHub #1012).
+    pub(super) cut: f64,
     pub(super) stats: Stats,
     /// Prompt tokens this question's own steps spent (its baselines aside).
     pub(super) tokens: u32,
@@ -988,8 +1172,8 @@ pub(super) struct Summary {
 /// A question's answer from its last request (spec 22 § The wire): the pick
 /// and its value, the ranking and the pointers on the scale of `scale` —
 /// the fold's level-1 pick probability, 1 without one — and `found` where
-/// the route carries it. Below [`FOUND_THRESHOLD`] nothing is named and the
-/// ranking stays.
+/// the route carries it, read by its rule (GitHub #1012). Below the route's
+/// cut nothing is named and the ranking stays.
 fn assemble(
     question: &mut Planned,
     last: &Last,
@@ -1003,13 +1187,21 @@ fn assemble(
             .cloned()
             .unwrap_or_else(|| failed("not_completed", "a step of this `locate`'s last request was never asked".to_owned()))
     };
-    let plain = match probabilities(&reply(0), &last.labels) {
+    let yes = |answer: Answer| match answer {
+        Answer::Noul { noul, .. } => Ok(noul),
+        failure @ Answer::Error { .. } => Err(failure),
+        _ => Err(failed("not_a_readout", "a locate's yes/no came back as something else".to_owned())),
+    };
+    let first = reply(0);
+    // The candidates' shares: under `Undetermined`, shares of the whole, as
+    // its study read them.
+    let plain = match probabilities(&first, &last.labels) {
         Ok((p, _)) => p,
         Err(failure) => return failure,
     };
-    let found = match question.finds() {
-        false => None,
-        true => {
+    let found = match question.route.found {
+        FoundRule::Unmeasured => None,
+        FoundRule::NoneOption => {
             let p_none = match probabilities(&reply(1), &last.labels) {
                 Ok((_, p_none)) => p_none.unwrap_or(0.0),
                 Err(failure) => return failure,
@@ -1017,16 +1209,30 @@ fn assemble(
             question.stats.p_none = Some(p_none);
             match question.compression {
                 Compression::TemplateFold => {
-                    let p_yes = match reply(2) {
-                        Answer::Noul { noul, .. } => noul,
-                        failure @ Answer::Error { .. } => return failure,
-                        _ => return failed("not_a_readout", "a locate's yes/no came back as something else".to_owned()),
+                    let p_yes = match yes(reply(2)) {
+                        Ok(p_yes) => p_yes,
+                        Err(failure) => return failure,
                     };
                     question.stats.p_yes = Some(p_yes);
                     Some(found_log(p_none, p_yes))
                 }
                 Compression::None => Some(found_by_none(p_none)),
             }
+        }
+        FoundRule::Undetermined => {
+            let Answer::Choice { undetermined: Some(share), .. } = first else {
+                return failed("not_a_readout", "a locate's last `choice` came back without its undetermined share".to_owned());
+            };
+            question.stats.undetermined = Some(share);
+            Some(1.0 - share)
+        }
+        FoundRule::Picked => {
+            let p_yes = match yes(reply(1)) {
+                Ok(p_yes) => p_yes,
+                Err(failure) => return failure,
+            };
+            question.stats.p_yes = Some(p_yes);
+            Some(p_yes)
         }
     };
     // By probability, the earlier candidate first on a tie.
@@ -1036,7 +1242,7 @@ fn assemble(
     let ranking: Vec<LocateRank> =
         order.iter().take(RANKING_LEN).map(|&at| LocateRank { segment: last.segments[at], share: share(at) }).collect();
     let best = order[0];
-    let named = found.is_none_or(|found| found >= FOUND_THRESHOLD);
+    let named = question.route.names(found);
     let pointers: Vec<LocatePointer> = match named {
         false => Vec::new(),
         true => order
@@ -1068,7 +1274,17 @@ fn assemble(
 mod tests {
     use super::*;
 
+    /// The 27B's route for `kind` read with `compression` (spec 22).
+    fn spec_22(kind: Kind, compression: Compression) -> Route {
+        let the_27b = ignis_core::pointing::calibrated_artifacts().next().expect("the 27B");
+        ignis_core::locate::calibration(the_27b).expect("calibrated").routes.get(kind, compression).expect("served")
+    }
+
     fn question(kind: Kind, compression: Compression, values: &[&str]) -> Planned {
+        routed(kind, compression, spec_22(kind, compression), values)
+    }
+
+    fn routed(kind: Kind, compression: Compression, route: Route, values: &[&str]) -> Planned {
         Planned {
             slot: 0,
             id: "q".to_owned(),
@@ -1076,6 +1292,7 @@ mod tests {
             within: String::new(),
             kind,
             compression,
+            route,
             values: values.iter().map(|v| OrderedValue::String((*v).to_owned())).collect(),
             texts: values.iter().map(|v| (*v).to_owned()).collect(),
             steps: Steps::Read,
@@ -1092,7 +1309,8 @@ mod tests {
 
     fn last(segments: &[usize]) -> Last {
         let labels: Vec<String> = ["A", "B", "C", "D"][..segments.len()].iter().map(|l| (*l).to_owned()).collect();
-        Last { labels, segments: segments.to_vec(), steps: Vec::new(), prompts: Vec::new() }
+        let evidence = Evidence::Json(OrderedValue::String(String::new()));
+        Last { labels, segments: segments.to_vec(), evidence, steps: Vec::new(), prompts: Vec::new() }
     }
 
     fn choice(pairs: &[(&str, f64)]) -> Answer {
@@ -1185,6 +1403,73 @@ mod tests {
         .into();
         let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
         assert_eq!(answer["code"], "not_completed");
+    }
+
+    /// Qwen4-35B-A3B's trellis file's log read whole (GitHub #1012):
+    /// `found` by the undetermined option, at the cut its study chose.
+    fn undetermined_route() -> Route {
+        Route { found: FoundRule::Undetermined, cut: 0.0029949, segments: Some(10_500), narrowing: Narrowing::End }
+    }
+
+    fn hidden(pairs: &[(&str, f64)], undetermined: f64) -> Answer {
+        Answer::Choice {
+            choice: Some(pairs[0].0.to_owned()),
+            probabilities: pairs.iter().map(|(k, p)| ((*k).to_owned(), *p)).collect(),
+            confidence: pairs[0].1,
+            undetermined: Some(undetermined),
+        }
+    }
+
+    /// GitHub #1012: under the undetermined option `found` is one minus its
+    /// share, read from the one request that picked, whose shares of the
+    /// whole are the ranking's and the pointers'.
+    #[test]
+    fn found_by_the_undetermined_option_is_one_minus_its_share_in_the_choice_that_picked() {
+        let mut q = routed(Kind::Log, Compression::None, undetermined_route(), &["a", "b", "c"]);
+        let last = last(&[0, 2]);
+        let replies: HashMap<(usize, usize), Answer> = [((0, 0), hidden(&[("A", 0.1), ("B", 0.85)], 0.05))].into();
+        let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+        assert!((answer["found"].as_f64().unwrap() - 0.95).abs() < 1e-12, "{answer}");
+        assert_eq!((answer["segment"].as_u64(), answer["value"].as_str()), (Some(2), Some("c")), "{answer}");
+        assert!((answer["confidence"].as_f64().unwrap() - 0.85).abs() < 1e-12, "a share of the whole: {answer}");
+        assert_eq!(answer["pointers"].as_array().unwrap().len(), 2, "0.85 and 0.1: {answer}");
+        assert_eq!(q.stats.undetermined, Some(0.05));
+    }
+
+    /// Below the route's cut — a hair under, where spec 22's 0.5 would
+    /// name it twice over — nothing is named and the ranking stays.
+    #[test]
+    fn below_its_files_cut_a_locate_names_nothing_and_keeps_its_ranking() {
+        let mut q = routed(Kind::Log, Compression::None, undetermined_route(), &["a", "b", "c"]);
+        let last = last(&[0, 2]);
+        let replies: HashMap<(usize, usize), Answer> = [((0, 0), hidden(&[("A", 0.0015), ("B", 0.0015)], 0.9971))].into();
+        let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+        assert!(answer["found"].as_f64().unwrap() < 0.0029949, "{answer}");
+        assert_eq!((answer["segment"].clone(), answer["pointers"].clone()), (serde_json::Value::Null, serde_json::json!([])));
+        assert_eq!(answer["ranking"][0]["segment"], 0, "the earlier on a tie: {answer}");
+        // At the cut it names.
+        let replies: HashMap<(usize, usize), Answer> = [((0, 0), hidden(&[("A", 0.001), ("B", 0.002)], 0.997))].into();
+        let mut q = routed(Kind::Log, Compression::None, undetermined_route(), &["a", "b", "c"]);
+        let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+        assert_eq!(answer["segment"], 2, "{answer}");
+    }
+
+    /// GitHub #1012: under the yes/no on the pick, `found` is its `p_yes`.
+    #[test]
+    fn found_by_the_yes_no_on_the_pick_is_its_yes() {
+        let route = Route { found: FoundRule::Picked, cut: 0.0276, segments: Some(30_000), narrowing: Narrowing::End };
+        let mut q = routed(Kind::Log, Compression::TemplateFold, route, &["a", "b", "c"]);
+        let last = last(&[0, 1]);
+        let replies: HashMap<(usize, usize), Answer> =
+            [((0, 0), choice(&[("A", 0.3), ("B", 0.7)])), ((0, 1), Answer::Noul { noul: 0.02, undetermined: None })].into();
+        let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+        assert_eq!(answer["found"].as_f64(), Some(0.02), "{answer}");
+        assert_eq!(answer["segment"], serde_json::Value::Null, "0.02 is under the cut: {answer}");
+        assert_eq!(q.stats.p_yes, Some(0.02));
+        let replies: HashMap<(usize, usize), Answer> =
+            [((0, 0), choice(&[("A", 0.3), ("B", 0.7)])), ((0, 1), Answer::Noul { noul: 0.4, undetermined: None })].into();
+        let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+        assert_eq!((answer["found"].as_f64(), answer["segment"].as_u64()), (Some(0.4), Some(1)), "{answer}");
     }
 
     #[test]

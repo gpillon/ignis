@@ -120,9 +120,10 @@ the stronger evidence.
 - The wire shape is a third party's, and the [Decisions](../api/decide.md) page
   says so.
 - The 27B answers every question. Qwen4-35B-A3B and Flash-Next answer, from
-  0.12.2, all but `locate` and a `box` read off the attention heads, and on
-  Flash-Next a `point` read off them; Qwen4-35B-A3B's heads answer a `point`
-  on an image of at least its file's size
+  0.12.2, all but a `box` read off the attention heads, and on Flash-Next a
+  `locate` and a `point` read off them; Qwen4-35B-A3B's heads answer a
+  `point` on an image of at least its file's size, and a `locate` over logs
+  and records, prose aside
   ([which models answer](../api/decide.md#which-models-answer)).
 
 ## Read more
