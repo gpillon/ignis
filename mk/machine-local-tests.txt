@@ -40,6 +40,7 @@ crates/server/tests/server_cpu/checkpoint_lineage.rs
 crates/server/tests/server_cpu/decide_locate_prompt.rs
 crates/server/tests/server_cpu/decide_part_ends.rs
 crates/server/tests/server_cpu/decide_prompt_tail.rs
+crates/server/tests/server_cpu/flash_next_grammar_real_tokenizer.rs
 crates/server/tests/server_cpu/image_encoder_input.rs
 crates/server/tests/server_cpu/instruction_policies.rs
 crates/server/tests/server_cpu/locate_segments.rs
