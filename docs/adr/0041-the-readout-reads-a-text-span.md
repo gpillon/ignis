@@ -25,7 +25,8 @@ question, never a partial set.
   reserves, in the one scratch arena, one score per key of the widest span a `locate` reads in one prefill, the
   set's results and the rows, counted as the prefill scratch's rather than as vision's; a vision load shares it, the
   image's scores needing only what the text scores do not already hold. The VRAM plan states it, and a prefill that
-  asks for no readout allocates and launches nothing new.
+  asks for no readout allocates and launches nothing new. Qwen4-35B-A3B's program reserves nothing: its rows are host
+  memory (GitHub #1020).
 - **The vote is a calibrated constant keyed to the artifact's content hash**, beside the pointing head: its heads
   and its ceiling, the longest span it was measured to hold at. A load
   without an entry refuses `locate` and says so at

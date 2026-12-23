@@ -128,8 +128,9 @@ once. The cards were not all read on the same build:
   calls held in the form it writes them in, which 0.12.1 refuses. A video
   part is refused ([what it answers](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
 - From 0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer),
-  except a `locate` and a `point` or `box` read off the attention heads, which
-  stay the 27B's.
+  a [`locate`](../api/decide.md#a-locate-on-qwen4-35b-a3b) over logs and
+  records included, except a `point` or `box` read off the attention heads,
+  which stays the 27B's.
 - The 1,048,576-token context is a 24 or 32 GB card's. A 16 GB card serves
   524,288 tokens and a 12 GB one 262,144.
 - Below 24 GB part of the experts sits in host RAM, and writing is slower for

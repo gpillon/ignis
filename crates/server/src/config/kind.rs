@@ -276,6 +276,11 @@ count_kind!(
     Rows: u32, "rows", "row count"
 );
 count_kind!(
+    /// A count of a text's segments: a log's lines, an array's records
+    /// (GitHub #1012).
+    Segments: u32, "segments", "segment count"
+);
+count_kind!(
     /// A count of times a waiting request was passed.
     Passes: u32, "passes", "pass count"
 );
@@ -319,6 +324,34 @@ impl FieldKind for Fraction {
 
     fn render(value: &u32) -> Value {
         Value::from(f64::from(*value) / 1000.0)
+    }
+}
+
+/// A probability, `0` to `1`, kept as billionths so a group of them stays
+/// `Eq` (GitHub #1012): a cut on a `locate`'s `found` is chosen halfway
+/// between two observed values, as small as `0.002995`, which thousandths
+/// would round away. A ninth decimal place is the finest it keeps.
+pub struct Probability;
+
+impl Probability {
+    /// One, in the billionths it is kept in.
+    pub const ONE: u32 = 1_000_000_000;
+}
+
+impl FieldKind for Probability {
+    type Value = u32;
+    const TAG: &'static str = "probability";
+
+    fn parse(raw: &str) -> Result<u32, String> {
+        raw.parse::<f64>()
+            .ok()
+            .filter(|probability| (0.0..=1.0).contains(probability))
+            .map(|probability| (probability * f64::from(Self::ONE)).round() as u32)
+            .ok_or_else(|| format!("expects a probability from 0 to 1, got `{raw}`"))
+    }
+
+    fn render(value: &u32) -> Value {
+        Value::from(f64::from(*value) / f64::from(Self::ONE))
     }
 }
 

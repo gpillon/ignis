@@ -132,6 +132,7 @@ mod playground_http;
 mod qwen4_chat_http;
 mod qwen4_grammar_real_tokenizer;
 mod qwen4_http;
+mod qwen4_locate_http;
 mod responses_http;
 mod responses_real_template;
 mod responses_socket;

@@ -205,8 +205,9 @@ the machine it needs.
 - **Decisions**: from 0.12.2 it answers
   [`/v1/decide`](../api/decide.md#which-models-answer) as Qwen4-35B-A3B
   does, whose program it runs: the questions read from its logits and the
-  ones drawn under a constraint, not a `locate` nor a `point` or `box` read
-  off the attention heads (0.12.1 answers `model_unsupported` to every
+  ones drawn under a constraint, not a `point` or `box` read off the
+  attention heads, nor a `locate`, which Qwen4-35B-A3B's calibration answers
+  on its own files alone (0.12.1 answers `model_unsupported` to every
   decision).
 - **Structured output**: from 0.12.2 it serves
   [structured output](../api/structured-output.md) (`response_format`,
@@ -273,8 +274,9 @@ calls [tools](../api/chat-completions.md) in its own format. Its images go
 through its own vision tower, a part of its `.ignis` file
 ([Qwen4-35B-A3B's vision](../configuration/vision.md#qwen4-35b-a3b)). From
 0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer) too:
-the questions read from its logits and the ones drawn under a constraint, not
-a `locate` nor a `point` or `box` read off the attention heads (0.12.1
+the questions read from its logits and the ones drawn under a constraint, and
+a [`locate`](../api/decide.md#a-locate-on-qwen4-35b-a3b) over logs and
+records, not a `point` or `box` read off the attention heads (0.12.1
 answers `model_unsupported` to every decision), and serves
 [structured output](../api/structured-output.md) (`response_format`,
 `text.format`) and [held tools](../api/structured-output.md#held-tools-strict-true)

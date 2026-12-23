@@ -278,6 +278,15 @@ impl ActiveModel {
         self
     }
 
+    /// Serve a `locate` with the load's cuts and lengths (GitHub #1012), each
+    /// in place of its file's calibrated one where set
+    /// ([`ignis_core::locate::LocateCalibration::with_settings`]). On a load
+    /// with no `locate` calibration they do nothing.
+    pub fn with_locate_settings(mut self, settings: ignis_core::locate::LocateSettings) -> Self {
+        self.locate = self.locate.map(|calibration| calibration.with_settings(settings));
+        self
+    }
+
     /// Record what a switch would name to load this model again.
     pub fn with_source(mut self, source: ModelSource) -> Self {
         self.source = Some(source);

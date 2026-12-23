@@ -101,12 +101,13 @@ answer.
 | Model | What it answers |
 |---|---|
 | Qwen3.8-27B | every question |
-| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, and a `point` or `box` by the digit chain, on a text `state` and on an image |
-| Qwen3.8-Flash-Next, from 0.12.2 | the same as Qwen4-35B-A3B, whose program it runs |
+| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, and a `point` or `box` by the digit chain, on a text `state` and on an image; a `locate` over logs and records ([its own](#a-locate-on-qwen4-35b-a3b)) |
+| Qwen3.8-Flash-Next, from 0.12.2 | the same as Qwen4-35B-A3B, whose program it runs, but no `locate` |
 
-On Qwen4-35B-A3B and Flash-Next no attention head is calibrated, so a
-`locate` is refused with `422 locate_uncalibrated` and a `point` or `box`
-asked with `"method": "head"` with `422 pointing_head_unavailable`; a `point`
+On Flash-Next no attention head is calibrated, so a `locate` is refused with
+`422 locate_uncalibrated`; on Qwen4-35B-A3B a `locate` is answered over the
+kinds each file serves ([below](#a-locate-on-qwen4-35b-a3b)). On both, a `point` or `box`
+asked with `"method": "head"` is refused with `422 pointing_head_unavailable`; a `point`
 with no `method` is answered by the digit chain, a prefill and a round per
 token after the first.
 0.12.1 answers `model_unsupported` to every decision on these two models.
@@ -558,7 +559,8 @@ code, beside its siblings' answers, not a 422.
 again, in the same request, with one more option "no line (sentence) of the
 evidence answers the criterion", and for a folded log with a yes/no "Is there
 a line in the evidence that answers this question: …". `found` is `1 -
-p(none)` (averaged with the yes/no's `p(yes)` for a log). **Below 0.5** the
+p(none)` (averaged with the yes/no's `p(yes)` for a log): the 27B's rule;
+Qwen4-35B-A3B reads its own ([below](#a-locate-on-qwen4-35b-a3b)). **Below 0.5** the
 answer names nothing: `segment`, `value` and `confidence` are `null` and
 `pointers` is empty, but `ranking` still lists the candidates — apply your own
 threshold, or take the best guess knowingly. The other routes always name a
@@ -590,6 +592,98 @@ several sentences a two-part answer needs.
 - The Playground's **Decide** tab asks one (GitHub #277, #278): it counts the
   segments `within` cuts before you send, offers the kind, method and
   compression, and shows the answer's pointers and `found`.
+
+### A `locate` on Qwen4-35B-A3B
+
+From 0.12.2 Qwen4-35B-A3B answers a `locate` by the shortlist, with the 27B's
+request and answer, for each kind of evidence its study passed on the file
+loaded, up to the longest it was measured on, in one window
+([the study](../../findings/2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md)).
+Its heads, its `found` rule and its cuts are keyed to each file's content
+hash, as the 27B's are:
+
+| File | Log read whole (`"compression": "none"`) | Log folded (`template_fold`, a log's default) | Records | Prose |
+|---|---|---|---|---|
+| trellis (`qwen4_35b_a3b.ignis`) | to 10,500 lines; `found` by the undetermined option, cut 0.002995 | to 30,000 lines; `found` by the yes/no on the pick, cut 0.02763 | to 3,300 records; **no `found`** | refused |
+| NVFP4 (`qwen4_35b_a3b_nvfp4.ignis`) | to 10,500 lines; undetermined, cut 0.01173 | to 30,000 lines; undetermined, cut 0.01537 | to 3,300 records; undetermined, cut 0.1101 | refused |
+| uncensored trellis | refused | refused | to 3,300 records; **no `found`** | refused |
+| uncensored NVFP4 | refused | to 30,000 lines; undetermined, cut 0.01537 | refused | refused |
+
+What the study read, on fresh sets, against the 27B's floors as proportions
+(right: the segment named is the target): on the trellis file a log read
+whole 132 of 132 right, its absent questions flagged 82 of 132 with the
+target line removed and 29 of 44 written to have no answer; folded 155 of
+156, 110 of 156 and 42 of 52; records 94 of 96 right. On the NVFP4 file 131
+of 132, 80 of 132 and 29 of 44 read whole; 156 of 156, 121 of 156 and 40 of
+52 folded; records 90 of 96 right and 22 of 24 absent ones flagged. Each
+uncensored file serves, on its standard file's heads, rule and cut, what the
+same check passed on it: the trellis one's records 94 of 96, the NVFP4 one's
+folded logs 154 of 156, 109 of 156 and 39 of 52. Prose missed on every file:
+the right paragraph was picked, but the pointers named the second half of a
+two-part answer too rarely (paragraph F1 0.64 and 0.66 against 0.75).
+
+**How `found` is read.** The 27B's "none" option rejected right picks on
+this model (a paraphrased record picked at 0.99999 and then answered "none"
+at 0.84), so each kind reads the rule its study chose for it:
+
+- **The undetermined option**: the last `choice` is asked once with the
+  [undetermined option](#when-the-evidence-does-not-settle-the-question)
+  under `hidden`, in its default wording (whatever `decide.undetermined_wording`
+  says), and `found` is one minus its share. The pick, `ranking`, `pointers`
+  and `confidence` are that same `choice`'s shares, of the whole, so they sum
+  to `found`. One request where the 27B's rule asks two or three.
+- **The yes/no on the pick**: once the `choice` has picked, a yes/no `Does the
+  line labelled <label> answer this question: <instruction>` over the same
+  labelled lines; `found` is its yes.
+
+Below the file's cut the answer names no segment and keeps its `ranking`, as
+on the 27B. The cuts are small: each is the least that flags the study's
+absent questions at the 27B's rates, so `found` is no probability to read
+against 0.5, only against its cut. **A kind served with no `found`** (the
+trellis files' records, served by their picks alone, the undetermined share
+having flagged 19 of 24 absent questions where the floor was 90%) **always
+names a segment and cannot say that nothing in the array answers**: check
+the record before acting on it.
+
+Records are narrowed by the end heads and the sum heads together, a log by
+the end heads, each over the keys the attention read (past 2,051 keys this
+model's attention reads the keys its indexer lists, and a key it did not
+read weighs nothing). The rows are host memory: the load reserves nothing
+for them.
+
+Refused before any prefill, `422`, on this model:
+
+- a kind the loaded file serves no way, prose on every file
+  (`locate_kind_unserved`, naming the kinds it serves and their lengths).
+  `auto` resolves first: it reads a short log as prose more often than a
+  long one (it judges by how many of the first 2,000 lines share a
+  template), so name `"kind": "log"` for a log of a few dozen lines;
+- a compression it does not serve that kind with: folded records, a log read
+  whole on the uncensored NVFP4 file (`compression_unsupported`, naming what
+  it serves);
+- a target with more lines or records than its kind is served to, or longer
+  than one window of 200,000 tokens (`locate_too_long`, naming the limit and
+  the field that moves it);
+- `"method": "vote"`: the head vote missed its floor here
+  (`locate_vote_unserved`);
+- a `reasoning_effort` other than `none`, on the question or by the request:
+  its `found` was chosen on unreasoned steps
+  (`locate_uncalibrated_after_reasoning`).
+
+`undetermined` on a `locate` is refused as on every model.
+
+**Configuration.** Each cut and length is a field of the model, unset by
+default, which takes the loaded file's value above: `model.locate_log_cut`,
+`model.locate_folded_log_cut`, `model.locate_records_cut`,
+`model.locate_log_lines`, `model.locate_folded_log_lines` and
+`model.locate_records_count` (`--qwen435ba3b-model-locate-log-cut 0.01`, or
+`model.qwen435ba3b.locate_log_cut` in the config file;
+[the reference](../reference/configuration.md)). Read when the model loads. A
+file whose route has no such value ignores the field, without a warning: the
+27B keeps its own rule and reads any length window by window, and a route
+with no `found` has no cut. The load's `ignis.decide.locate` event names each
+kind's route: `log="shortlist found=undetermined cut=0.002994983996525924
+segments=10500"`, `prose="refused"`.
 
 A `choice` over labelled segments is what the shortlist asks in its last step,
 and you can still ask it yourself over a short text (Jev's "line search"):

@@ -964,6 +964,93 @@ The adaptation's context step (ADR 0063): when the 27B's VRAM plan refuses a `ma
 
 Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the load rewrites the attention, GDN, indexer, shared-expert, n-gram and output-head matrices from 8 bits to 6 where they lie, each 16 values sharing one shift, the small values of a group rounded to its step. Decode reads a quarter fewer bytes of them; a prompt reads the same rounded values. The VRAM a load holds is what it was. It moves the model's outputs a little (its quality is measured against the 8-bit load), so it is off by default; one of the speed options, `speed.options` turns it on where this field is not set. On other models it is ignored.
 
+### `model.locate_log_cut`
+
+| | |
+|---|---|
+| Flag | `--model-locate-log-cut` |
+| Env var | `IGNIS_MODEL_LOCATE_LOG_CUT` |
+| Kind | `probability` |
+| Default | `unset` |
+| Models | all |
+| Per model | `--qwen38-model-locate-log-cut`, `--qwen38flashnext-model-locate-log-cut`, `--qwen435ba3b-model-locate-log-cut` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The cut on `found` under which a `locate` over a log read whole (`compression: none`) names no segment, where the loaded file's study chose one (GitHub #1019). Unset, the file's own: on Qwen4-35B-A3B 0.002995 on the trellis file and 0.01173 on the NVFP4 file. A file whose rule chose none ignores it: the 27B keeps spec 22's 0.5, and a route that carries no `found` has no cut.
+
+### `model.locate_folded_log_cut`
+
+| | |
+|---|---|
+| Flag | `--model-locate-folded-log-cut` |
+| Env var | `IGNIS_MODEL_LOCATE_FOLDED_LOG_CUT` |
+| Kind | `probability` |
+| Default | `unset` |
+| Models | all |
+| Per model | `--qwen38-model-locate-folded-log-cut`, `--qwen38flashnext-model-locate-folded-log-cut`, `--qwen435ba3b-model-locate-folded-log-cut` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The same for a folded log (`template_fold`): on Qwen4-35B-A3B 0.02763 on the trellis file, read on the yes/no on the pick, and 0.01537 on the NVFP4 file and its uncensored twin.
+
+### `model.locate_records_cut`
+
+| | |
+|---|---|
+| Flag | `--model-locate-records-cut` |
+| Env var | `IGNIS_MODEL_LOCATE_RECORDS_CUT` |
+| Kind | `probability` |
+| Default | `unset` |
+| Models | all |
+| Per model | `--qwen38-model-locate-records-cut`, `--qwen38flashnext-model-locate-records-cut`, `--qwen435ba3b-model-locate-records-cut` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The same for a records array: on Qwen4-35B-A3B 0.1101 on the NVFP4 file; the trellis file's records carry no `found`.
+
+### `model.locate_log_lines`
+
+| | |
+|---|---|
+| Flag | `--model-locate-log-lines` |
+| Env var | `IGNIS_MODEL_LOCATE_LOG_LINES` |
+| Kind | `segments` |
+| Default | `unset` |
+| Rule | >= 2 |
+| Models | all |
+| Per model | `--qwen38-model-locate-log-lines`, `--qwen38flashnext-model-locate-log-lines`, `--qwen435ba3b-model-locate-log-lines` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The most lines with content a `locate` reads a log whole over; a longer one is refused (`locate_too_long`). Unset, the longest its study read on the loaded file: 10,500 on Qwen4-35B-A3B. A file served at any length ignores it: the 27B reads one window by window.
+
+### `model.locate_folded_log_lines`
+
+| | |
+|---|---|
+| Flag | `--model-locate-folded-log-lines` |
+| Env var | `IGNIS_MODEL_LOCATE_FOLDED_LOG_LINES` |
+| Kind | `segments` |
+| Default | `unset` |
+| Rule | >= 2 |
+| Models | all |
+| Per model | `--qwen38-model-locate-folded-log-lines`, `--qwen38flashnext-model-locate-folded-log-lines`, `--qwen435ba3b-model-locate-folded-log-lines` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The same for a folded log: 30,000 on Qwen4-35B-A3B.
+
+### `model.locate_records_count`
+
+| | |
+|---|---|
+| Flag | `--model-locate-records-count` |
+| Env var | `IGNIS_MODEL_LOCATE_RECORDS_COUNT` |
+| Kind | `segments` |
+| Default | `unset` |
+| Rule | >= 2 |
+| Models | all |
+| Per model | `--qwen38-model-locate-records-count`, `--qwen38flashnext-model-locate-records-count`, `--qwen435ba3b-model-locate-records-count` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The same for a records array, in records: 3,300 on Qwen4-35B-A3B.
+
 ## speed
 
 ### `speed.options`

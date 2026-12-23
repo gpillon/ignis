@@ -98,8 +98,8 @@ structured output, strict tools and every `/v1/decide` question run on it.
 From 0.12.2 Qwen4-35B-A3B serves structured output and strict tools too, a
 JSON answer held to its schema at 0.978 of the speed of the same question
 answered free with its MTP head and a held tool call at 1.00 of a free one
-beside other requests, and answers `/v1/decide` except `locate` and the
-attention heads, as Flash-Next does. The 27B's NVFP4 loads on a single Blackwell card, an
+beside other requests, and answers `/v1/decide`, a `locate` over logs and
+records included, except a `point` or `box` read off the attention heads. The 27B's NVFP4 loads on a single Blackwell card, an
 **RTX 5090** or an **RTX PRO 6000**, and on the 5090 writes a JSON answer at
 794 tok/s on one lane and eight of them at once at 2,144.
 
