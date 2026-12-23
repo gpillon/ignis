@@ -722,9 +722,10 @@ config_group! {
         /// 0.01537 on the NVFP4 file and its uncensored twin.
         locate_folded_log_cut: Opt<Probability> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// The same for a records array, where the loaded file's study chose
-        /// one: no Qwen4-35B-A3B file serves records with a cut (the trellis
-        /// file's carry no `found`, the NVFP4 file's are refused), so there
-        /// it is ignored.
+        /// one: on Qwen4-35B-A3B 0.1101 on the NVFP4 file and its
+        /// uncensored twin, read on the undetermined option asked apart from
+        /// the pick (GitHub #1022). The trellis files' records carry no
+        /// `found`, so there it is ignored.
         locate_records_cut: Opt<Probability> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// The most lines with content a `locate` reads a log whole over; a
         /// longer one is refused (`locate_too_long`). Unset, the longest its

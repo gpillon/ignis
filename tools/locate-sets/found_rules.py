@@ -133,6 +133,23 @@ def right_count(rows, cut):
     return sum(1 for r in rows if r["pick_right"] and r["found"] is not None and r["found"] >= cut)
 
 
+def cut_figures(rows, rates):
+    """One candidate's cut on its calibration rows -- present ones
+    `{"pick_right", "found"}`, absent ones `{"absent": kind, "found"}`, every
+    `found` read -- and what it keeps: the right questions (the pick names a
+    target, `found >= cut`), the right picks it keeps, the right picks, the
+    present questions and each kind's flagged."""
+    present = [r["found"] for r in rows if not r.get("absent") and r["pick_right"]]
+    absent = {}
+    for r in rows:
+        if r.get("absent"):
+            absent.setdefault(r["absent"], []).append(r["found"])
+    cut, kept = choose_cut(present, absent, rates)
+    return {"cut": cut, "right": right_count(rows, cut), "kept": kept, "right_picks": len(present),
+            "present": sum(1 for r in rows if not r.get("absent")),
+            "flagged": {k: {"hits": sum(1 for v in vs if v < cut), "n": len(vs)} for k, vs in absent.items()}}
+
+
 def choose_found(by_candidate, rates, costs):
     """One candidate and its cut for a route of a kind and file.
     `by_candidate[c]` holds its calibration rows -- present ones
@@ -146,17 +163,7 @@ def choose_found(by_candidate, rates, costs):
         if any(r["found"] is None for r in rows):
             table[c] = {"eligible": False}
             continue
-        present = [r["found"] for r in rows if not r.get("absent") and r["pick_right"]]
-        absent = {}
-        for r in rows:
-            if r.get("absent"):
-                absent.setdefault(r["absent"], []).append(r["found"])
-        cut, kept = choose_cut(present, absent, rates)
-        n_present = sum(1 for r in rows if not r.get("absent"))
-        flagged = {k: {"hits": sum(1 for v in vs if v < cut), "n": len(vs)} for k, vs in absent.items()}
-        table[c] = {"eligible": True, "cut": cut, "right": right_count(rows, cut), "kept": kept,
-                    "right_picks": len(present), "present": n_present, "flagged": flagged,
-                    "prefills": costs[c]}
+        table[c] = {"eligible": True, **cut_figures(rows, rates), "prefills": costs[c]}
     eligible = [c for c in CANDIDATES if c in table and table[c]["eligible"]]
     if not eligible:
         return None, None, table
@@ -361,3 +368,40 @@ def paragraph_window(lines, targets, n, seed):
                 local.append(len(out))
             out.append(lines[i])
     return out, local
+
+
+# ---------------------------------------------------------------------------
+# GitHub #1022: a second arm for the NVFP4 file's records
+# ---------------------------------------------------------------------------
+
+# The pick made by the plain labelled `choice` over the shortlist, as the
+# trellis file's records are picked, and `found` read apart from it: one minus
+# the undetermined option's share in the same `choice` asked once more under
+# `hidden` over the same labelled text. Not one of GitHub #1019's candidates,
+# whose registered choice stays as it was.
+APART = "undetermined-apart"
+
+
+def apart_rows(plain, hidden):
+    """One route's rows for `APART`: each question's pick from `plain` (the
+    rows a candidate read from the plain `choice`, `{"id", "absent",
+    "pick_right", "found"}`) and its `found` from `hidden` (the
+    `undetermined` candidate's rows of the same questions), matched by `id`.
+    A question either leaves unanswered is unanswered, as `locate_found`
+    marks one."""
+    by_id = {r["id"]: r for r in hidden}
+    out = []
+    for r in plain:
+        h = by_id.get(r["id"])
+        unanswered = bool(r.get("unanswered") or h is None or h.get("unanswered"))
+        out.append({"id": r["id"], "absent": r["absent"], "pick_right": bool(r["pick_right"]) and not unanswered,
+                    "found": None if unanswered else h["found"], "unanswered": unanswered})
+    return out
+
+
+def apart_cut(rows, rates):
+    """The arm's cut on its calibration rows (`apart_rows`), chosen as
+    GitHub #1019 chose every candidate's (`cut_figures`, an unanswered row
+    left out): the smallest that flags each kind of absent question at its
+    rate in `rates`. Returns the cut and what it keeps, as `cut_figures`."""
+    return cut_figures([r for r in rows if not r.get("unanswered")], rates)

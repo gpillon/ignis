@@ -17,8 +17,8 @@
     [`tools/locate-sets/found_rules.py`](../../tools/locate-sets/found_rules.py); the procedure,
     [`tools/locate-sets/locate_found.py`](../../tools/locate-sets/locate_found.py)
 - Superseded by: none
-- Corrected by: [the served `locate` on fresh questions](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)
-- Summary: RTX 5090, fresh sets: logs pass by the heads' shortlist on both files (10,500 lines whole, 30,000 folded), records by the fallback on trellis; NVFP4 records passed, then missed through the endpoint; prose misses.
+- Corrected by: [the served `locate` on fresh questions](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md), [the NVFP4 records' second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)
+- Summary: RTX 5090, fresh sets: logs pass by the heads' shortlist on both files (10,500 lines whole, 30,000 folded), records by the fallback on trellis; NVFP4 records passed, missed through the endpoint, then held by a second arm; prose misses.
 
 ## Question
 
@@ -397,7 +397,11 @@ Observed, by the bars registered before the first run, on the served files
 questions no study read, the NVFP4 file's records missed two floors by one
 question each (43 of 48 right, 64 of 67 short states), so they are not
 served ([the served check](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)).
-The pass above stands as this study's reading.
+The pass above stands as this study's reading. Corrected again 2026-12-23
+([the second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md),
+GitHub #1022): picked by the plain `choice`, `found` read apart from it at
+the cut chosen here, they held every floor on fresh questions of their own
+and are served so.
 
 `found` measured on this model works on logs and records where the 27B's
 "none" did not: the rule each standard file chose keeps every right pick on
@@ -456,7 +460,9 @@ What looked worth another look, observed:
   compression a file did not pass refused with the kinds it serves.
   Corrected 2026-12-23 ([the served check](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md),
   spec #1017's review): the NVFP4 file's records are not served, having
-  missed on fresh questions through the endpoint. And the labelled `choice`
+  missed on fresh questions through the endpoint; from GitHub #1022 they are,
+  by a second arm ([its finding](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)).
+  And the labelled `choice`
   alone, which passed logs read whole to 16 segments on both uncensored files
   at their standard files' own cuts (the `choice/read:logs` cuts, 0.00247 and
   0.203, not cuts of their own), is served on no file: it needs a code path

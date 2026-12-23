@@ -25,8 +25,10 @@
 //! GitHub #1012: a file's calibration says which kind is served read which
 //! way ([`Route`]), and how its `found` is read
 //! ([`ignis_core::locate::FoundRule`]): on Qwen4-35B-A3B by the undetermined
-//! option's share in the last `choice` asked under `hidden`, or by a yes/no
-//! asked once that `choice` has picked, against a cut its study chose; its
+//! option's share in the last `choice` asked under `hidden`, which picks
+//! too, or, the pick being the plain `choice`'s, in the same `choice` asked
+//! again under `hidden` (GitHub #1022), or by a yes/no asked once the plain
+//! `choice` has picked, against a cut its study chose; its
 //! records narrowed by the end and sum readings together; its rows read
 //! with the keys its attention did not read carrying no mass, in one
 //! window.
@@ -794,7 +796,8 @@ fn pick(probabilities: &[f64]) -> usize {
 }
 
 /// One labelled request's prompts, ready: the plain `choice`, and — on a
-/// route with `found` — its "none" variant and, for a folded log, the yes/no.
+/// route with `found` — its "none" variant and, for a folded log, the yes/no,
+/// or the same `choice` under `hidden` (GitHub #1022).
 struct Last {
     labels: Vec<String>,
     /// Each label's segment of the target.
@@ -981,7 +984,8 @@ pub(super) async fn answer_all(
     let _reasoning_prompts_kept: Vec<_> =
         lasts.iter_mut().flatten().filter_map(|last| keep_reasoning_prompts(server, &mut last.prompts)).collect();
     // Every question's plain `choice` first — each keeps its candidates'
-    // text — then its "none" variant and its yes/no, which claim it.
+    // text — then its "none" variant and its yes/no, or its `choice` under
+    // `hidden`, which claim it.
     let mut leaders = Vec::new();
     let mut followers = Vec::new();
     for (index, last) in lasts.iter_mut().enumerate() {
@@ -1135,6 +1139,12 @@ async fn last_request(
     let mut steps = match question.route.found {
         // GitHub #1012: one request, its pick and its `found` both.
         FoundRule::Undetermined => vec![hidden_step(&question.id, &question.instruction, alphabet, segments.len())],
+        // GitHub #1022: the plain `choice` picks; the same `choice` under
+        // `hidden` follows it, claiming its labelled text, for `found` alone.
+        FoundRule::UndeterminedApart => vec![
+            choice_step(&question.id, &question.instruction, alphabet, segments.len(), None),
+            hidden_step(&question.id, &question.instruction, alphabet, segments.len()),
+        ],
         // The plain `choice`; under `Picked` its yes/no follows its answer.
         FoundRule::Unmeasured | FoundRule::Picked | FoundRule::NoneOption => {
             vec![choice_step(&question.id, &question.instruction, alphabet, segments.len(), None)]
@@ -1241,13 +1251,17 @@ fn assemble(
                 Compression::None => Some(found_by_none(p_none)),
             }
         }
-        FoundRule::Undetermined => {
-            let Answer::Choice { undetermined: Some(share), .. } = first else {
-                return failed("not_a_readout", "a locate's last `choice` came back without its undetermined share".to_owned());
-            };
-            question.stats.undetermined = Some(share);
-            Some(1.0 - share)
-        }
+        // GitHub #1012: the `choice` that picked, asked under `hidden`.
+        FoundRule::Undetermined => match found_by_undetermined(first, &mut question.stats) {
+            Ok(found) => Some(found),
+            Err(failure) => return failure,
+        },
+        // GitHub #1022: the same `choice` asked again under `hidden`; the
+        // pick and its shares stay the plain `choice`'s.
+        FoundRule::UndeterminedApart => match found_by_undetermined(reply(1), &mut question.stats) {
+            Ok(found) => Some(found),
+            Err(failure) => return failure,
+        },
         FoundRule::Picked => {
             let p_yes = match yes(reply(1)) {
                 Ok(p_yes) => p_yes,
@@ -1289,6 +1303,20 @@ fn assemble(
         confidence: named.then(|| share(best)),
         ranking,
         pointers,
+    }
+}
+
+/// `found` by the undetermined option (GitHub #1012, #1022): one minus its
+/// share in `hidden`, a `choice` asked under `hidden`, the share kept in
+/// `stats`.
+fn found_by_undetermined(hidden: Answer, stats: &mut Stats) -> Result<f64, Answer> {
+    match hidden {
+        Answer::Choice { undetermined: Some(share), .. } => {
+            stats.undetermined = Some(share);
+            Ok(1.0 - share)
+        }
+        failure @ Answer::Error { .. } => Err(failure),
+        _ => Err(failed("not_a_readout", "a locate's `choice` under `hidden` came back without its undetermined share".to_owned())),
     }
 }
 
@@ -1492,6 +1520,73 @@ mod tests {
             [((0, 0), choice(&[("A", 0.3), ("B", 0.7)])), ((0, 1), Answer::Noul { noul: 0.4, undetermined: None })].into();
         let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
         assert_eq!((answer["found"].as_f64(), answer["segment"].as_u64()), (Some(0.4), Some(1)), "{answer}");
+    }
+
+    /// GitHub #1022's arm for records: the plain `choice` picks, `found` read
+    /// apart from it.
+    fn apart_route() -> Route {
+        Route { found: FoundRule::UndeterminedApart, cut: 0.11, most_segments: Some(3_300), narrowing: Narrowing::EndPlusSum, whole_prompt: false }
+    }
+
+    /// GitHub #1022: the pick, its ranking and its pointers are the plain
+    /// `choice`'s, even where the `choice` under `hidden` would have picked
+    /// another; `found` is one minus that second `choice`'s undetermined
+    /// share, read against the route's cut.
+    #[test]
+    fn found_read_apart_is_one_minus_the_hidden_choices_share_and_the_pick_stays_the_plain_choices() {
+        let mut q = routed(Kind::Records, Compression::None, apart_route(), &["a", "b", "c"]);
+        let last = last(&[0, 2]);
+        let replies: HashMap<(usize, usize), Answer> =
+            [((0, 0), choice(&[("A", 0.3), ("B", 0.7)])), ((0, 1), hidden(&[("A", 0.6), ("B", 0.2)], 0.2))].into();
+        let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+        assert!((answer["found"].as_f64().unwrap() - 0.8).abs() < 1e-12, "{answer}");
+        assert_eq!((answer["segment"].as_u64(), answer["value"].as_str()), (Some(2), Some("c")), "the plain pick: {answer}");
+        assert!((answer["confidence"].as_f64().unwrap() - 0.7).abs() < 1e-12, "the plain choice's share: {answer}");
+        let ranking: Vec<u64> = answer["ranking"].as_array().unwrap().iter().map(|r| r["segment"].as_u64().unwrap()).collect();
+        assert_eq!(ranking, [2, 0], "{answer}");
+        assert_eq!(answer["pointers"].as_array().unwrap().len(), 2, "0.7 and 0.3: {answer}");
+        assert_eq!(q.stats.undetermined, Some(0.2));
+        // Under the cut nothing is named and the plain ranking stays.
+        let replies: HashMap<(usize, usize), Answer> =
+            [((0, 0), choice(&[("A", 0.3), ("B", 0.7)])), ((0, 1), hidden(&[("A", 0.05), ("B", 0.05)], 0.9))].into();
+        let mut q = routed(Kind::Records, Compression::None, apart_route(), &["a", "b", "c"]);
+        let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+        assert!((answer["found"].as_f64().unwrap() - 0.1).abs() < 1e-12, "{answer}");
+        assert_eq!((answer["segment"].clone(), answer["pointers"].clone()), (serde_json::Value::Null, serde_json::json!([])));
+        assert_eq!(answer["ranking"][0]["segment"], 2, "{answer}");
+    }
+
+    /// GitHub #1022: either step failing is the question's failure, and a
+    /// `choice` under `hidden` that carries no share is not an answer.
+    #[test]
+    fn a_found_read_apart_needs_both_steps_and_the_hidden_share() {
+        let last = last(&[0, 1]);
+        for second in [failed("not_completed", "late".to_owned()), choice(&[("A", 0.6), ("B", 0.4)])] {
+            let mut q = routed(Kind::Records, Compression::None, apart_route(), &["x", "y"]);
+            let replies: HashMap<(usize, usize), Answer> = [((0, 0), choice(&[("A", 0.6), ("B", 0.4)])), ((0, 1), second)].into();
+            let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+            assert_eq!(answer["type"], "error", "{answer}");
+        }
+        let mut q = routed(Kind::Records, Compression::None, apart_route(), &["x", "y"]);
+        let replies: HashMap<(usize, usize), Answer> =
+            [((0, 0), failed("not_completed", "late".to_owned())), ((0, 1), hidden(&[("A", 0.6)], 0.1))].into();
+        let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+        assert_eq!(answer["code"], "not_completed");
+    }
+
+    /// GitHub #1012, #1022: a `choice` under `hidden` that carries no share
+    /// is no answer, whichever reply the rule reads `found` from.
+    #[test]
+    fn a_hidden_choice_with_no_share_is_not_a_readout_under_either_rule() {
+        let last = last(&[0, 1]);
+        let plain = || choice(&[("A", 0.6), ("B", 0.4)]);
+        for (route, replies) in [(undetermined_route(), vec![((0, 0), plain())]), (apart_route(), vec![((0, 0), plain()), ((0, 1), plain())])] {
+            let mut q = routed(Kind::Records, Compression::None, route, &["x", "y"]);
+            let replies: HashMap<(usize, usize), Answer> = replies.into_iter().collect();
+            let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 1.0)).unwrap();
+            assert_eq!(answer["code"], "not_a_readout", "{answer}");
+            assert_eq!(q.stats.undetermined, None);
+        }
     }
 
     #[test]

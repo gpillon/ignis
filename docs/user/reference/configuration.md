@@ -1034,7 +1034,7 @@ The same for a folded log (`template_fold`): on Qwen4-35B-A3B 0.02763 on the tre
 | Per model | `--qwen38-model-locate-records-cut`, `--qwen38flashnext-model-locate-records-cut`, `--qwen435ba3b-model-locate-records-cut` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The same for a records array, where the loaded file's study chose one: no Qwen4-35B-A3B file serves records with a cut (the trellis file's carry no `found`, the NVFP4 file's are refused), so there it is ignored.
+The same for a records array, where the loaded file's study chose one: on Qwen4-35B-A3B 0.1101 on the NVFP4 file and its uncensored twin, read on the undetermined option asked apart from the pick (GitHub #1022). The trellis files' records carry no `found`, so there it is ignored.
 
 ### `model.locate_log_lines`
 
