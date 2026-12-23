@@ -15,7 +15,13 @@ import { type Compression, COMPRESSIONS, LOCATE_KINDS, LOCATE_METHODS, type Loca
 // "/error" answers with a per-question error instead, which is how the panel's
 // error row is exercised; "/full" refuses the whole request the way an engine
 // at capacity does; "/absent" answers a `locate` "not found" on the routes
-// that carry `found`.
+// that carry `found`; "/unsettled" gives the undetermined option most of a
+// question (GitHub #998), so `answer` chooses no option and draws no value.
+//
+// The undetermined option is `hidden` unless the request or the question says
+// otherwise, the server's own default; a question that names a
+// `reasoning_effort` (GitHub #1002) reasons first, its tokens counted as a
+// reasoned decision's are and its text returned under `include_reasoning`.
 
 type Digit = { digit: number; probability: number };
 
@@ -342,6 +348,53 @@ function shortlistAnswer(seed: string, target: Target, values: unknown[], kind: 
   };
 }
 
+/** The undetermined option's settings (`decide.rs`'s `Undetermined`), in the order a refusal lists them. */
+const UNDETERMINED = ["hidden", "answer", "off"] as const;
+type Undetermined = (typeof UNDETERMINED)[number];
+/** `decide.undetermined`, which the request and the question fall back to: `hidden` on every model. */
+const DEFAULT_UNDETERMINED: Undetermined = "hidden";
+/** The efforts a reasoned decision takes, chat completions' own, in the order a refusal lists them; `off` is `none`. */
+const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** `"a", "b", "c"`, the way `decide.rs` lists what it accepts. */
+const accepted = (values: readonly string[]) => values.map((value) => JSON.stringify(value)).join(", ");
+
+/** An `undetermined` field as written: `null` when absent, the refusal of a value the server does not know. */
+function undeterminedField(node: JsonNode | undefined, whose: string): { ok: true; value: Undetermined | null } | Refusal {
+  if (node === undefined || node.kind === "null") return { ok: true, value: null };
+  const written = text(node);
+  if (node.kind === "string" && isOneOf(UNDETERMINED, written)) return { ok: true, value: written };
+  return {
+    ok: false,
+    code: "undetermined_unknown",
+    message: `${whose} asks for undetermined ${JSON.stringify(written)}; the accepted values are ${accepted(UNDETERMINED)}`,
+  };
+}
+
+/** A `reasoning_effort` field as written: `null` when absent, `none` for `none` and `off`, the refusal of one the server does not know. */
+function effortField(node: JsonNode | undefined, whose: string): { ok: true; value: string | null } | Refusal {
+  if (node === undefined || node.kind === "null") return { ok: true, value: null };
+  const written = node.kind === "string" ? node.value : writeOrdered(node, 0);
+  if (node.kind === "string" && written === "off") return { ok: true, value: "none" };
+  if (node.kind === "string" && EFFORTS.includes(written)) return { ok: true, value: written };
+  return {
+    ok: false,
+    code: "reasoning_effort_unknown",
+    message: `${whose} asks for reasoning_effort ${node.kind === "string" ? JSON.stringify(written) : written}; the accepted values are ${accepted(EFFORTS)}`,
+  };
+}
+
+/**
+ * The undetermined option's share of a question, by its seed: a little, as on
+ * a question the evidence settles, and most of it on one whose instructions
+ * say "/unsettled". The same for every setting, as the model's reading is.
+ */
+const shareOf = (seed: string, unsettled: boolean): number =>
+  Number((unsettled ? 0.75 + hashed(seed, 1201) * 0.2 : 0.01 + hashed(seed, 1201) ** 3 * 0.5).toFixed(4));
+
+/** What a reasoned question reasons, by its seed: tokens of the order the entailment set measured. */
+const reasoningOf = (seed: string): number => 40 + Math.floor(hashed(seed, 1301) * 160);
+
 /** The mock's answer to one request body, or the refusal it stands in for. */
 export function mockDecide(raw: string): { status: number; body: unknown } {
   const parsed = parseOrdered(raw || "null");
@@ -364,11 +417,26 @@ export function mockDecide(raw: string): { status: number; body: unknown } {
   const image = stateImage(state);
   const answers: Record<string, unknown> = {};
   let generated = 0;
+  // GitHub #1002: what the reasoned questions reasoned, what the server fed
+  // after each (the answer's opening), and the text of each, by its id.
+  let reasoning = 0;
+  let fed = 0;
+  const thoughts: { id: string; text: string }[] = [];
+
+  // GitHub #998, #1002: the request's own fields, refused by name when the
+  // server does not know them.
+  const requested = undeterminedField(entry(parsed.node, "undetermined"), "the request");
+  if (!requested.ok) return refuse(requested.code, requested.message);
+  const requestEffort = effortField(entry(parsed.node, "reasoning_effort"), "the request");
+  if (!requestEffort.ok) return refuse(requestEffort.code, requestEffort.message);
+  const include = entry(parsed.node, "include_reasoning");
+  const includeReasoning = include?.kind === "boolean" && include.value;
 
   for (const { key: id, value: question } of questions.entries) {
     const kind = text(entry(question, "type"));
     const instructions = text(entry(question, "instructions"));
     const seed = `${id}|${kind}|${instructions}`;
+    const q = JSON.stringify(id);
     // GitHub #278: a locate's `kind` and `compression` on anything else are
     // refused, never ignored.
     if (kind !== "locate" && entry(question, "kind") !== undefined) {
@@ -377,28 +445,72 @@ export function mockDecide(raw: string): { status: number; body: unknown } {
     if (kind !== "locate" && entry(question, "compression") !== undefined) {
       return refuse("compression_unsupported", `question ${JSON.stringify(id)} is a ${kind}: \`compression\` names what a \`locate\`'s text is read as`);
     }
+    // GitHub #998: the question's own setting wins over the request's, and
+    // the server's default over neither. A locate keeps its own not-found:
+    // the field on one is refused, and the request's passes it by.
+    const own = undeterminedField(entry(question, "undetermined"), `question ${q}`);
+    if (!own.ok) return refuse(own.code, own.message);
+    if (kind === "locate" && own.value !== null) {
+      return refuse("undetermined_unsupported", `question ${q} is a locate: it keeps its own not-found (\`found\`), so \`undetermined\` cannot be honoured`);
+    }
+    const setting: Undetermined = kind === "locate" ? "off" : (own.value ?? requested.value ?? DEFAULT_UNDETERMINED);
+    const share = setting === "off" ? null : shareOf(seed, instructions.includes("/unsettled"));
+    // GitHub #1002: the question's own effort wins over the request's, its
+    // `none` included. The mock's heads are the 27B's, which take no vote
+    // after a reasoning.
+    const ownEffort = effortField(entry(question, "reasoning_effort"), `question ${q}`);
+    if (!ownEffort.ok) return refuse(ownEffort.code, ownEffort.message);
+    const effort = ownEffort.value ?? requestEffort.value;
+    const reasons = effort !== null && effort !== "none";
+    if (reasons && kind === "locate" && text(entry(question, "method")) === "vote") {
+      return refuse(
+        "heads_uncalibrated_after_reasoning",
+        `question ${q} is a locate by the head vote, and the loaded artifact's calibration does not admit its heads after a reasoning. Write "reasoning_effort": "none" on the question, or ask the locate by "method": "shortlist"`,
+      );
+    }
     if (instructions.includes("/error")) {
       answers[id] = { type: "error", code: "engine_full", message: "the engine refused this question's admission" };
       continue;
     }
+    if (reasons) {
+      const tokens = reasoningOf(seed);
+      generated += tokens;
+      reasoning += tokens;
+      fed += 2;
+      if (includeReasoning) {
+        thoughts.push({ id, text: `The mock engine reasons in this one sentence, at ${effort}: a model writes its own here, about ${tokens} tokens of it, before the answer is read.` });
+      }
+    }
     const criteria = entry(question, "criteria");
     const digits = Math.max(1, Math.min(6, Number(text(entry(question, "digits"))) || 3));
+    // A constrained decode's first step offers "no value" (GitHub #1001):
+    // drawn under `answer` where it holds the most, which ends the decode
+    // there, one token written.
+    const noValue = setting === "answer" && share !== null && share > 0.5;
+    // Shares of the whole beside the option's, which `off` does not offer.
+    const whole = (p: number) => Number((share === null ? p : p * (1 - share)).toFixed(4));
+    const withShare = share === null ? {} : { undetermined: share };
 
     if (kind === "noul" || kind === "boolean") {
-      answers[id] = { type: "noul", noul: Number((0.04 + hashed(seed) * 0.93).toFixed(4)) };
+      answers[id] = { type: "noul", noul: whole(0.04 + hashed(seed) * 0.93), ...withShare };
       continue;
     }
     if (kind === "choice") {
       const keys = criteria?.kind === "object" ? criteria.entries.map((e) => e.key) : ["a", "b"];
       const weights = distribute(seed, keys.length);
       const probabilities: Record<string, number> = {};
-      keys.forEach((k, i) => (probabilities[k] = Number(weights[i].toFixed(4))));
+      keys.forEach((k, i) => (probabilities[k] = whole(weights[i])));
       const top = Math.max(...weights);
+      const winner = keys[weights.indexOf(top)];
+      // Under `answer` the option may win: no option chosen, and its share
+      // the confidence. Under `hidden` it never does.
+      const undecided = setting === "answer" && share !== null && share > probabilities[winner];
       answers[id] = {
         type: "choice",
-        choice: keys[weights.indexOf(top)],
+        choice: undecided ? null : winner,
         probabilities,
-        confidence: Number(top.toFixed(4)),
+        confidence: undecided ? share : probabilities[winner],
+        ...withShare,
       };
       continue;
     }
@@ -408,9 +520,11 @@ export function mockDecide(raw: string): { status: number; body: unknown } {
       const probabilities: Record<string, number> = {};
       const legend: Record<string, string> = {};
       levels.forEach((label, i) => {
-        probabilities[String(i)] = Number(weights[i].toFixed(4));
+        probabilities[String(i)] = whole(weights[i]);
         legend[String(i)] = label;
       });
+      // The score and its confidence read the levels alone, so the option's
+      // share does not drag a rating toward the bottom level.
       const mean = weights.reduce((sum, p, i) => sum + p * i, 0);
       const variance = weights.reduce((sum, p, i) => sum + p * (i - mean) ** 2, 0);
       const half = Math.max(0.5, (levels.length - 1) / 2);
@@ -420,13 +534,20 @@ export function mockDecide(raw: string): { status: number; body: unknown } {
         legend,
         probabilities,
         confidence: Number(Math.max(0, 1 - Math.sqrt(variance) / half).toFixed(4)),
+        ...withShare,
       };
+      continue;
+    }
+    if ((kind === "number" || kind === "scalar" || kind === "point" || kind === "box") && noValue && (image || (kind !== "point" && kind !== "box"))) {
+      generated += 1;
+      const empty = kind === "number" ? { number: null } : kind === "scalar" ? { value: null } : { pixels: null };
+      answers[id] = { type: kind, ...empty, ...withShare };
       continue;
     }
     if (kind === "number") {
       const trace = digitsFor(seed, digits);
       generated += digits;
-      answers[id] = { type: "number", number: valueOf(trace), uncertainty: Number(sigmaOf(trace).toFixed(4)), digits: trace };
+      answers[id] = { type: "number", number: valueOf(trace), uncertainty: Number(sigmaOf(trace).toFixed(4)), digits: trace, ...withShare };
       continue;
     }
     if (kind === "scalar") {
@@ -455,6 +576,7 @@ export function mockDecide(raw: string): { status: number; body: unknown } {
         text: written,
         uncertainty: Number(sigmaAt(trace, fraction).toFixed(6)),
         digits: trace,
+        ...withShare,
       };
       continue;
     }
@@ -482,7 +604,7 @@ export function mockDecide(raw: string): { status: number; body: unknown } {
         trace[axis] = own;
         generated += digits;
       }
-      answers[id] = { type: kind, pixels, normalized, uncertainty, digits: trace };
+      answers[id] = { type: kind, pixels, normalized, uncertainty, digits: trace, ...withShare };
       continue;
     }
     if (kind === "locate") {
@@ -512,14 +634,27 @@ export function mockDecide(raw: string): { status: number; body: unknown } {
     answers[id] = { type: "error", code: "unknown_type", message: `the mock does not answer a ${kind}` };
   }
 
+  // The reasoning's text, asked for, on each reasoned answer that is not an
+  // error (GitHub #1002), after the answer's own fields as the server writes it.
+  for (const thought of thoughts) {
+    const answer = answers[thought.id] as Record<string, unknown>;
+    if (answer.type !== "error") answer.reasoning_content = thought.text;
+  }
+
   return {
     status: 200,
     body: {
       model: "mock-model",
       answers,
       // A readout generates nothing, so this stays 0 unless a number, scalar,
-      // point or box was asked for — the same honesty the real endpoint keeps.
-      usage: { input_tokens: Math.ceil(raw.length / 3.6), output_tokens: generated },
+      // point or box was asked for, or a question reasoned — the same honesty
+      // the real endpoint keeps — and the reasoning is named apart only when
+      // there was one.
+      usage: {
+        input_tokens: Math.ceil(raw.length / 3.6) + fed,
+        output_tokens: generated,
+        ...(reasoning > 0 ? { output_tokens_details: { reasoning_tokens: reasoning } } : {}),
+      },
     },
   };
 }

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { ReasoningEffort } from "../api/request.ts";
 import { DictationMic, DictationStrip, HintText, toneClass } from "../speech/Dictation.tsx";
 import { dictationHint } from "../speech/dictation.ts";
 import { type Dictation, dictationKeys, useDictationState } from "../speech/useDictation.ts";
@@ -36,6 +37,12 @@ import {
   type Primitive,
   type Question,
   questionProse,
+  DEFAULT_UNDETERMINED,
+  offeredEfforts,
+  REASONING_BLURB,
+  UNDETERMINED,
+  UNDETERMINED_BLURB,
+  type Undetermined,
 } from "./model.ts";
 
 // One question in the builder (GitHub #247).
@@ -54,6 +61,8 @@ export function QuestionCard({
   faults,
   first,
   last,
+  inherited,
+  efforts,
   onChange,
   onRemove,
   onMove,
@@ -63,6 +72,10 @@ export function QuestionCard({
   /** What the question is asked over: a `locate` shows the segments its target cuts into. */
   evidence: Evidence;
   faults: Fault[];
+  /** What the request asks of every question, which this one takes unless it has its own (GitHub #998, #1002). */
+  inherited?: Inherited;
+  /** The loaded model's reasoning efforts, where it names them. */
+  efforts?: ReasoningEffort[];
   first: boolean;
   last: boolean;
   onChange: (next: Question) => void;
@@ -262,6 +275,8 @@ export function QuestionCard({
           className={`${fieldLook} min-w-0 flex-1 py-1 font-mono text-[12px]`}
         />
       </label>
+
+      <More question={question} inherited={inherited ?? {}} efforts={efforts} onChange={onChange} />
 
       {bad && (
         <ul className="mt-2 flex flex-col gap-1">
@@ -527,6 +542,64 @@ function LocateRoute({ question, evidence, onChange }: { question: Question; evi
         {question.compression === null ? DEFAULT_COMPRESSION.blurb : COMPRESSION_BLURB[question.compression]}
       </RouteField>
     </>
+  );
+}
+
+/** The request's own fields, as a question that names none of its own takes them. */
+type Inherited = { undetermined?: Undetermined; reasoningEffort?: ReasoningEffort };
+
+/**
+ * The question's own undetermined option and effort (GitHub #998, #1002),
+ * each winning over the request's, under a More: most questions take the
+ * request's. Each empty choice names what the request gives it, and is sent
+ * as no field. A `locate` keeps its own not-found, so it is offered the
+ * effort alone.
+ *
+ * Open on a question that has one of its own, read once when the card
+ * mounts: a disclosure that closed as the reader chose the request's again
+ * would be the control moving under their hand.
+ */
+function More({
+  question,
+  inherited,
+  efforts,
+  onChange,
+}: {
+  question: Question;
+  inherited: Inherited;
+  efforts?: ReasoningEffort[];
+  onChange: (next: Question) => void;
+}) {
+  const [open] = useState(question.undetermined !== undefined || question.reasoningEffort !== undefined);
+  const effort = question.reasoningEffort;
+  return (
+    <details className="mt-2" open={open}>
+      <summary className="cursor-pointer select-none font-display text-[12px] text-ember hover:underline">More</summary>
+      {question.kind !== "locate" && (
+        <RouteField
+          label="Undetermined"
+          aria="This question's undetermined option"
+          name={`${question.uid}-undetermined`}
+          value={question.undetermined ?? null}
+          empty={`request's (${inherited.undetermined ?? DEFAULT_UNDETERMINED.label})`}
+          values={UNDETERMINED}
+          onChange={(undetermined) => onChange(chooseRoute(question, "undetermined", undetermined ?? undefined))}
+        >
+          {question.undetermined ? UNDETERMINED_BLURB[question.undetermined] : "The request's, which every question takes unless it has its own."}
+        </RouteField>
+      )}
+      <RouteField
+        label="Reasoning"
+        aria="The effort this question reasons at"
+        name={`${question.uid}-reasoning`}
+        value={effort ?? null}
+        empty={`request's (${inherited.reasoningEffort ?? "none"})`}
+        values={["none", ...offeredEfforts(efforts, effort)]}
+        onChange={(chosen) => onChange(chooseRoute(question, "reasoningEffort", chosen ?? undefined))}
+      >
+        {effort === undefined ? "The request's." : effort === "none" ? "Read with no reasoning, whatever the request asks." : REASONING_BLURB}
+      </RouteField>
+    </details>
   );
 }
 

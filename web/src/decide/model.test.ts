@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { jsonString, parseOrdered } from "./json.ts";
 import {
+  chooseRequest,
   chooseRoute,
   type Draft,
   EMPTY_DRAFT,
@@ -317,6 +318,102 @@ describe("readRequest", () => {
       ok: false,
       message: expect.stringContaining("unknown type"),
     });
+  });
+});
+
+// GitHub #1013: the undetermined option (#998) and the reasoned decision
+// (#1002), on the request and on a question, as the bench writes them and as
+// the JSON view reads them back.
+describe("the undetermined option and the reasoned decision", () => {
+  type Body = { undetermined?: string; reasoning_effort?: string; include_reasoning?: boolean; questions: Record<string, Record<string, unknown>> };
+  const sent = (d: Draft) => JSON.parse(requestBody(d)) as Body;
+
+  it("sends neither field while nothing was chosen, so the server's defaults apply", () => {
+    const body = requestBody(draft([question("a", "noul"), question("b", "number")]));
+    expect(body).not.toContain("undetermined");
+    expect(body).not.toContain("reasoning_effort");
+    expect(body).not.toContain("include_reasoning");
+  });
+
+  it("sends the request's choices between the evidence and the questions, and a question's own on the question", () => {
+    const d: Draft = {
+      ...draft([question("a", "noul", "Urgent?", { undetermined: "off", reasoningEffort: "none" }), question("b", "noul")]),
+      undetermined: "answer",
+      reasoningEffort: "low",
+      includeReasoning: true,
+    };
+    const body = sent(d);
+    expect(body).toMatchObject({ undetermined: "answer", reasoning_effort: "low", include_reasoning: true });
+    expect(body.questions.a).toMatchObject({ undetermined: "off", reasoning_effort: "none" });
+    expect(body.questions.b).not.toHaveProperty("undetermined");
+    expect(body.questions.b).not.toHaveProperty("reasoning_effort");
+    // Where the bench shows them: under the evidence, above the questions.
+    const text = requestBody(d);
+    expect(text.indexOf('"state"')).toBeLessThan(text.indexOf('"undetermined": "answer"'));
+    expect(text.indexOf('"include_reasoning"')).toBeLessThan(text.indexOf('"questions"'));
+  });
+
+  it("keeps a locate's undetermined on the question and never sends it, since a locate keeps its own not-found", () => {
+    const body = sent(draft([question("l", "locate", "Which line?", { undetermined: "hidden", reasoningEffort: "low" })], { mode: "text", text: "a\nb" }));
+    expect(body.questions.l).not.toHaveProperty("undetermined");
+    expect(body.questions.l.reasoning_effort).toBe("low");
+  });
+
+  it("reads them back from the JSON view, so the controls and the body are one request", () => {
+    const d: Draft = {
+      ...draft([question("a", "noul", "Urgent?", { undetermined: "hidden", reasoningEffort: "none" })]),
+      undetermined: "off",
+      reasoningEffort: "medium",
+      includeReasoning: true,
+    };
+    const read = readRequest(requestBody(d));
+    if (!read.ok) throw new Error(read.message);
+    expect(read.draft).toMatchObject({ undetermined: "off", reasoningEffort: "medium", includeReasoning: true, extras: [] });
+    expect(read.draft.questions[0]).toMatchObject({ undetermined: "hidden", reasoningEffort: "none", extras: [] });
+    expect(requestBody(read.draft)).toBe(requestBody(d));
+    // A request's `none` is its empty choice, as an absent field is; a
+    // question's is an answer of its own, winning over the request's effort.
+    const none = readRequest('{"state":"s","reasoning_effort":"none","questions":{"a":{"type":"noul","instructions":"?"}}}');
+    if (!none.ok) throw new Error(none.message);
+    expect(none.draft.reasoningEffort).toBeUndefined();
+    expect(requestBody(none.draft)).not.toContain("reasoning_effort");
+  });
+
+  it("keeps a value no control names as written, and refuses it in the server's words", () => {
+    const read = readRequest(
+      '{"state":"s","undetermined":"maybe","questions":{"a":{"type":"noul","instructions":"?","undetermined":"sometimes","reasoning_effort":"lots"}}}',
+    );
+    if (!read.ok) throw new Error(read.message);
+    const body = requestBody(read.draft);
+    for (const kept of ['"undetermined": "maybe"', '"undetermined": "sometimes"', '"reasoning_effort": "lots"']) expect(body).toContain(kept);
+    expect(codes(read.draft)).toEqual(["undetermined_unknown", "undetermined_unknown", "reasoning_effort_unknown"]);
+    // `off` is `none` on the wire (Qwen4-35B-A3B's word): sent as written, and not a fault.
+    const off = readRequest('{"state":"s","reasoning_effort":"off","questions":{"a":{"type":"noul","instructions":"?"}}}');
+    if (!off.ok) throw new Error(off.message);
+    expect(requestBody(off.draft)).toContain('"reasoning_effort": "off"');
+    expect(codes(off.draft)).toEqual([]);
+  });
+
+  it("refuses the field on a locate and hidden or answer on a point the heads answer, as the endpoint does", () => {
+    const locate = readRequest('{"state":"a\\nb","questions":{"l":{"type":"locate","instructions":"?","undetermined":"hidden"}}}');
+    if (!locate.ok) throw new Error(locate.message);
+    expect(requestBody(locate.draft)).toContain('"undetermined": "hidden"');
+    expect(codes(locate.draft)).toEqual(["undetermined_unsupported"]);
+    const evidence: Evidence = { mode: "image", images: [image], text: "" };
+    expect(codes(draft([question("p", "point", "Where?", { method: "head", undetermined: "hidden" })], evidence))).toEqual(["undetermined_unsupported"]);
+    expect(codes(draft([question("p", "point", "Where?", { method: "head", undetermined: "off" })], evidence))).toEqual([]);
+    expect(codes(draft([question("p", "point", "Where?", { method: "chain", undetermined: "answer" })], evidence))).toEqual([]);
+  });
+
+  it("replaces a value kept as written once a control chooses one, rather than sending both", () => {
+    const read = readRequest('{"state":"s","undetermined":"maybe","questions":{"a":{"type":"noul","instructions":"?","reasoning_effort":"lots"}}}');
+    if (!read.ok) throw new Error(read.message);
+    const chosen = chooseRequest(read.draft, "undetermined", "hidden");
+    const question = chooseRoute(chosen.questions[0], "reasoningEffort", "low");
+    const body = requestBody({ ...chosen, questions: [question] });
+    expect(body.match(/"undetermined"/g)).toHaveLength(1);
+    expect(body.match(/"reasoning_effort"/g)).toHaveLength(1);
+    expect(sent({ ...chosen, questions: [question] })).toMatchObject({ undetermined: "hidden", questions: { a: { reasoning_effort: "low" } } });
   });
 });
 

@@ -31,14 +31,19 @@ function useGrown(): boolean {
   return grown;
 }
 
-/** One probability, as a track and a fill. The number itself is the caller's to print. */
-export function Bar({ value, dim = false }: { value: number; dim?: boolean }) {
+/**
+ * One probability, as a track and a fill. The number itself is the caller's to print.
+ *
+ * `hatched` is the undetermined option's share (GitHub #1013): no option's, so
+ * hatched in the ash rather than filled in the ember, on the same scale.
+ */
+export function Bar({ value, dim = false, hatched = false }: { value: number; dim?: boolean; hatched?: boolean }) {
   const grown = useGrown();
   return (
     <span className="relative block h-2 w-full bg-line/70" aria-hidden>
       <span
-        className="bar-grow bar-end absolute inset-y-0 left-0 bg-ember"
-        style={fill(value, { width: grown ? "var(--fill)" : "0%", opacity: dim ? 0.55 : 1 })}
+        className={`bar-grow bar-end absolute inset-y-0 left-0 ${hatched ? "bar-hatch" : "bg-ember"}`}
+        style={fill(value, { width: grown ? "var(--fill)" : "0%", opacity: dim && !hatched ? 0.55 : 1 })}
       />
     </span>
   );
