@@ -30,7 +30,7 @@ use crate::residency::load::{
 use crate::residency::{
     default_prefetch_budget, fixed_part, holds_every_expert, lend_slots, min_slots_per_class,
     plan_expert_cache,
-    residency_table_bytes, staging_ring_bytes_reserved, warm_start_order, ExpertCachePlan, ExpertCachePlanError,
+    residency_table_bytes, staging_ring_bytes_reserved, warm_start_order, ClassPool, ExpertCachePlan, ExpertCachePlanError,
     ExpertCacheRequest, ExpertCatalog, ExpertLend, ExpertRebalance, ExpertSplit, ExpertTraffic, KClass, Lend,
     PinRefused, PinnedExperts, Rebalance,
 };
@@ -241,6 +241,15 @@ impl EngineOptions {
     /// the plan's and the load's alike, and the pinned hot set keep.
     pub fn class_minimum_slots(&self) -> u32 {
         class_minimum_slots(self.decode_rows(), self.experts_per_token)
+    }
+
+    /// GitHub #1016: the slots the widest decode step's selection takes at
+    /// most in one K class, its lookahead aside: what the device's residency
+    /// needs free or held in a class to run that step, refusing it otherwise.
+    /// What a class keeps for its LRU while the solo read's loan is out
+    /// ([`residency_pools`]).
+    pub fn class_selection_slots(&self) -> u32 {
+        min_slots_per_class(self.decode_rows(), self.experts_per_token, 0)
     }
 
     /// The speculative backend the pool is built for: an MTP load's head is
@@ -552,12 +561,15 @@ impl ResidencyPools {
 /// hot set it cannot hold, which the server names by where its budget was
 /// set ([`PinRefused::naming`]), or (GitHub #934) a solo read's loan on a
 /// load that lends no staging ring, whose plan sized the workspace at the
-/// chunk on the loan it cannot run.
+/// chunk on the loan it cannot run, or (GitHub #1016) one whose cache less
+/// the loan cannot hold the fixed part, `fixed_bytes`, with each class's
+/// widest decode step's selection beside it ([`residency_pools`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolsRefused {
     Split(ExpertCachePlanError),
     Pin(PinRefused),
     SoloLoanUnlent,
+    SoloLoanOverFixedPart { lent_bytes: u64, fixed_bytes: u64 },
 }
 
 impl std::fmt::Display for PoolsRefused {
@@ -568,6 +580,12 @@ impl std::fmt::Display for PoolsRefused {
             Self::SoloLoanUnlent => f.write_str(
                 "the solo read's loan is lent to the expert cache beside its staging ring, and this load lends \
                  none (vram.expert_lend off, or every expert in VRAM): a plan sized on the loan cannot run without it",
+            ),
+            Self::SoloLoanOverFixedPart { lent_bytes, fixed_bytes } => write!(
+                f,
+                "the expert cache less the solo read's {lent_bytes}-byte loan cannot hold its {fixed_bytes}-byte fixed \
+                 part with each class's widest decode step's selection beside it: a narrower solo width, a larger \
+                 vram.expert_lru_bytes or a larger cache runs the read"
             ),
         }
     }
@@ -610,46 +628,109 @@ pub fn residency_pools(
         min_slots: options.class_minimum_slots(),
     };
     let mut cache = plan_expert_cache(&whole).map_err(PoolsRefused::Split)?;
-    let mut pinned = pinned_experts(options, catalog, traffic, &cache).map_err(PoolsRefused::Pin)?;
-    // GitHub #934: the solo read's loan comes out of the LRU of the cache's
-    // own pools, split as a cache that much smaller, and is lent to it on its
-    // own: the fixed part is the whole cache's, so writing, which always has
-    // the loan, has the fixed part and the LRU of a load whose cache never
-    // lent one. Where a class of the smaller pools cannot hold its pins
-    // beside its widest decode step, the hottest experts that fit are fixed
-    // up to the same bytes. It rides lending, as on the device.
+    let pinned = pinned_experts(options, catalog, traffic, &cache).map_err(PoolsRefused::Pin)?;
+    // GitHub #934, #1016 (ADR 0113): the solo read's loan comes out of the
+    // LRU of the cache's own pools, split as a cache that much smaller, and
+    // is lent to it on its own; the fixed part is the whole cache's, expert
+    // for expert, so writing, which always has the loan, has the fixed part
+    // and the LRU of a load whose cache never lent one ([`solo_loan_pools`]).
+    // It rides lending, as on the device.
     if options.solo_loan.is_some() && lend_settings(options, catalog).is_none() {
         return Err(PoolsRefused::SoloLoanUnlent);
     }
     let loan = options.solo_loan.map_or(0, |loan| loan.lent_bytes);
     let request = ExpertCacheRequest { budget_bytes: options.expert_cache_bytes.saturating_sub(loan) + tables, ..whole };
+    let mut solo_lend = None;
     if loan > 0 {
-        cache = plan_expert_cache(&request).map_err(PoolsRefused::Split)?;
-        let keep = options.class_minimum_slots();
-        let held = (0..KClass::COUNT).all(|c| pinned.per_class[c] + keep <= cache.capacity()[c] || pinned.per_class[c] == 0);
-        if !held {
-            pinned = crate::residency::pin_hot_experts(catalog, traffic, cache.capacity(), keep, pinned.bytes);
-        }
+        let smaller = plan_expert_cache(&request).map_err(PoolsRefused::Split)?;
+        let floors = (options.class_minimum_slots(), options.class_selection_slots());
+        let (own, lent) = solo_loan_pools(catalog, cache.capacity(), &smaller, pinned.per_class, floors, loan)
+            .ok_or(PoolsRefused::SoloLoanOverFixedPart { lent_bytes: loan, fixed_bytes: pinned.bytes })?;
+        let pool = |c: usize| ClassPool { slots: own[c], bytes: u64::from(own[c]) * catalog.slot_bytes_at(c) };
+        cache = ExpertCachePlan { pools: std::array::from_fn(pool), ..smaller };
+        solo_lend = Some(lent);
     }
     let staging_ring =
         staging_ring_bytes_reserved(catalog, options.expert_cache_bytes, &pinned, options.planned_staging_ring_bytes);
     cache.staging_ring_bytes = staging_ring;
     // The ring lent as the slots the split would add for its bytes: the
     // pins come out of both splits alike, so they cancel. GitHub #934: the
-    // loan as those the smaller cache's split adds for its bytes, and the
     // ring as those the cache with the loan adds for its own.
     let with_loan = ExpertCacheRequest { budget_bytes: request.budget_bytes + loan, ..request };
-    let (lend, solo_lend) = match lend_settings(options, catalog) {
-        Some(_) => (
-            Some(lend_slots(&with_loan, staging_ring).map_err(PoolsRefused::Split)?).filter(|l| !l.is_empty()),
-            match loan {
-                0 => None,
-                _ => Some(lend_slots(&request, loan).map_err(PoolsRefused::Split)?),
-            },
-        ),
-        None => (None, None),
+    let lend = match lend_settings(options, catalog) {
+        Some(_) => Some(lend_slots(&with_loan, staging_ring).map_err(PoolsRefused::Split)?).filter(|l| !l.is_empty()),
+        None => None,
     };
     Ok(ResidencyPools { cache, pinned, lend, solo_lend })
+}
+
+/// GitHub #1016 (ADR 0113): the own pools of a load on the solo read's loan
+/// and the slots the loan is lent as, from the whole cache's pools `whole`,
+/// the fixed part `pinned` they hold, and `smaller`, the split of the cache
+/// less the loan. The own pools are `smaller`'s, each class holding its fixed
+/// experts and, beside them, its widest decode step's selection (`floors.1`)
+/// or every projection it has outside them; a class short of that takes the
+/// slots from the class with the most LRU bytes above its own, one at a time.
+/// Below the step's lookahead is allowed there: the loan is out only inside
+/// one prefill call, and a prefill stages what finds no free slot, while a
+/// decode step after a hand-back that failed still finds its selection's
+/// room. The loan is lent as the slots that give each class back its pool in
+/// `whole`, in no more than `lent_bytes`. Where they take more, a slot of the
+/// class lending the most bytes (ties to the lower class) goes: dropped from
+/// a class whose LRU stays above the widest decode step (`floors.0`) once
+/// lent, else into the own pools where `smaller`'s bytes still hold it, else
+/// dropped from a class whose LRU stays above its selection; so writing keeps
+/// the step wherever the bytes allow. `None` where the cache less the loan
+/// cannot hold that.
+fn solo_loan_pools(
+    catalog: &ExpertCatalog,
+    whole: [u32; KClass::COUNT],
+    smaller: &ExpertCachePlan,
+    pinned: [u32; KClass::COUNT],
+    (step, selection): (u32, u32),
+    lent_bytes: u64,
+) -> Option<([u32; KClass::COUNT], Lend)> {
+    let slot = |c: usize| catalog.slot_bytes_at(c);
+    let counts = catalog.class_counts();
+    // The LRU slots a class keeps of `slots`: those, or every projection it has outside the pins.
+    let least = |c: usize, slots: u32| (counts[c] - u64::from(pinned[c])).min(u64::from(slots)) as u32;
+    let mut own = smaller.capacity();
+    let mut short = 0;
+    for c in 0..KClass::COUNT {
+        let holds = pinned[c] + least(c, selection);
+        if own[c] < holds {
+            short += u64::from(holds - own[c]) * slot(c);
+            own[c] = holds;
+        }
+    }
+    while short > 0 {
+        let spare = |c: usize| own[c] - pinned[c] - least(c, selection);
+        let most = (0..KClass::COUNT)
+            .filter(|&c| own[c] > pinned[c] + least(c, selection))
+            .max_by_key(|&c| (u64::from(spare(c)) * slot(c), std::cmp::Reverse(c)))?;
+        own[most] -= 1;
+        short = short.saturating_sub(slot(most));
+    }
+    let mut lend = Lend { slots: std::array::from_fn(|c| whole[c].saturating_sub(own[c])) };
+    while lend.bytes(catalog) > lent_bytes {
+        let pooled: u64 = (0..KClass::COUNT).map(|c| u64::from(own[c]) * slot(c)).sum();
+        let room = smaller.cache_bytes.saturating_sub(pooled);
+        let most = |keeps: &dyn Fn(usize) -> bool| {
+            (0..KClass::COUNT)
+                .filter(|&c| lend.slots[c] > 0 && keeps(c))
+                .max_by_key(|&c| (u64::from(lend.slots[c]) * slot(c), std::cmp::Reverse(c)))
+        };
+        let above = |floor: u32| move |c: usize| own[c] + lend.slots[c] > pinned[c] + least(c, floor);
+        if let Some(c) = most(&above(step)) {
+            lend.slots[c] -= 1;
+        } else if let Some(c) = most(&|c| slot(c) <= room) {
+            lend.slots[c] -= 1;
+            own[c] += 1;
+        } else {
+            lend.slots[most(&above(selection))?] -= 1;
+        }
+    }
+    Some((own, lend))
 }
 
 /// The expert cache's split the server's plan checks at start (ADR 0045):
@@ -2672,6 +2753,14 @@ mod tests {
     /// the ring's slots on top once lent. The descriptor names the block and
     /// the loan's slots, which the leaf takes. A loan on a load that lends no
     /// ring is refused by name: its plan sized the workspace on the loan.
+    ///
+    /// GitHub #1016: at the drafter's default shape since #983, 7 draft
+    /// tokens on 32 rows, the cache less the loan cannot hold the fixed part
+    /// beside every class's widest decode step. The fixed part is still the
+    /// one without the loan, expert for expert, and the own pools the smaller
+    /// cache's split: a class holds fewer LRU slots than that step while the
+    /// loan is out, which no decode step sees, and writing, which has the loan
+    /// lent, holds them all.
     #[test]
     fn the_solo_read_s_loan_comes_out_of_the_own_pools_and_is_lent_on_its_own() {
         let (catalog, traffic) = flash_next_like_catalog();
@@ -2679,8 +2768,14 @@ mod tests {
         let loan = SoloLoan { narrow_tokens: 2048, narrow_bytes: 300_000_256, lent_bytes };
         let lend = Some(ExpertLend { after_rounds: 0, extent_bytes: 64 << 20 });
         let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 2, 0).expect("mtp");
-        let shapes = [(3, None, ExpertSplit::Lru(4 << 30)), (3, None, ExpertSplit::Fixed(0)), (8, Some(mtp), ExpertSplit::Lru(4 << 30))];
-        let expert = (0..KClass::COUNT).map(|c| catalog.slot_bytes_at(c)).max().unwrap() * 2;
+        let wide = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 7, 32).expect("mtp at 32 rows");
+        let shapes = [
+            (3, None, ExpertSplit::Lru(4 << 30)),
+            (3, None, ExpertSplit::Fixed(0)),
+            (8, Some(mtp), ExpertSplit::Lru(4 << 30)),
+            (8, Some(wide), ExpertSplit::Lru(4 << 30)),
+        ];
+        let mut below_minimum = 0;
         for (decode_lanes, speculation, expert_split) in shapes {
             let base = EngineOptions {
                 prefill_chunk_tokens: 8192,
@@ -2692,24 +2787,36 @@ mod tests {
                 lend,
                 ..EngineOptions::default()
             };
-            let at = format!("{decode_lanes} lanes, {expert_split}");
+            let at = format!("{} rows, {expert_split}", base.decode_rows());
             let with = EngineOptions { solo_loan: Some(loan), ..base.clone() };
             let pools = residency_pools(&with, &catalog, &traffic).expect("pools with the loan");
             let without = residency_pools(&base, &catalog, &traffic).expect("pools without the loan");
             let smaller = EngineOptions { expert_cache_bytes: base.expert_cache_bytes - lent_bytes, ..base.clone() };
             let smaller = residency_pools(&smaller, &catalog, &traffic).expect("pools of the smaller cache");
-            assert_eq!(pools.cache.capacity(), smaller.cache.capacity(), "{at}: the own pools are the smaller cache's");
             assert!(!pools.pinned.is_empty() || expert_split == ExpertSplit::Fixed(0), "{at}: a fixed part to keep");
-            // The fixed part of the cache that lends no loan: the same experts, or as many bytes of
-            // the hottest that fit, to within an expert.
-            assert!(
-                pools.pinned == without.pinned || pools.pinned.bytes.abs_diff(without.pinned.bytes) <= expert,
-                "{at}: fixed {} bytes, {} without the loan",
-                pools.pinned.bytes,
-                without.pinned.bytes
+            // The fixed part of the cache that lends no loan: the same experts.
+            assert_eq!(
+                (pools.pinned.bytes, pools.pinned.per_class),
+                (without.pinned.bytes, without.pinned.per_class),
+                "{at}: the fixed part on the loan is the one without it"
             );
+            assert_eq!(pools.pinned, without.pinned, "{at}: the same experts");
+            // The own pools: the smaller cache's split, in the cache less the loan, each class
+            // holding its fixed experts; the read's LRU is what is left, below a class's widest
+            // decode step where the pins and that step do not both fit.
+            let (keep, fixed, own) = (base.class_minimum_slots(), without.pinned.per_class, pools.cache.capacity());
+            assert_eq!(own, smaller.cache.capacity(), "{at}: the own pools are the smaller cache's");
+            assert!(pools.cache.pooled_bytes() <= base.expert_cache_bytes - lent_bytes, "{at}: the own pools hold the cache less the loan");
+            for c in 0..KClass::COUNT {
+                assert!(own[c] >= fixed[c], "{at}: class {c} holds {} slots for its {} fixed experts", own[c], fixed[c]);
+            }
+            let read = pools.lru_capacity();
+            if (0..KClass::COUNT).any(|c| read[c] < keep.min(without.lru_capacity()[c])) {
+                below_minimum += 1;
+                eprintln!("{at}: the solo read's LRU slots {read:?}, {keep} each for a decode step");
+            }
             let ring = pools.cache.staging_ring_bytes;
-            assert!(ring.abs_diff(without.cache.staging_ring_bytes) <= 2 * expert, "{at}: the ring of the cache without the loan");
+            assert_eq!(ring, without.cache.staging_ring_bytes, "{at}: the ring of the cache without the loan");
             let (ring_lend, solo_lend) = (pools.lend.expect("the ring's lent slots"), pools.solo_lend.expect("the loan's lent slots"));
             let near_whole = 64 * catalog.slot_bytes(KClass::ALL[3]);
             for (what, lent, bytes) in [("ring", ring_lend.bytes(&catalog), ring), ("loan", solo_lend.bytes(&catalog), lent_bytes)] {
@@ -2726,6 +2833,9 @@ mod tests {
                 let (now, then) = (writing(&pools, ring), writing(&without, ring));
                 for c in 0..KClass::COUNT {
                     assert!(now[c].abs_diff(then[c]) <= 64, "{at}, ring lent {ring}: class {c} writes with {} LRU slots, not {}", now[c], then[c]);
+                    // Never below its widest decode step, or all the class has outside the pins.
+                    let minimum = u64::from(keep.min(without.lru_capacity()[c]));
+                    assert!(now[c] >= minimum, "{at}, ring lent {ring}: class {c} writes with {} LRU slots, below {minimum}", now[c]);
                 }
             }
             assert_eq!(without.solo_lend, None, "{at}: no loan, no loan's slots");
@@ -2740,6 +2850,78 @@ mod tests {
             let unlent = EngineOptions { lend: None, ..with.clone() };
             assert_eq!(residency_pools(&unlent, &catalog, &traffic), Err(PoolsRefused::SoloLoanUnlent), "{at}");
         }
+        assert!(below_minimum > 0, "no shape's read held a class below its decode step: the edge went untested");
+    }
+
+    /// GitHub #1016 (ADR 0113): where a class of the smaller cache's split
+    /// cannot hold its fixed experts and its widest decode step's selection
+    /// beside them, it holds them, the slots taken from the classes with the
+    /// most LRU bytes above theirs: the fixed part is still the one without
+    /// the loan, the own pools still in the cache less the loan, and writing,
+    /// the loan lent, holds every class's widest decode step. A loan the LRU
+    /// cannot give beside each class's selection is refused by name, never
+    /// paid for with the fixed part.
+    #[test]
+    fn a_class_short_of_its_fixed_experts_on_the_loan_takes_slots_from_the_others() {
+        let (catalog, traffic) = flash_next_like_catalog();
+        let lend = Some(ExpertLend { after_rounds: 0, extent_bytes: 64 << 20 });
+        let wide = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 7, 32).expect("mtp at 32 rows");
+        let (cache_bytes, lent_bytes) = (7_770_000_000, 2_200_000_000);
+        let base = EngineOptions {
+            prefill_chunk_tokens: 8192,
+            max_context_tokens: 262_144,
+            decode_lanes: 8,
+            speculation: Some(wide),
+            expert_cache_bytes: cache_bytes,
+            expert_split: ExpertSplit::Lru(4 << 30),
+            lend,
+            ..EngineOptions::default()
+        };
+        let loan = SoloLoan { narrow_tokens: 2048, narrow_bytes: 300_000_256, lent_bytes };
+        let with = EngineOptions { solo_loan: Some(loan), ..base.clone() };
+        let pools = residency_pools(&with, &catalog, &traffic).expect("pools with the loan");
+        let without = residency_pools(&base, &catalog, &traffic).expect("pools without the loan");
+        let smaller = EngineOptions { expert_cache_bytes: cache_bytes - lent_bytes, ..base.clone() };
+        let split = residency_pools(&smaller, &catalog, &traffic).expect("pools of the smaller cache").cache.capacity();
+        assert_eq!(pools.pinned, without.pinned, "the fixed part on the loan is the one without it");
+        let (fixed, own, slot) = (without.pinned.per_class, pools.cache.capacity(), |c: usize| catalog.slot_bytes_at(c));
+        let (keep, selection) = (base.class_minimum_slots(), base.class_selection_slots());
+        assert_eq!(selection, 32 * 10, "a verify round's rows, each selecting its experts");
+        assert!(
+            (0..KClass::COUNT).any(|c| fixed[c] > 0 && split[c] < fixed[c] + selection),
+            "the edge: no class of the smaller split short of its fixed experts and its selection"
+        );
+        for c in 0..KClass::COUNT {
+            let least = (catalog.class_counts()[c] - u64::from(fixed[c])).min(u64::from(selection));
+            assert!(u64::from(own[c] - fixed[c]) >= least, "class {c} keeps its selection, or all it has outside its fixed experts");
+        }
+        // The own pools: the cache less the loan, as full as the smaller split, but for the slot
+        // the last class to give may give past what the short ones take.
+        let (pooled, split_bytes) = (pools.cache.pooled_bytes(), (0..KClass::COUNT).map(|c| u64::from(split[c]) * slot(c)).sum::<u64>());
+        let largest = (0..KClass::COUNT).map(slot).max().unwrap();
+        assert!(pooled <= cache_bytes - lent_bytes && pooled + largest > split_bytes, "own pools of {pooled} bytes, the split's {split_bytes}");
+        assert_eq!(pools.cache.staging_ring_bytes, without.cache.staging_ring_bytes, "the ring of the cache without the loan");
+        // Writing: the loan's slots give each class back its pool of the whole cache, in the loan's bytes.
+        let solo_lend = pools.solo_lend.expect("the loan's lent slots");
+        assert!(solo_lend.bytes(&catalog) <= lent_bytes, "the loan's slots in its bytes");
+        for c in 0..KClass::COUNT {
+            let writing = pools.lru_capacity()[c] + solo_lend.slots[c];
+            assert!(writing.abs_diff(without.lru_capacity()[c]) <= 64, "class {c} writes with {writing} LRU slots, not {}", without.lru_capacity()[c]);
+            assert!(writing >= keep.min(without.lru_capacity()[c]), "class {c} writes with {writing} LRU slots, below {keep}");
+        }
+        let host_pool = catalog.total_bytes() - pools.pinned.bytes;
+        let desc = residency_desc(&with, &catalog, &pools.cache, &pools.pinned, host_pool, pools.lend, pools.solo_lend);
+        crate::residency::device::plan_bytes(&desc).unwrap_or_else(|e| panic!("the leaf refuses it: {e}"));
+
+        // An LRU of 1 GiB at three lanes: the loan and every class's selection do not fit in it.
+        let small = EngineOptions { decode_lanes: 3, speculation: None, expert_split: ExpertSplit::Lru(1 << 30), ..base.clone() };
+        let loan = SoloLoan { lent_bytes: 909_999_872, ..loan };
+        let fixed_bytes = residency_pools(&small, &catalog, &traffic).expect("pools without the loan").pinned.bytes;
+        assert_eq!(
+            residency_pools(&EngineOptions { solo_loan: Some(loan), ..small }, &catalog, &traffic),
+            Err(PoolsRefused::SoloLoanOverFixedPart { lent_bytes: loan.lent_bytes, fixed_bytes }),
+            "refused by name"
+        );
     }
 
     /// GitHub #934 (ADR 0113, #923): the floor check reads the cache writing

@@ -139,12 +139,16 @@
 //!   an image encode) finds the ring as it would with no lending;
 //! - with rebalancing, a lent slot never moves between classes: a donor gives
 //!   its own extents only and keeps `min_slots` of its own slots, so a
-//!   hand-back never takes a class below its minimum;
+//!   hand-back never takes a class below its minimum by a rebalance (a class
+//!   whose own slots are below it gives none);
 //! - GitHub #934 (ADR 0113): the solo read's loan, the scratch a solo width
 //!   wider than the chunk adds ([`ResidencyModel::set_solo_lend`]), is lent
 //!   and handed back the same way on its own ([`ResidencyModel::lend_solo`],
 //!   [`ResidencyModel::hand_back_solo`]): the ring's hand-back leaves it lent,
 //!   and the two share a class's room to fill, the one lent first first.
+//!   GitHub #1016: its own slots, which its hand-back leaves a class, may be
+//!   below `min_slots` by the load's plan, for the prefill the loan is out
+//!   for alone, which stages what finds no free slot.
 //!
 //! When to lend and when to hand back is the caller's
 //! ([`LendSchedule`](super::lend::LendSchedule)). Off, nothing is lent and

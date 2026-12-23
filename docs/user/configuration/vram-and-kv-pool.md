@@ -217,8 +217,16 @@ while no lane decodes pays for the wider width.
 - **Where it comes from.** All of it from the expert cache's LRU slots, never
   its fixed part, and none from the KV pool's free pages: a page's bytes are
   spread over the pool's planes, in pieces too small for the scratch's
-  buffers. No extent moves between classes while it is out: a prefill
-  rebalances nothing.
+  buffers. From 0.12.2 the fixed part is the one a load without the loan
+  keeps, expert for expert (0.12.1 fixed about 211 MB less on Qwen4-35B-A3B
+  at the drafter's 32 rows). While the loan is out a class may hold fewer LRU
+  slots than its widest decode step's lookahead takes, never fewer than its
+  selection: no decode step runs then (the loan is out inside one prompt
+  span, which a request that arrives waits for), and a prefill copies what
+  finds no free slot through the staging ring. A load whose LRU cannot give
+  the loan with each class's selection beside it is refused at that solo
+  width: `auto` takes a narrower one. No extent moves between classes while
+  it is out: a prefill rebalances nothing.
 - **Where it runs.** A load whose solo width is wider than its chunk, whose
   experts stream, and with `--vram-expert-lend on`. Otherwise the scratch is
   planned at the solo width for the whole load, as before. An image too

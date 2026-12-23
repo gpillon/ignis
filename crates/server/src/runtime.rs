@@ -1628,7 +1628,9 @@ pub fn plan_keeps_solo_loan(request: &mut ignis_core::VramRequest<'_>, narrow_by
 /// beside its staging ring of `staging_ring_bytes`) holds the solo read's loan
 /// of `options` in the load's own split (GitHub #946,
 /// [`ignis_core::flash_next::residency_pools`]): its pools less the loan still
-/// give every class its widest decode step. Where they do not, the load at that
+/// split with every class its widest decode step, and hold the fixed part of a
+/// load without the loan with each class's selection of that step beside it
+/// (GitHub #1016, ADR 0113). Where they do not, the load at that
 /// width is refused there, so `auto` keeps a narrower width instead, down to
 /// the prefill chunk, and never refuses a load a narrower width starts.
 #[cfg(feature = "cuda")]
