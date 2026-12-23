@@ -526,9 +526,10 @@ def sentence_scores(args_features, choice, ids):
     out = {}
     for path in args_features:
         for row in C.load([path]):
-            if row["family"] == "prose" and row["id"] in ids:
+            key = f"{row['src'].header['set']}:{row['id']}"
+            if row["family"] == "prose" and key in ids:
                 total = C.reading(row, choice["vote"]["heads"], "sum")
-                out[row["id"]] = [round(float(x), 5) for x in total]
+                out[key] = [round(float(x), 5) for x in total]
         C.close_all()
     return out
 
@@ -738,7 +739,7 @@ def shortlist_read(q, r, alphabet, want, steps, answers, sentence_scores=None):
     para = paras[at]
     a, b = spans[para]
     pointed = [paras[i] for i in range(len(pp)) if i == at or pp[i] >= POINTER_SHARE]
-    scores = sentence_scores[q["id"]]
+    scores = sentence_scores[q["key"]]
     best_in = lambda p: max((i for i in range(spans[p][0], spans[p][1] + 1) if not lines[i].startswith("# ")),
                             key=lambda i: scores[i])
     sentences = [i for i in range(a, b + 1) if not lines[i].startswith("# ")]
@@ -793,7 +794,7 @@ def fold_route(q, arm, alphabet, want, answers, level1=None, level2=None):
     templates = len(folded.clusters)
     if arm == "shortlist" and templates > SHORTLIST_TEMPLATES:
         if level1 is None:
-            raise Need(dump=("level1", q["id"]))
+            raise Need(dump=("level1", q["key"]))
         kept = level1["shortlist"]
     else:
         kept = list(range(templates))
@@ -810,7 +811,7 @@ def fold_route(q, arm, alphabet, want, answers, level1=None, level2=None):
     texts, members = compress.level2(folded, chosen)
     if arm == "shortlist" and len(texts) > SHORTLIST_LEN:
         if level2 is None:
-            raise Need(dump=("level2", q["id"], chosen, texts))
+            raise Need(dump=("level2", q["key"], chosen, texts))
         rows = level2["shortlist"]
     else:
         rows = list(range(len(texts)))
@@ -847,7 +848,8 @@ def load_questions(dirs):
             q.setdefault("family", "logs")
             q["variant"] = variant_of(q)
             q["set"] = os.path.basename(os.path.normpath(d))
-            out[q["id"]] = q
+            q["key"] = f"{q['set']}:{q['id']}"
+            out[q["key"]] = q
     return out
 
 
@@ -884,7 +886,8 @@ def ladder_questions(sets, rungs, seed_tag):
                     if cut is None:
                         continue
                     window, targets = cut
-                out.append({"id": f"{name}/{q['id']}@{n}", "base": q["id"], "set": name, "family": family,
+                out.append({"id": f"{name}/{q['id']}@{n}", "key": f"{name}/{q['id']}@{n}", "base": q["id"],
+                            "set": name, "family": family,
                             "variant": variant, "rung": n, "absent": variant != "present", "state": window,
                             "targets": targets, "instruction": q["instruction"], "segments": q.get("segments")})
     return out
@@ -902,19 +905,19 @@ def route_results(plan, answers, alphabet, ranks, level1, level2, sentence, want
             w = set(want.get((route, family), want.get(route, ())))
             try:
                 if route == "shortlist/read":
-                    got[q["id"]] = shortlist_read(q, ranks[q["id"]], alphabet, w & set(R.candidates_for(arm, how)),
-                                                  steps.get(family, {"plain"}), answers, sentence)
+                    got[q["key"]] = shortlist_read(q, ranks[q["key"]], alphabet, w & set(R.candidates_for(arm, how)),
+                                                   steps.get(family, {"plain"}), answers, sentence)
                 elif how == "fold":
-                    got[q["id"]] = fold_route(q, arm, alphabet, w, answers, level1.get(q["id"]),
-                                              level2.get(q["id"]))
+                    got[q["key"]] = fold_route(q, arm, alphabet, w, answers, level1.get(q["key"]),
+                                               level2.get(q["key"]))
                 else:
-                    got[q["id"]] = choice_read(q, alphabet, w, answers, 256 if how == "whole" else None)
+                    got[q["key"]] = choice_read(q, alphabet, w, answers, 256 if how == "whole" else None)
             except Need as need:
                 missing.update(need.requests)
                 if need.dump:
                     dumps.append(need.dump)
             except Refused as refused:
-                got[q["id"]] = {"refused": str(refused)}
+                got[q["key"]] = {"refused": str(refused)}
     return results, missing, dumps
 
 
@@ -931,15 +934,33 @@ def post(url, body, timeout):
     return status, payload, (time.perf_counter() - started) * 1e3
 
 
-def ask_all(url, answers, missing, timeout):
-    for key, body in missing.items():
+def ask_all(url, answers, missing, timeout, workers=4, deadline=None):
+    """Every missing request, `workers` at a time, each answer kept as it
+    comes; past `deadline` (a `time.monotonic()`) no new batch starts."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(item):
+        key, body = item
         status, payload, ms = post(url, body, timeout)
         if status != 200:
             answer = {"type": "error", "status": status, "error": (payload or {}).get("error")}
         else:
             answer = parse(payload)
-        answers.add({"key": key, "answer": answer, "ms": round(ms, 1),
-                     "input_tokens": (payload or {}).get("usage", {}).get("input_tokens")})
+        return {"key": key, "answer": answer, "ms": round(ms, 1),
+                "input_tokens": (payload or {}).get("usage", {}).get("input_tokens")}
+
+    done = 0
+    items = list(missing.items())
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(items), 200):
+            if deadline is not None and time.monotonic() > deadline:
+                print(f"  the leg's time is up: {done}/{len(items)} asked", flush=True)
+                return False
+            for row in pool.map(one, items[start:start + 200]):
+                answers.add(row)
+                done += 1
+            print(f"  {done}/{len(items)} asked", flush=True)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -952,7 +973,7 @@ def load_plan(config):
     plan, ranks, level1, level2, sentence = {}, {}, {}, {}, {}
     for path in config.get("ranks", []):
         for r in read_json(path)["questions"]:
-            ranks[r["id"]] = r
+            ranks[f"{r['set']}:{r['id']}"] = r
     for route, dirs in config["routes"].items():
         if route.startswith("choice/read"):
             rungs = config["rungs"][route]
@@ -963,11 +984,15 @@ def load_plan(config):
         if route.endswith("/fold"):
             qs = [q for q in qs if q["family"] == "logs"]
         if route == "shortlist/read":
-            qs = [q for q in qs if q["id"] in ranks]
+            qs = [q for q in qs if q["key"] in ranks]
         plan[route] = qs
+    # an uncensored file reads only the kinds its standard file passed on a route
+    for route, families in config.get("only", {}).items():
+        if route in plan:
+            plan[route] = [q for q in plan[route] if q["family"] in families]
     for path in config.get("level1", []):
         for r in read_json(path)["questions"]:
-            level1[r["id"]] = r
+            level1[f"{r['set'].rsplit('-fold1', 1)[0]}:{r['id']}"] = r
     for path in config.get("level2", []):
         for r in read_json(path)["questions"]:
             level2[r["id"]] = r
@@ -1001,6 +1026,7 @@ def run(args):
     answers = Answers(args.answers)
     want, steps = wants_of(config)
     plan, ranks, level1, level2, sentence = load_plan(config)
+    deadline = time.monotonic() + args.budget if args.budget else None
     for _ in range(12):
         results, missing, dumps = route_results(plan, answers, alphabet, ranks, level1, level2, sentence, want, steps)
         print(f"{len(missing)} requests to ask, {len(dumps)} questions wait on a dump", flush=True)
@@ -1008,7 +1034,9 @@ def run(args):
             break
         if args.dry:
             break
-        ask_all(args.url, answers, missing, args.timeout)
+        if not ask_all(args.url, answers, missing, args.timeout, args.workers, deadline):
+            write_json(args.results, results)
+            sys.exit(3)
     level2_out = [d for d in dumps if d[0] == "level2"]
     if level2_out and args.level2_set:
         questions = load_questions_all(plan)
@@ -1018,15 +1046,15 @@ def run(args):
             folded, segment = fold_of(q["state"])
             texts2, members = compress.level2(folded, chosen)
             hit = [k for k, m in enumerate(members) if any(segment[i] in q["targets"] for i in m)]
-            rows.append({**q, "state": "\n".join(one_line(t) for t in texts2), "targets": hit, "level": 2,
-                         "template": chosen})
+            rows.append({**q, "id": q["key"], "state": "\n".join(one_line(t) for t in texts2), "targets": hit,
+                         "level": 2, "template": chosen})
         write_manifest(args.level2_set, rows)
         print(f"{len(rows)} level-2 texts to dump -> {args.level2_set}")
     write_json(args.results, results)
 
 
 def load_questions_all(plan):
-    return {q["id"]: q for qs in plan.values() for q in qs}
+    return {q["key"]: q for qs in plan.values() for q in qs}
 
 
 # ---------------------------------------------------------------------------
@@ -1039,10 +1067,11 @@ def outcome_rows(results, plan, route, family, step, candidate):
     for q in plan[route]:
         if q["family"] != family:
             continue
-        got = results[route].get(q["id"])
+        got = results[route].get(q["key"])
         if got is None or "refused" in got:
             out.append({"absent": None if q["variant"] == "present" else q["variant"], "pick_right": False,
-                        "found": None, "f1": 0.0, "id": q["id"], "unanswered": True})
+                        "found": None, "f1": 0.0, "id": q["key"], "set": q.get("set"), "rung": q.get("rung"),
+                        "segments": q.get("segments"), "unanswered": True})
             continue
         o = got.get(step, {}).get(candidate)
         if o is None:
@@ -1050,7 +1079,7 @@ def outcome_rows(results, plan, route, family, step, candidate):
         lines = q["state"].split("\n") if isinstance(q["state"], str) else None
         f1 = R.paragraph_f1(o["pointers"], q["targets"], lines) if family == "prose" and q["targets"] else 0.0
         out.append({"absent": None if q["variant"] == "present" else q["variant"], "pick_right": o["pick_right"],
-                    "found": o["found"], "f1": f1, "id": q["id"], "set": q.get("set"), "rung": q.get("rung"),
+                    "found": o["found"], "f1": f1, "id": q["key"], "set": q.get("set"), "rung": q.get("rung"),
                     "segments": q.get("segments"), "prefills": o["prefills"]})
     return out
 
@@ -1088,6 +1117,26 @@ def calibrate(args):
             chosen["tables"][key] = table
     write_json(args.out, chosen)
     print(json.dumps({"last_step": chosen["last_step"], "found": chosen["found"]}, indent=1))
+
+
+def by_length(family, rows, cut):
+    """Each floor's figure at each length of the long set (its tier,
+    lines or records), the way the floors pool them."""
+    out = {}
+    for n in sorted({r.get("segments") or 0 for r in rows}):
+        sub = [r for r in rows if (r.get("segments") or 0) == n]
+        present = [r for r in sub if r["absent"] is None]
+        right = [r for r in present if r["pick_right"] and r["found"] is not None and r["found"] >= cut]
+        picked = [r for r in present if r["pick_right"]]
+        entry = {"present": len(present), "right": len(right), "pick_right": len(picked),
+                 "kept": sum(1 for r in picked if r["found"] is not None and r["found"] >= cut)}
+        for kind in R.FLAG_RATES[family]:
+            absent = [r for r in sub if r["absent"] == kind]
+            entry[f"{kind} flagged"] = [sum(1 for r in absent if r["found"] is not None and r["found"] < cut), len(absent)]
+        if family == "prose" and present:
+            entry["f1"] = round(sum(r["f1"] if r in right else 0.0 for r in present) / len(present), 4)
+        out[str(n)] = entry
+    return out
 
 
 def short_compare(results, plan, chosen, family, rows, rule, short_set):
@@ -1141,10 +1190,17 @@ def verdict(args):
             if arm == "shortlist" and how == "read" and "choice/whole" in plan:
                 compare = short_compare(results, plan, chosen, family, rows, rule, short_set)
             v = R.judge_route(family, long_rows, short_rows, rule["cut"], recall=recall, compare=compare)
-            entry = {"verdict": v, "rule": rule, "served_length": max((r.get("segments") or 0) for r in long_rows)}
+            entry = {"verdict": v, "rule": rule, "served_length": max((r.get("segments") or 0) for r in long_rows),
+                     "by_length": by_length(family, long_rows, rule["cut"])}
+            if how == "fold":
+                sizes = [o for qid, got in results[route].items() for o in got.get("plain", {}).values()
+                         if isinstance(o, dict) and "templates" in o]
+                entry["fold_size"] = {"templates": max((o["templates"] for o in sizes), default=0),
+                                      "rows": max((o["rows"] for o in sizes), default=0)}
             if arm == "shortlist" and not v["pass"]:
                 entry["fallback"] = R.judge_route(family, long_rows, short_rows, rule["cut"], with_found=False,
                                                   recall=recall, compare=None)
+                entry["fallback_by_length"] = by_length(family, long_rows, -math.inf)
             report[key] = entry
     write_json(args.out, report)
     for key, entry in report.items():
@@ -1192,6 +1248,8 @@ def main():
     u.add_argument("--url", default="http://127.0.0.1:8000")
     u.add_argument("--timeout", type=float, default=900)
     u.add_argument("--level2-set")
+    u.add_argument("--workers", type=int, default=4)
+    u.add_argument("--budget", type=float, help="seconds: past them no new batch is asked (exit 3, resumable)")
     u.add_argument("--dry", action="store_true")
     c = sub.add_parser("calibrate")
     c.add_argument("--config", required=True)
@@ -1205,7 +1263,7 @@ def main():
     if args.cmd == "rank" and args.sentences:
         rank(args)
         choice = read_json(args.choice)
-        ids = {q["id"] for q in read_json(args.out)["questions"] if q["family"] == "prose"}
+        ids = {f"{q['set']}:{q['id']}" for q in read_json(args.out)["questions"] if q["family"] == "prose"}
         write_json(args.sentences, sentence_scores(args.features, choice, ids))
         return
     {"sets": sets, "fold": fold_sets, "narrowing": narrowing_recall, "rank": rank, "run": run,

@@ -358,8 +358,13 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
             let length = common.saturating_sub(8);
             if length > span_end && length > 64 {
                 let prefix_started = Instant::now();
+                // `IGNIS_LOCATE_SHARE_MODE`: `checkpoint` (the default, the
+                // next token named), `checkpoint-bare` (none named) or
+                // `snapshot` (the prefix's sequence restored from the host).
+                let mode = std::env::var("IGNIS_LOCATE_SHARE_MODE").unwrap_or_else(|_| "checkpoint".to_owned());
+                let next = (mode == "checkpoint").then_some(first[length]);
                 let prefix = engine
-                    .tapped_prefix(&first[..length], first[length])
+                    .tapped_prefix(&first[..length], next, mode == "snapshot")
                     .unwrap_or_else(|e| panic!("{}: the shared prefix: {e}", question.id));
                 eprintln!(
                     "  {} shared prefix of {length} tokens ({:.1} s)",

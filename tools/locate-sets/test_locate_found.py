@@ -127,7 +127,7 @@ class Routes(unittest.TestCase):
                 lines.append("")
             lines += p
         gold = lines.index("Alpha gold two.")
-        q = {"id": "p", "family": "prose", "state": "\n".join(lines), "instruction": "Which?", "targets": [gold]}
+        q = {"id": "p", "key": "p", "family": "prose", "state": "\n".join(lines), "instruction": "Which?", "targets": [gold]}
         short = [lines.index("Alpha one."), lines.index("Beta one."), lines.index("Gamma one.")]
         r = {"shortlist": short, "scores": {str(s): float(i) for i, s in enumerate(short)}}
         scores = {"p": [0.0] * len(lines)}
@@ -145,7 +145,7 @@ class Routes(unittest.TestCase):
         lines = [f"10:{i % 60:02d} INFO svc: user {i} logged in" for i in range(30)]
         lines += [f"10:{i % 60:02d} DEBUG cache: hit ratio {i}" for i in range(30)]
         lines[40] = "10:40 ERROR db: deadlock detected on table orders"
-        q = {"id": "f", "family": "logs", "state": "\n".join(lines), "instruction": "Which line reports a deadlock?",
+        q = {"id": "f", "key": "f", "family": "logs", "state": "\n".join(lines), "instruction": "Which line reports a deadlock?",
              "targets": [40]}
         oracle = Oracle()
         out = settle(lambda: LF.fold_route(q, "choice", ALPHABET, {"pick", "none"}, oracle), oracle, ["deadlock"])

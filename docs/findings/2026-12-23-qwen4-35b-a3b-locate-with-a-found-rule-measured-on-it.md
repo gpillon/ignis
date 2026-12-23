@@ -200,7 +200,49 @@ this branch, started with `--config` naming an empty file.
 
 ## Evidence
 
-(To follow the runs.)
+- **The shared prefix, checked first** (2026-12-23, trellis file, Q4P-016k's
+  12 questions, `read` and `every`): this branch's harness dumping whole
+  prompts gives #992's dump bit for bit; over a shared prefix -- kept as a
+  prompt checkpoint with or without the next token named, or as a host
+  snapshot restored, the three bit for bit the same -- each head's winning
+  segment agrees with the whole prompt's on 1,565 of 1,920 head readings and
+  the sum heads' first 16 on 2 of 12 questions, while the target's rank in
+  the sum reading is the same on 11 of 12 (1 against 2 on the twelfth).
+  Inferred: a prompt over a claimed prefix reads the prefix's keys past its
+  last 512 through the codec, where a whole prompt reads its last chunk's
+  plain; the served shortlist reads a question over the prefix its baseline
+  keeps, so the shared prefix is the served reading and every new dump here
+  uses it. The calibration's earlier features stay #992's whole prompts.
+
+- **The calibration** (2026-12-23, both files, every request on the served containers; the answers in
+  `.scratch/1019/work/<file>/answers-cal.jsonl`). The records' narrowing: **end+sum** on both files (targets in
+  the first 16 of 182 calibration records questions: trellis 175 against the end reading's 173, NVFP4 176 against
+  171). Prose's last step: **paragraph-choice** on both (gold sentences picked of 182: trellis 158, against 153
+  for `plain` and 151 for `paragraph-heads`; NVFP4 160, 158, 151). Each `found` candidate, its cut at the 27B's
+  absent rates and what it keeps (right: the pick names a target and `found` is at or above the cut), the chosen
+  one in bold; one candidate per route, kind and file goes to the verdict:
+
+  | trellis | candidate: right of present (cut; absent flagged) |
+  |---|---|
+  | shortlist/read:logs | none 162/164 (0.000982; removed 25/32, authored 28/42); **undetermined 162/164 (0.00299; removed 25/32, authored 28/42)**; picked 162/164 (8.55e-05; removed 21/32, authored 30/42); pick 162/164 (0.996; removed 25/32, authored 28/42); heads 158/164 (3.28; removed 20/32, authored 29/42) |
+  | shortlist/read:prose | **none 146/182 (0.000553; deleted 40/74, cross 15/16)**; undetermined 144/182 (0.000263; deleted 47/74, cross 15/16); picked 72/182 (0.899; deleted 65/74, cross 15/16); pick 55/182 (0.999; deleted 62/74, cross 15/16); heads 80/182 (3.18; deleted 62/74, cross 15/16) |
+  | shortlist/read:records | none 168/182 (0.000917; absent 35/38); **undetermined 172/182 (0.00303; absent 35/38)**; picked 154/182 (0.0638; absent 35/38); pick 170/182 (0.996; absent 35/38); heads 158/182 (3.08; absent 35/38) |
+  | shortlist/fold:logs | none 163/164 (0.154; removed 21/32, authored 28/42); undetermined 162/164 (0.235; removed 24/32, authored 28/42); **picked 163/164 (0.0276; removed 20/32, authored 32/42)**; pick 0/164 (1; removed 32/32, authored 42/42) |
+  | choice/fold:logs | none 164/164 (0.291; removed 21/31, authored 28/42); undetermined 163/164 (0.516; removed 20/31, authored 28/42); **picked 164/164 (0.0192; removed 20/31, authored 28/42)**; pick 0/164 (1; removed 31/31, authored 42/42) |
+  | choice/read:logs | none 551/561 (0.00203; removed 240/399, authored 101/126); **undetermined 553/561 (0.00247; removed 240/399, authored 103/126)**; picked 542/561 (4.84e-05; removed 242/399, authored 95/126); pick 529/561 (0.992; removed 240/399, authored 114/126) |
+  | choice/read:prose | **none 414/490 (0.00359; deleted 199/255, cross 33/36)**; undetermined 392/490 (0.00631; deleted 215/255, cross 33/36); picked 373/490 (0.000668; deleted 212/255, cross 33/36); pick 237/490 (0.998; deleted 219/255, cross 33/36) |
+  | choice/read:records | none 425/447 (0.00396; absent 81/90); undetermined 416/447 (0.0902; absent 81/90); picked 426/447 (0.00059; absent 82/90); **pick 427/447 (0.996; absent 81/90)** |
+
+  | nvfp4 | candidate: right of present (cut; absent flagged) |
+  |---|---|
+  | shortlist/read:logs | none 164/164 (0.00318; removed 22/32, authored 28/42); **undetermined 164/164 (0.0117; removed 23/32, authored 28/42)**; picked 162/164 (2.02e-05; removed 21/32, authored 28/42); pick 164/164 (0.995; removed 20/32, authored 34/42); heads 162/164 (3.11; removed 24/32, authored 28/42) |
+  | shortlist/read:prose | **none 157/182 (0.0708; deleted 39/74, cross 15/16)**; undetermined 149/182 (0.311; deleted 53/74, cross 15/16); picked 98/182 (0.107; deleted 58/74, cross 15/16); pick 61/182 (0.997; deleted 69/74, cross 15/16); heads 29/182 (3.68; deleted 69/74, cross 15/16) |
+  | shortlist/read:records | none 170/182 (0.0562; absent 35/38); **undetermined 171/182 (0.11; absent 35/38)**; picked 158/182 (0.00317; absent 35/38); pick 168/182 (0.996; absent 35/38); heads 153/182 (3.29; absent 35/38) |
+  | shortlist/fold:logs | none 164/164 (0.0152; removed 20/32, authored 28/42); **undetermined 164/164 (0.0154; removed 26/32, authored 28/42)**; picked 164/164 (0.000918; removed 22/32, authored 28/42); pick 0/164 (1; removed 32/32, authored 42/42) |
+  | choice/fold:logs | none 163/164 (0.0208; removed 22/30, authored 28/42); **undetermined 163/164 (0.0251; removed 22/30, authored 28/42)**; picked 163/164 (0.00081; removed 18/30, authored 28/42); pick 0/164 (1; removed 30/30, authored 42/42) |
+  | choice/read:logs | none 551/561 (0.0992; removed 240/399, authored 108/126); **undetermined 557/561 (0.203; removed 240/399, authored 108/126)**; picked 543/561 (1.08e-05; removed 240/399, authored 98/126); pick 533/561 (0.974; removed 240/399, authored 114/126) |
+  | choice/read:prose | none 414/490 (0.174; deleted 221/255, cross 33/36); **undetermined 423/490 (0.353; deleted 210/255, cross 33/36)**; picked 344/490 (0.000668; deleted 225/255, cross 33/36); pick 212/490 (0.996; deleted 218/255, cross 33/36) |
+  | choice/read:records | **none 433/447 (0.0572; absent 81/90)**; undetermined 418/447 (0.881; absent 81/90); picked 424/447 (9.61e-05; absent 81/90); pick 427/447 (0.982; absent 81/90) |
 
 ## Finding
 

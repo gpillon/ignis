@@ -29,6 +29,10 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `test_calibrate.py` | The procedure on synthetic dumps with a planted sum head and end head, and its readings and renders held to the golden cases the served port is held to (`python tools/locate-sets/test_calibrate.py`). |
 | `choice_ladder.py` | GitHub #1009: a `locate` by a labelled `choice` over every segment, on Qwen4-35B-A3B. `build` cuts every question of sets F, R3, P3 (with P3abs) and J3 into windows of 4 to 623 candidates around its target, `judge` holds each rung's answers (written by `crates/server/tests/qwen4_locate_choice_ladder_gpu.rs` on branch `prototype/997-1009-choice-unserved`, where the method lives unserved) to spec 22's floors and reads the limit (`docs/findings/2026-12-22-qwen4-35b-a3b-locate-by-labelled-choice.md`). |
 | `test_choice_ladder.py` | The windows it cuts and the limit its judge reads (`python tools/locate-sets/test_choice_ladder.py`). |
+| `found_rules.py` | GitHub #1019's registered rules, pure: `found`'s five candidates and their prefills, the cut at the 27B's absent rates, the choice of a candidate, of prose's last step and of the records' narrowing, the 27B's floors as proportions with the questions each held by, the ladder's limit and a prose window that keeps its gold paragraphs whole. |
+| `test_found_rules.py` | The rules on synthetic inputs (`python tools/locate-sets/test_found_rules.py`). |
+| `locate_found.py` | GitHub #1019's procedure: `sets` (the fresh sets and the calibration's new questions), `fold` (a log's level-1 texts for the harness), `narrowing`, `rank`, `run` (every request a route needs through a running server, resumable), `calibrate`, `verdict`. |
+| `test_locate_found.py` | The fresh logs' promises and the routes asked of a scripted server (`python tools/locate-sets/test_locate_found.py`). |
 
 The harness is `crates/server/tests/attention_head_locate_gpu.rs` (Qwen4-35B-A3B's,
 GitHub #1010: `qwen4_attention_head_locate_gpu.rs`, whose dumps `score.py` reads
@@ -326,3 +330,70 @@ before the first dump.
 | Q4P | `prosehay.py --seed 20261224 --tiers 16000 64000 128000 190000 --windows 2 --per-window 6`, excluding A-F, P, P2, P3, Q4cal, Q4fresh | #992: fresh, prose |
 | Q4J | `zd_records.py build --seed 20261225 --lengths 1000 3300 --targets 4 --absent 1` | #992: fresh, records |
 | Q4L | `long.py generate --seed 20261226 --lengths 3000 10500 --per 18` | #992: fresh, logs |
+
+## Calibrating a `locate`'s `found`, last step and limits for a new file (GitHub #1019)
+
+The procedure that chose Qwen4-35B-A3B's `found` rule, prose's last step,
+the records' narrowing and the labelled `choice`'s number of segments
+(`docs/findings/2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md`),
+written so that a new file is a run and not a study. It starts from the
+heads the procedure above chose (`choice-read.json`, the `read` capture) and
+reuses that procedure's calibration features. Every choice is made on
+calibration sets; a fresh set is read once, with what they chose; the rules
+are `found_rules.py`'s and the finding registers them before the first run.
+
+1. **Sets.** The calibration's new questions over the earlier sets' states
+   (each prose window's deleted twin and questions from another window, and
+   log questions written to have no answer), and fresh sets with seeds
+   nobody used, at least as large as the 27B's bars' own:
+
+   ```text
+   python tools/locate-sets/locate_found.py sets --which calibration short prose records logs --out <sets> \
+     --locate <the 27B's sets> --exclude <every earlier set> --q4p <the calibration's long prose sub-sets> \
+     --q4short <the calibration's short sets> --tokenizer <the 27B's tokenizer.json> --hotpot <HotpotQA cache>
+   python tools/locate-sets/locate_found.py fold --sets <every set holding logs> --out <sets>
+   ```
+
+2. **Dumps**, under the GPU lock, the prompts over one state sharing its
+   prefix (`IGNIS_LOCATE_SHARE_PREFIX=1`: a long set costs one long prefill a
+   state), then `calibrate.py extract` (the `read` capture) and the dump's
+   scores deleted:
+
+   ```text
+   make gpu-run CMD='IGNIS_LOCATE_SET=<set> IGNIS_LOCATE_OUT=<dumps> IGNIS_LOCATE_VARIANTS=s2,s2-na \
+     IGNIS_LOCATE_SHARE_PREFIX=1 IGNIS_LOCATE_MAX_CONTEXT=<tokens> IGNIS_LOCATE_ARTIFACT=<the .ignis> \
+     IGNIS_TEST_QWEN4_EXPERTS=<trellis|nvfp4> <the harness binary> --ignored --nocapture --test-threads=1'
+   python tools/locate-sets/calibrate.py extract --dump <dumps>/<set>-qwen4-hq.json --set <set> --out <set>-read.npz
+   ```
+
+3. **The records' narrowing**, on the calibration records' features
+   (`narrowing`), then **rank** every calibration set (`rank`, with
+   `--sentences` for prose's paragraph-heads step; `--level 1` for the
+   fold's level-1 texts).
+4. **Ask** every request the routes need through a release server on the
+   file (`run --config <cal.json>`, resumable, four at a time, a time budget
+   per leg; a fold's level 2 past 16 rows writes a set to dump and rank with
+   `--level 2`, then `run` again). The configuration names each route's
+   sets: `shortlist/read`, `shortlist/fold`, `choice/read` (with its rungs),
+   `choice/fold`.
+5. **Choose** (`calibrate`): prose's last step by gold sentences picked,
+   then for each route and kind the `found` candidate whose cut, at the
+   27B's absent rates, keeps the most right questions -> `chosen.json`.
+   Record it in the finding before the fresh run.
+6. **Judge** the fresh sets with `chosen.json` alone (`run`, then
+   `verdict`): every floor with the questions it held by, the fallback with
+   no `found` where the shortlist missed, the labelled `choice` alone
+   climbing from 4 segments kind by kind until a rung misses.
+7. **Record** per kind and file what passed: the arm, its `found` candidate
+   and cut, the last step, the narrowing, the served length or number of
+   segments, in the finding; an uncensored file is read last with its
+   standard file's choices on the same fresh sets, for what its standard
+   file passed.
+
+| Set | Command | Role |
+|---|---|---|
+| Q4Px, Q4auth | `locate_found.py sets --which calibration` (seeds 20261231, 20261232) | #1019: calibration's new questions |
+| Q5short | `generate.py --seed 20261227`, excluding A-D, F, Q4cal, Q4fresh | #1019: fresh, short |
+| Q5P | `locate_found.py sets --which prose` (seed 20261228) | #1019: fresh, prose |
+| Q5J | `zd_records.py build --seed 20261229 --lengths 1000 3300 --targets 8 --absent 2` | #1019: fresh, records |
+| Q5L | `locate_found.py sets --which logs` (seed 20261230) | #1019: fresh, logs |
