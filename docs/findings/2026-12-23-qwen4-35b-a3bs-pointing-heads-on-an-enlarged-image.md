@@ -11,7 +11,7 @@
   [Qwen4-35B-A3B's pointing heads by image size](2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md),
   [ADR 0117](../adr/0117-a-files-heads-answer-a-point-from-the-image-size-they-were-measured-to-pass-at.md)
 - Superseded by: none
-- Summary: Registered before its run: whether Qwen4-35B-A3B's heads, asked a point on a 1,024 to 2,048 px scene enlarged to the file's head size, hold #1018's floors and beat the chain on the native scene, and at what time.
+- Summary: RTX 5090, 240 + 240 fresh scenes a size: enlarged to the head size, Qwen4-35B-A3B's heads hold #1018's floors and beat the chain from 1,536 px (trellis; 1,024 px misses by one) and 1,024 px (NVFP4), at 1.4-4x its time.
 
 ## Question
 
@@ -150,20 +150,172 @@ the image's edges, from the misses the run already has.
 
 ## Evidence
 
-Pending the run.
+The runs, 2026-12-23, on the RTX 5090, from the branch `1023-enlarge-study`
+after the pre-registration's commit (fc4a4c2a7), the harness as committed
+there, built once (`cargo test -p ignis-server --features
+cuda,measurement --test qwen4_enlarged_point_gpu --no-run`): three legs
+under the GPU lock, the card held by each leg alone (the trellis file's
+2,048 px; its 1,536 and 1,024 px; the NVFP4 file's 1,536 and 1,024 px), each
+size read once, largest first. The host's CPU was shared with other work.
+The answers, one row a scene with both points, the mapped one and each
+request's time, are `.scratch/1023/out/1023-<set>.json` in the worktree,
+each size's summary `1023-<file>-<side>.json`, the legs' logs
+`.scratch/1023/leg1.log` to `leg3.log`, and the misses' reading
+`.scratch/1023/analyse.py`.
+
+Before the run, the harness's tests that are not ignored passed (8): the
+floors, the rule's pass, miss and clear-miss cases, the mapping, the edge
+rule, the median, and the enlargement against the processor at the five
+native and head sizes, which a filter with a = -0.75 fails.
+
+### The verdicts
+
+Points inside the target, of 240 a set: the enlarged heads / the chain on
+the native image, with the floor; the margin over the floor and over the
+chain; the verdict by the rule.
+
+| file | native side, enlarged to | buttons: heads / chain (floor) | rectangles: heads / chain (floor) | held by: floor / chain | verdict |
+|---|---|---|---|---|---|
+| trellis | 2,048 px, 2,560 px | 236 / 215 (230) | 240 / 235 (216) | buttons +6 / +21, rectangles +24 / +5 | PASS |
+| trellis | 1,536 px, 2,560 px | 232 / 212 (230) | 239 / 239 (216) | +2 / +20, +23 / +0 | PASS |
+| trellis | 1,024 px, 2,560 px | **229** / 213 (230) | 240 / 237 (216) | -1 / +16, +24 / +3 | MISS (floors) |
+| NVFP4 | 1,536 px, 2,048 px | 231 / 208 (230) | 239 / 235 (216) | +1 / +23, +23 / +4 | PASS |
+| NVFP4 | 1,024 px, 2,048 px | 234 / 223 (230) | 240 / 236 (216) | +4 / +11, +24 / +4 | PASS |
+
+No size was a clear miss, so every registered size was read. The trellis
+file's 1,024 px misses its buttons' floor by one scene, beating the chain
+there by 16 buttons and 3 rectangles.
+
+### Times
+
+The median over each size's 480 questions, in milliseconds: the request
+through the route in process (body parse and base64, PNG decode, processor,
+vision encode, prefill, and the heads' readout or the chain's digits), and
+the enlargement in the client (the native PNG's decode and the resize).
+
+| file | native side | enlarged heads: request | enlargement | chain on the native image: request | heads over chain |
+|---|---|---|---|---|---|
+| trellis | 2,048 px | 1,080 | 171 | 734 | 1.5 times (1.7 with the enlargement) |
+| trellis | 1,536 px | 1,070 | 146 | 432 | 2.5 times (2.8) |
+| trellis | 1,024 px | 1,073 | 125 | 270 | 4.0 times (4.4) |
+| NVFP4 | 1,536 px | 553 | 109 | 397 | 1.4 times (1.7) |
+| NVFP4 | 1,024 px | 549 | 86 | 249 | 2.2 times (2.5) |
+
+The enlarged heads' request costs what the head size costs, whatever the
+native size: its prompt is the head size's (6,533 tokens at 2,560 px and
+4,229 at 2,048 px, #1018), where the chain's is the native image's (4,229
+tokens at 2,048 px, 2,437 at 1,536 px, and 1,024 image cells with the same
+text at 1,024 px).
+
+### Where the enlarged heads miss
+
+Reported, not floored, from the rows above. A near miss lands 3 px or less
+from the target, in the native image's pixels:
+
+| file, native side | buttons missed | near misses, each just under a thin button's lower edge | others: another object |
+|---|---|---|---|
+| trellis, 2,048 px | 4 | 0 | 4 |
+| trellis, 1,536 px | 8 | 2 | 6 |
+| trellis, 1,024 px | 11 | 4 | 7 |
+| NVFP4, 1,536 px | 9 | 5 | 4 |
+| NVFP4, 1,024 px | 6 | 6 | 0 |
+
+The rectangles: none missed but one at 1,536 px on each file. The near
+misses are on the smallest buttons (short side at most about 3% of the
+side, 18 to 32 px at 1,024 px), the point 0 to 3 px under the button's lower
+edge; on the NVFP4 file at 1,024 px every miss is one. Of the 11 misses on
+the trellis file at 1,024 px, 5 are on the quarter of the buttons with the
+shortest side. The image's edges are not where the heads miss: of the 118
+buttons within 2% of the side from an edge, over the five button sets, they
+missed 4 (3.4%, against 3.2% of all 1,200), where the chain missed 48 of
+them (against 11% of all). The chain missed 17 to 32 buttons a set; the
+heads and the chain missed the same button 0 to 3 times a set.
 
 ## Finding
 
-Pending the run.
+Observed, against the bars written before the run:
+
+- **Enlarged to the head size, the heads pass on the trellis file at
+  2,048 and 1,536 px, and on the NVFP4 file at 1,536 and 1,024 px.** At
+  each they meet both floors and beat the chain on the same scenes at their
+  own size, by 11 to 23 buttons and 0 to 5 rectangles.
+- **On the trellis file at 1,024 px they miss**, on the buttons' floor by
+  one scene (229 of 240 against 230), still over the chain (213) by 16. Not a
+  clear miss.
+- **A question by the enlarged heads costs the head size's time**: about
+  1.07 s on the trellis file and 0.55 s on the NVFP4 file whatever the
+  native size, against the chain's 0.25 to 0.73 s on the native image, 1.4
+  to 4 times as long, and 0.09 to 0.17 s more for the enlargement in this
+  client.
+- **The enlarged heads' misses, as the native size falls, are more and
+  more near misses under thin buttons**: 0, 2 and 4 on the trellis file
+  from 2,048 to 1,024 px, 5 and 6 on the NVFP4 file, each 3 px or less under
+  the lower edge of one of the smallest buttons; the rest land on another
+  object. The image's edges are not where they miss (4 of the 118 buttons
+  near an edge), where the chain misses 41% of those.
+
+Inferred, not measured:
+
+- The makers draw a scene at fractions of its side, so an enlarged small
+  scene puts its button over as many image cells as a scene made at the head
+  size; what enlarging loses is sharpness, and it shows on the thinnest
+  buttons, where a point read a little low falls out of a button a few
+  native pixels tall. On the NVFP4 file at 1,536 px the heads on the native
+  image missed in #1018 (217 of 240) and the enlarged heads pass here (231 of
+  240), on other scenes of the same makers.
+- The trellis file's 1,024 px miss is one button, within what another seed's
+  scenes move on a set of 240 (#1018's own limits); the trellis file's
+  buttons cleared their floor by 2 at 1,536 px too.
 
 ## Implications
 
-Pending the run.
+- **Serving it is the owner's decision**, accuracy against time: enlarged,
+  the heads beat the chain on every set read and hold the floors from
+  1,536 px on the trellis file and 1,024 px on the NVFP4 file, at 1.4 to 4
+  times the chain's time a question, and a prompt of the head size's tokens
+  in the context and the KV cache instead of the native image's. Nothing a
+  caller sees changed: below the head size the chain answers a `point`, and
+  `"method": "head"` there is refused (`image_outside_head_size`).
+- **What serving would need**: the processor enlarging a `point`'s image
+  below the head size to the head size for the heads' prefill alone (its
+  `smart_resize` upscale to a lower pixel bound already uses this filter),
+  the point and extent mapped back by the scale; the smallest native size
+  served that way, per file, as a configuration field whose default is the
+  smallest size that passed here; a question asked of the chain beside the
+  heads in one request prefilled twice, the two prompts holding different
+  images; and a route test on fresh seeds before it is served.
+
+What a miss left that is worth another look:
+
+- **The near misses under thin buttons**: the head point, the centre of the
+  head set's extent, lands a few native pixels low on the smallest buttons
+  once enlarged. #1018 saw that extent run small on buttons; its refit of the
+  extent on this model's calibration scenes, registered and judged on fresh
+  seeds, may recover these and the trellis file's 1,024 px with them.
 
 ## Limits and unknowns
 
-Pending the run.
+- Synthetic square scenes from makers that scale every part with the side;
+  a real screenshot made at 1,024 px draws its text and controls at fixed
+  pixel sizes, so enlarged it is not a 2,560 px screenshot made smaller. No
+  real screenshot is floored.
+- One seed per set, sets of 240: a pass or a miss by one or two scenes
+  (trellis 1,536 and 1,024 px, NVFP4 1,536 px) is within what another seed
+  could move.
+- One enlargement, the processor's bicubic, to the head size and no
+  further; enlarging past the head size, another filter, and native sizes
+  between those read are not measured. Square images only.
+- Times in process, through the route with no HTTP, in the test profile
+  (opt-level 2), the card held by the leg alone and the host's CPU shared
+  with other work; the enlargement's time is this client's, with a PNG
+  decode a served enlargement would also do and no PNG encode.
+- The chain was asked under `"undetermined": "off"`, #1018's prompt; the
+  served default, `hidden`, offers one more option at its first step.
 
 ## Follow-ups
 
-Pending the run.
+- The owner decides whether, and from which native size, a `point` below
+  the head size is enlarged for the heads; if so, a ticket serves it behind
+  the configuration field above, with its route test on fresh seeds.
+- The head set's extent refit (#1018's follow-up), which may close the near
+  misses under thin buttons.
