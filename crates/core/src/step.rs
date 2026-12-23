@@ -1575,7 +1575,9 @@ pub fn prefill_flash_next(
         span,
         out_span_logits,
         out_logits,
+        None,
     )
+    .map(|(drawn, _)| drawn)
 }
 
 /// GitHub #837: [`prefill_flash_next`], the span's n-gram rows written by
@@ -1636,6 +1638,65 @@ pub fn prefill_flash_next_deferred(
         span,
         out_span_logits,
         out_logits,
+        None,
+    )
+    .map(|(drawn, _)| drawn);
+    rows_first(&mut state, drawn)
+}
+
+/// GitHub #1020 (ADR 0038, ADR 0041): [`prefill_flash_next_deferred`] with an
+/// attention readout, on Qwen4-35B-A3B's program -- the prompt's last span of a
+/// head `point` or a `locate`, which a readout's question is: read at the
+/// span's last position, from the scores its attention computed, in the shape
+/// the 27B's readout has ([`prefill_program_attention`],
+/// [`prefill_program_multimodal`]). Past 2,051 visible keys a key the row's
+/// indexer did not list carries no mass: `-inf` in the pointing head's row and
+/// a set's rows, never a set's peak, `-inf` as a neighbour (`NaN` off the
+/// grid). Returns the span's draw and whether the leaf read the readout:
+/// `false` leaves its slots unwritten and the prefill standing, and the
+/// question fails above. A readout the program can never make (Flash-Next's
+/// program, a head it does not have, a set without its buffers) is refused
+/// before any device work.
+///
+/// `drafter_floor`, `next_prompt_token` and `keeps_draw` are
+/// [`prefill_flash_next_deferred`]'s: a readout is the prompt's last span's,
+/// so the program refuses one with a next token.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_flash_next_attention(
+    model: &Model,
+    pool: &SeqPool,
+    sequence: &mut Seq<'_>,
+    token_ids: &[i32],
+    start_position: u64,
+    drafter_floor: u64,
+    next_prompt_token: Option<TokenId>,
+    keeps_draw: bool,
+    draw: LaneDraw<'_>,
+    fill: &mut (dyn FnMut(&mut [u8]) -> Result<(), String> + Send),
+    span: Option<MultimodalPrefill<'_>>,
+    out_logits: Option<&mut [f32]>,
+    attention: AttentionReadout<'_>,
+) -> Result<(SpanDraw, bool), String> {
+    let mut state = crate::step_abi::RowsFill::new(fill);
+    let source = state.source();
+    let drawn = prefill_span_call(
+        model,
+        pool,
+        sequence,
+        token_ids,
+        start_position,
+        next_prompt_token,
+        keeps_draw,
+        // A readout's question is never held to a grammar.
+        false,
+        0,
+        drafter_floor,
+        draw,
+        SpanRows::Deferred(&source),
+        span,
+        None,
+        out_logits,
+        Some(attention),
     );
     rows_first(&mut state, drawn)
 }
@@ -1665,7 +1726,8 @@ fn prefill_span_call(
     span: Option<MultimodalPrefill<'_>>,
     out_span_logits: Option<&mut [u16]>,
     out_logits: Option<&mut [f32]>,
-) -> Result<SpanDraw, String> {
+    attention: Option<AttentionReadout<'_>>,
+) -> Result<(SpanDraw, bool), String> {
     // Exact lengths: the leaf reads and writes these buffers by the span's
     // own count, never by the slices' (no over-read or over-write in C).
     let vocab = model.vocab();
@@ -1711,6 +1773,13 @@ fn prefill_span_call(
     if let Some(span) = span {
         arm_multimodal("prefill_flash_next", &mut options, span, token_ids.len())?;
     }
+    // GitHub #1020: the attention readout, armed as on the 27B's program.
+    let mut read = 0i32;
+    let mut slots = SetSlots::of(attention.as_ref().map(|readout| readout.query));
+    let attention_set = match attention {
+        Some(readout) => Some(arm_attention("prefill_flash_next", &mut options, readout, &mut slots, &mut read)?),
+        None => None,
+    };
     let mut share = f32::NAN;
     let (params, measures) = draw.to_prefill_ffi("prefill_flash_next", &mut share)?;
     let logits = match out_logits {
@@ -1747,11 +1816,13 @@ fn prefill_span_call(
     if rc != 0 {
         return Err(last_error());
     }
-    Ok(SpanDraw {
+    hand_back_argmax(attention_set, &slots);
+    let drawn = SpanDraw {
         probability,
         measured: crate::step_abi::measured_share(measures, share),
         redirected: redirected == 1,
-    })
+    };
+    Ok((drawn, read == 1))
 }
 
 /// GitHub #302: one Flash-Next decode round, each lane drawn under its own
@@ -3239,6 +3310,109 @@ fn arm_multimodal(
     Ok(())
 }
 
+/// GitHub #263: a readout's head set as the ABI's i32s -- its heads' layers
+/// and query heads, its excluded keys, and the argmax slots the leaf writes --
+/// built only for a readout that names one; every other prefill passes empty
+/// vectors, which allocate nothing.
+#[derive(Default)]
+struct SetSlots {
+    ordinals: Vec<i32>,
+    heads: Vec<i32>,
+    excluded: Vec<i32>,
+    argmax: Vec<i32>,
+}
+
+impl SetSlots {
+    fn of(query: Option<&crate::pointing::AttentionQuery>) -> Self {
+        let Some(set) = query.and_then(|query| query.set.as_ref()) else {
+            return Self::default();
+        };
+        Self {
+            ordinals: set.heads.iter().map(|h| h.gqa_ordinal as i32).collect(),
+            heads: set.heads.iter().map(|h| h.query_head as i32).collect(),
+            excluded: set.excluded().iter().map(|&key| key as i32).collect(),
+            argmax: vec![-1; set.heads.len()],
+        }
+    }
+}
+
+/// `readout` armed in `options` (GitHub #260, #263, #264, #275), on either
+/// program (GitHub #1020): its layer, head and span, its score slots and
+/// `read`, and its head set from `slots`, with the peaks and the neighbours of
+/// an image's set or the rows of a set read in rows. `slots` and `read` must
+/// outlive the prefill call the options go to. Returns where the set's argmax
+/// goes, for [`hand_back_argmax`] after that call.
+fn arm_attention<'r>(
+    what: &str,
+    options: &mut ffi::IgnisPrefillOptions,
+    readout: AttentionReadout<'r>,
+    slots: &mut SetSlots,
+    read: &mut i32,
+) -> Result<&'r mut [u32], String> {
+    use crate::pointing::SetRead;
+    if readout.scores.len() != readout.query.key_count as usize {
+        return Err(format!(
+            "{what}: {} score slots for an attention readout of {} keys",
+            readout.scores.len(),
+            readout.query.key_count
+        ));
+    }
+    options.attention_gqa_ordinal = readout.query.head.gqa_ordinal as i32;
+    options.attention_query_head = readout.query.head.query_head as i32;
+    options.attention_key_begin = i64::from(readout.query.key_begin);
+    options.attention_key_count = i64::from(readout.query.key_count);
+    options.out_attention_scores = readout.scores.as_mut_ptr();
+    options.out_attention_read = read;
+    let named = readout.query.set.as_ref().map_or(0, |set| set.heads.len());
+    let (neighbours, rows) = match readout.query.set.as_ref().map(|set| &set.read) {
+        Some(SetRead::Rows) => (0, named * readout.query.key_count as usize),
+        _ => (4 * named, 0),
+    };
+    if readout.set_argmax.len() != named
+        || readout.set_peak.len() != named
+        || readout.set_neighbours.len() != neighbours
+        || readout.set_rows.len() != rows
+    {
+        return Err(format!(
+            "{what}: {} argmax, {} peak, {} neighbour and {} row slots for a head set of {named} heads, which \
+             needs {named}, {named}, {neighbours} and {rows}",
+            readout.set_argmax.len(),
+            readout.set_peak.len(),
+            readout.set_neighbours.len(),
+            readout.set_rows.len()
+        ));
+    }
+    if let Some(set) = &readout.query.set {
+        options.attention_set_count = set.heads.len() as u32;
+        options.attention_set_gqa_ordinals = slots.ordinals.as_ptr();
+        options.attention_set_query_heads = slots.heads.as_ptr();
+        options.attention_excluded_count = slots.excluded.len() as u32;
+        options.attention_excluded = if slots.excluded.is_empty() { std::ptr::null() } else { slots.excluded.as_ptr() };
+        options.out_attention_set_argmax = slots.argmax.as_mut_ptr();
+        options.out_attention_set_peak = readout.set_peak.as_mut_ptr();
+        match &set.read {
+            SetRead::Peaks { grid_cols, .. } => {
+                options.attention_grid_cols = *grid_cols;
+                options.out_attention_set_neighbours = readout.set_neighbours.as_mut_ptr();
+            }
+            // GitHub #275: a text span is no grid — no columns, no
+            // neighbours — and every head's row comes back instead.
+            SetRead::Rows => options.out_attention_set_rows = readout.set_rows.as_mut_ptr(),
+        }
+    }
+    Ok(readout.set_argmax)
+}
+
+/// The set's argmax the leaf wrote into `slots`, into the readout's own
+/// slots ([`arm_attention`]); nothing for a prefill without a readout.
+fn hand_back_argmax(argmax: Option<&mut [u32]>, slots: &SetSlots) {
+    if let Some(argmax) = argmax {
+        for (slot, &key) in argmax.iter_mut().zip(&slots.argmax) {
+            *slot = key as u32;
+        }
+    }
+}
+
 /// The one prefill both readout entry points share: a text span (`span`
 /// `None`) or a multimodal one, with the attention readout armed from
 /// `attention` when it names one.
@@ -3259,7 +3433,6 @@ fn prefill_program_reading(
     out_logits: Option<&mut [f32]>,
     attention: Option<AttentionReadout<'_>>,
 ) -> Result<(SpanDraw, bool), String> {
-    use crate::pointing::SetRead;
     let mut share = f32::NAN;
     let (params, measures) = draw.to_prefill_ffi(what, &mut share)?;
     let mut probability = 0f32;
@@ -3277,68 +3450,11 @@ fn prefill_program_reading(
     if let Some(span) = span {
         arm_multimodal(what, &mut options, span, token_ids.len())?;
     }
-    // GitHub #263: the head set's inputs and results, as the ABI's i32s.
-    // Built only for a readout that names one; everything else passes
-    // empty vectors, which allocate nothing.
-    let set = attention.as_ref().map(|readout| readout.query).and_then(|query| query.set.as_ref());
-    let set_ordinals: Vec<i32> = set.map_or_else(Vec::new, |set| set.heads.iter().map(|h| h.gqa_ordinal as i32).collect());
-    let set_heads: Vec<i32> = set.map_or_else(Vec::new, |set| set.heads.iter().map(|h| h.query_head as i32).collect());
-    let excluded: Vec<i32> = set.map_or_else(Vec::new, |set| set.excluded().iter().map(|&key| key as i32).collect());
-    let mut set_out = vec![-1i32; set_ordinals.len()];
-    let mut attention_set: Option<&mut [u32]> = None;
-    if let Some(readout) = attention {
-        if readout.scores.len() != readout.query.key_count as usize {
-            return Err(format!(
-                "{what}: {} score slots for an attention readout of {} keys",
-                readout.scores.len(),
-                readout.query.key_count
-            ));
-        }
-        options.attention_gqa_ordinal = readout.query.head.gqa_ordinal as i32;
-        options.attention_query_head = readout.query.head.query_head as i32;
-        options.attention_key_begin = i64::from(readout.query.key_begin);
-        options.attention_key_count = i64::from(readout.query.key_count);
-        options.out_attention_scores = readout.scores.as_mut_ptr();
-        options.out_attention_read = &mut read;
-        let named = readout.query.set.as_ref().map_or(0, |set| set.heads.len());
-        let (neighbours, rows) = match readout.query.set.as_ref().map(|set| &set.read) {
-            Some(SetRead::Rows) => (0, named * readout.query.key_count as usize),
-            _ => (4 * named, 0),
-        };
-        if readout.set_argmax.len() != named
-            || readout.set_peak.len() != named
-            || readout.set_neighbours.len() != neighbours
-            || readout.set_rows.len() != rows
-        {
-            return Err(format!(
-                "{what}: {} argmax, {} peak, {} neighbour and {} row slots for a head set of {named} heads, which \
-                 needs {named}, {named}, {neighbours} and {rows}",
-                readout.set_argmax.len(),
-                readout.set_peak.len(),
-                readout.set_neighbours.len(),
-                readout.set_rows.len()
-            ));
-        }
-        if let Some(set) = &readout.query.set {
-            options.attention_set_count = set.heads.len() as u32;
-            options.attention_set_gqa_ordinals = set_ordinals.as_ptr();
-            options.attention_set_query_heads = set_heads.as_ptr();
-            options.attention_excluded_count = excluded.len() as u32;
-            options.attention_excluded = if excluded.is_empty() { std::ptr::null() } else { excluded.as_ptr() };
-            options.out_attention_set_argmax = set_out.as_mut_ptr();
-            options.out_attention_set_peak = readout.set_peak.as_mut_ptr();
-            match &set.read {
-                SetRead::Peaks { grid_cols, .. } => {
-                    options.attention_grid_cols = *grid_cols;
-                    options.out_attention_set_neighbours = readout.set_neighbours.as_mut_ptr();
-                }
-                // GitHub #275: a text span is no grid — no columns, no
-                // neighbours — and every head's row comes back instead.
-                SetRead::Rows => options.out_attention_set_rows = readout.set_rows.as_mut_ptr(),
-            }
-        }
-        attention_set = Some(readout.set_argmax);
-    }
+    let mut slots = SetSlots::of(attention.as_ref().map(|readout| readout.query));
+    let attention_set = match attention {
+        Some(readout) => Some(arm_attention(what, &mut options, readout, &mut slots, &mut read)?),
+        None => None,
+    };
     let logits_ptr = match out_logits {
         Some(buf) => buf.as_mut_ptr(),
         None => std::ptr::null_mut(),
@@ -3359,11 +3475,7 @@ fn prefill_program_reading(
     if rc != 0 {
         return Err(last_error());
     }
-    if let Some(readout) = attention_set {
-        for (slot, &key) in readout.iter_mut().zip(&set_out) {
-            *slot = key as u32;
-        }
-    }
+    hand_back_argmax(attention_set, &slots);
     let drawn = SpanDraw {
         probability,
         measured: crate::step_abi::measured_share(measures, share),

@@ -18,6 +18,7 @@
 
 #include "../pdl_launch.cuh"
 
+#include "attention_readout.h"
 #include "attention_tap.h"
 #include "fusion.h"
 #include "heads.h"
@@ -535,6 +536,15 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
         attention_tap::record(g, attn_ordinal, batch, q, k, &source, as_decode ? &prompt_rows : nullptr, selection,
                               stream) != 0) {
       return fail(std::string("the attention-score tap: ") + attention_tap::last_error());
+    }
+    // GitHub #1020: the span's attention readout (attention_readout.h), on the chunk that holds its last
+    // position; every other call carries none.
+    if (batch.readout != nullptr) {
+      if (const std::string why = readout::record(*batch.readout, g, attn_ordinal, batch, q, &source,
+                                                  as_decode ? &prompt_rows : nullptr, selection, scratch, stream);
+          !why.empty()) {
+        return fail(why);
+      }
     }
     // GitHub #960: where the o projection takes FP8 activations (not INT8 ones), the gate writes
     // their codes and scales, in the scratch the projection would have quantized them into, and not

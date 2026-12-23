@@ -46,6 +46,17 @@ the `.json` (`score.py` and `engine_score.py` read it), one dump per
 reading. All three are profile-`exempt`: run them by hand under the lock,
 `make gpu-run CMD='cargo test -p <crate> --features cuda,attn-tap --test <file> -- --ignored --nocapture'`.
 
+The served readout of this program (GitHub #1020, ADR 0038) is held to that
+tap by `crates/runtime/tests/qwen4_attention_readout_gpu.rs` (`cuda`,
+`attn-tap`, profile-`exempt` too), through `RuntimeCompute` over
+`FlashNextLeaf`: under BF16 and hq-e8-2b, on a text and an image below and
+past 2,051 keys, the pointing head's scores and a set's rows are the tap's
+`read` reading bit for bit, a set's peaks and neighbours its argmax, and the
+logits the same bits as a prefill with no readout; under hq-e8-2b it also
+fails a span past the query while the prefill stands, refuses a head the
+model does not have, and prints the readout's cost. Its doc comment has the
+build and the run under the lock.
+
 The `locate` calibration of this model (GitHub #992) dumps the copy scaffold
 and its twin alone (`IGNIS_LOCATE_VARIANTS=s2,s2-na`, parsed by
 `support/locate.rs::variants_named`, held by `server_cpu`'s

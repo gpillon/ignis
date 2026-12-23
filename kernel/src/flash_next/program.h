@@ -344,6 +344,9 @@ struct FlashNextModel {
   };
   LateRows late_rows;
   std::unique_ptr<ninfer::PinnedHostBuffer> late_rows_pinned;
+  // GitHub #1020: the page-locked block an attention readout's layers copy their scores to
+  // (attention_readout.h), made at the first prefill that names one and kept; none before.
+  std::unique_ptr<ninfer::PinnedHostBuffer> readout_staging;
   // GitHub #951: the host block a span of one chunk's fill writes, made with the page-locked one.
   std::unique_ptr<uint8_t[]> late_rows_host;
   LateRowsGate late_gate;

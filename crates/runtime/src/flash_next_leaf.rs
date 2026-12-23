@@ -29,7 +29,9 @@
 //! item encodes into the load's embedding pool in the prefill scratch, as
 //! the 27B's does in its own scratch.
 //!
-//! What it does not serve (spec flash-next/04): attention readouts.
+//! The attention readout (GitHub #1020, ADR 0038, ADR 0041) is read on
+//! Qwen4-35B-A3B's loads, as the 27B's leaf reads it; Flash-Next's program
+//! refuses one (spec flash-next/04, GitHub #561).
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,7 +54,7 @@ use ignis_core::step;
 use ignis_core::types::{DecodeParams, SpecCounters, TokenId};
 use ignis_core::{ArtifactHash, BlobIdentity};
 
-use crate::cuda_leaf::{close_id, encode_into_pool, redirect_stop_ids, step_redirect};
+use crate::cuda_leaf::{close_id, encode_into_pool, redirect_stop_ids, step_readout, step_redirect};
 use crate::{
     AttentionRead, DecodeLane, DrawRedirect, LaneRun, MultimodalSpan, ReservedBytes, RuntimeStats, SpanDrawn,
     StepLeaf, TransferWindow,
@@ -412,7 +414,7 @@ impl FlashNextLeaf {
         tokens: &[TokenId],
     ) -> Result<(), String> {
         let start = sequence.seq.stats().position as u32;
-        self.run_prefill_span(model, sequence, tokens, start, 0, None, false, false, DecodeParams::default(), &[], None, None, None)
+        self.run_prefill_span(model, sequence, tokens, start, 0, None, false, false, DecodeParams::default(), &[], None, None, None, None)
             .map(|_| ())
             .map_err(|(_, e)| e)
     }
@@ -773,6 +775,7 @@ impl FlashNextLeaf {
         redirect: Option<&mut DrawRedirect<'_>>,
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
+        attention: Option<&mut AttentionRead>,
     ) -> Result<SpanDrawn, i32> {
         self.hand_back(model)?;
         self.run_prefill_span(
@@ -789,6 +792,7 @@ impl FlashNextLeaf {
             redirect,
             span,
             out_logits,
+            attention,
         )
         .map_err(|(context, e)| leaf_error(context, e))
     }
@@ -811,6 +815,7 @@ impl FlashNextLeaf {
         mut redirect: Option<&mut DrawRedirect<'_>>,
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
+        attention: Option<&mut AttentionRead>,
     ) -> Result<SpanDrawn, (&'static str, String)> {
         let mut context = sequence.context.clone();
         // GitHub #951: the next span the scheduler named for this prefill, taken.
@@ -829,37 +834,64 @@ impl FlashNextLeaf {
             chain_timing::lap(Part::NgramMemory);
             Ok(())
         };
-        let drawn = step::prefill_flash_next_deferred(
-            &model.model,
-            &model.pool,
-            &mut sequence.seq,
-            &ids,
-            u64::from(start_position),
-            // GitHub #519, #520: an intermediate span draws nothing unless an
-            // image retains it; an MTP load's entry at its last position takes
-            // the next prompt token.
-            next_prompt_token,
-            keeps_draw,
-            // GitHub #1006: a held request's last span keeps its draw's scores for a repair.
-            keeps_scores,
-            next_span,
-            // GitHub #974: a chunk below the floor keeps nothing for a DFlash2
-            // drafter, so the program may run it as a graph.
-            u64::from(drafter_floor),
-            step::LaneDraw {
-                sampling: sampling_params(params),
-                permitted: &permitted,
-                redirect: step_redirect(redirect.as_deref(), &stop_ids),
-                permitted_temperature: params.permitted_temperature,
-                // GitHub #1001: the "no value" its first step measures.
-                measured: params.measured.map(|token| token as i32),
-            },
-            &mut fill,
-            span,
-            None,
-            out_logits,
-        )
-        .map_err(|e| ("prefill", e))?;
+        let draw = step::LaneDraw {
+            sampling: sampling_params(params),
+            permitted: &permitted,
+            redirect: step_redirect(redirect.as_deref(), &stop_ids),
+            permitted_temperature: params.permitted_temperature,
+            // GitHub #1001: the "no value" its first step measures.
+            measured: params.measured.map(|token| token as i32),
+        };
+        let drawn = match attention {
+            // GitHub #1020 (ADR 0038, ADR 0041): a head `point`'s or a
+            // `locate`'s last span reads its attention as the 27B's leaf does,
+            // from the scores the program's attention computed.
+            Some(attention) => {
+                let (readout, read) = step_readout(attention);
+                let (drawn, was_read) = step::prefill_flash_next_attention(
+                    &model.model,
+                    &model.pool,
+                    &mut sequence.seq,
+                    &ids,
+                    u64::from(start_position),
+                    u64::from(drafter_floor),
+                    next_prompt_token,
+                    keeps_draw,
+                    draw,
+                    &mut fill,
+                    span,
+                    out_logits,
+                    readout,
+                )
+                .map_err(|e| ("prefill", e))?;
+                *read = was_read;
+                drawn
+            }
+            None => step::prefill_flash_next_deferred(
+                &model.model,
+                &model.pool,
+                &mut sequence.seq,
+                &ids,
+                u64::from(start_position),
+                // GitHub #519, #520: an intermediate span draws nothing unless an
+                // image retains it; an MTP load's entry at its last position takes
+                // the next prompt token.
+                next_prompt_token,
+                keeps_draw,
+                // GitHub #1006: a held request's last span keeps its draw's scores for a repair.
+                keeps_scores,
+                next_span,
+                // GitHub #974: a chunk below the floor keeps nothing for a DFlash2
+                // drafter, so the program may run it as a graph.
+                u64::from(drafter_floor),
+                draw,
+                &mut fill,
+                span,
+                None,
+                out_logits,
+            )
+            .map_err(|e| ("prefill", e))?,
+        };
         Self::ran_on_the_gpu(model);
         self.note_prefill_graphs(model);
         sequence.context = context;
@@ -1237,9 +1269,6 @@ impl StepLeaf for FlashNextLeaf {
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
     ) -> Result<SpanDrawn, i32> {
-        if attention.is_some() {
-            return Err(leaf_error("prefill", "Qwen3.8-Flash-Next serves no attention readouts".to_string()));
-        }
         self.prefill_span(
             model,
             sequence,
@@ -1254,13 +1283,15 @@ impl StepLeaf for FlashNextLeaf {
             redirect,
             None,
             out_logits,
+            attention,
         )
     }
 
     /// GitHub #557: a span of a multimodal prompt, on a load with vision --
     /// its three-axis positions, its rope delta and the media columns over
     /// its placeholders (the n-gram rows hash the placeholders' ids, as the
-    /// checkpoint's own does). The readouts stay the 27B's.
+    /// checkpoint's own does). GitHub #1020: an image's attention readout, on
+    /// Qwen4-35B-A3B's loads.
     fn prefill_multimodal(
         &self,
         model: &Self::Model,
@@ -1278,9 +1309,6 @@ impl StepLeaf for FlashNextLeaf {
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
     ) -> Result<SpanDrawn, i32> {
-        if attention.is_some() {
-            return Err(leaf_error("prefill", "Qwen3.8-Flash-Next serves no attention readouts".to_string()));
-        }
         // Flash-Next's head builds its entry from the span's own next token
         // (GitHub #520), so it reads no axes before the span.
         let span = step::MultimodalPrefill {
@@ -1307,6 +1335,7 @@ impl StepLeaf for FlashNextLeaf {
             redirect,
             Some(span),
             out_logits,
+            attention,
         )
     }
 
