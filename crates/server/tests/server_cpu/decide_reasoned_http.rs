@@ -585,18 +585,14 @@ async fn where_the_heads_are_not_admitted_after_a_reasoning_a_point_takes_the_ch
 #[tokio::test]
 async fn on_qwen4_a_reasoned_point_is_the_chains_and_the_heads_asked_by_name_are_refused() {
     let trellis = "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508";
-    let mut bytes = [0u8; 32];
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&trellis[2 * i..2 * i + 2], 16).expect("a hex byte");
-    }
     let qwen4 = || {
         Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity {
-            artifact: ignis_core::ArtifactHash::from_bytes(bytes),
+            artifact: ignis_core::ArtifactHash::from_hex(trellis).expect("a content hash"),
             ..ignis_core::BlobIdentity::UNSET
         }))
     };
     let on_qwen4 = |compute: Arc<MockCompute>| {
-        let server = seeing(compute).with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b).with_head_cells(Some(100), None);
+        let server = seeing(compute).with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b).with_head_cells(Some(100), None).expect("under the largest size");
         let calibration = server.active().calibration.expect("the trellis file's");
         assert!(!calibration.point_after_reasoning && !calibration.box_after_reasoning);
         server

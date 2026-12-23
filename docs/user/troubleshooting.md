@@ -964,6 +964,18 @@ answer, the digit chain does. The Playground's Decide tab shrinks an image to
 a `point` is the chain's
 ([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).
 
+### A load refuses a head size past the largest measured
+
+From 0.12.2. ERROR `ignis.config.head_cells_unmeasured`: "`model.point_head_cells`
+is … image cells, past the 16384 the loaded file's heads were measured to
+answer a point on (the largest size measured)". The field sets the size the
+heads answer from; the largest image they answer on is the file's own, the
+largest its study measured, and no field moves it. Set the field at most that
+size, or leave it unset for the file's own size. The message names the field
+as you gave it (flag, environment variable or file key). Without
+`--vision-enabled` the fields are ignored
+([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).
+
 ### WARN `ignis.structured.vocabulary_unreadable`
 
 "the tokenizer's vocabulary cannot be read as bytes: structured output is

@@ -592,7 +592,9 @@ pub struct Question {
     /// round at a time.
     ///
     /// Absent, a `point` is `head` on a load calibrated for it and `chain`
-    /// otherwise, and a `box` is [`BOX_DEFAULT_METHOD`]; every point and box
+    /// otherwise, and a `box` is `head` only where the loaded calibration
+    /// serves its head box by default (none does today: the 27B's by name
+    /// alone, spec 14 § Acceptance 6), the chain otherwise; every point and box
     /// answer says which ran. Where a file's heads answer from a size
     /// (GitHub #1011: Qwen4-35B-A3B's, from 4,096 or 6,400 image cells up to
     /// 16,384, `model.point_head_cells`), an image outside it is the chain's,
@@ -1003,12 +1005,12 @@ pub fn load_methods(calibration: Option<ignis_core::pointing::Calibration>, visi
     let box_served = calibration.filter(|_| set).and_then(|calibration| calibration.box_served);
     let box_default = match box_served.is_some_and(|served| served.default_cells.is_some()) {
         true => SpatialMethod::Head.label(),
-        false => BOX_DEFAULT_METHOD.label(),
+        false => SpatialMethod::Chain.label(),
     };
-    // A size of 0 is every image: the 27B's, which names none.
+    // Every image is no size: the 27B's, which names none.
     let from = |served: ignis_core::pointing::Served| served.default_cells.unwrap_or(served.named_cells);
-    let point_cells = point_served.map(from).filter(|&cells| cells > 0);
-    let box_cells = box_served.map(from).filter(|&cells| cells > 0);
+    let point_cells = point_served.filter(ignis_core::pointing::Served::is_sized).map(from);
+    let box_cells = box_served.filter(ignis_core::pointing::Served::is_sized).map(from);
     let sized = LoadMethods {
         point: "chain",
         box_methods: "chain",
@@ -1115,17 +1117,6 @@ pub fn log_load_heads(model: &crate::ActiveModel) {
         locate_summary(model.locate)
     );
 }
-
-/// How a `box` with no `method` is answered (GitHub #263).
-///
-/// Spec 14 § Acceptance 6 decided it by a rule written before the
-/// measurement: `head` if and only if the head box's IoU >= 0.5 rate is at
-/// least the chain box's on every acceptance set. It was on three of four and
-/// not on 1024 px buttons (43% against 79%: a box spanned on 32 px cells
-/// frames a target under two tokens tall loosely), so the chain
-/// (`docs/findings/2026-09-23-the-head-set-holds-through-decide.md`). `head`
-/// stays the better box for anything larger and at 4096 px, for the asking.
-pub const BOX_DEFAULT_METHOD: SpatialMethod = SpatialMethod::Chain;
 
 /// A question's `criteria`, read in the order it was written.
 ///
@@ -1532,6 +1523,23 @@ pub fn prepare_with(
 /// what supplies one.
 pub type Encoder<'a> = &'a dyn Fn(&str) -> Option<Vec<TokenId>>;
 
+/// A head question as the chain's (GitHub #1003, #1011): prepared as on a
+/// load with no heads — its undetermined option, which the heads do not
+/// read, included — at the temperature and with the reasoning `head` was
+/// prepared with. What a point its reasoning, or a reading its image's size,
+/// gives to the digit chain is answered as.
+fn to_the_chains_question(
+    id: &str,
+    asked: &Question,
+    alphabet: &AnswerAlphabet,
+    encode: Encoder<'_>,
+    undetermined: &UndeterminedSettings<'_>,
+    head: &PreparedQuestion,
+) -> Result<PreparedQuestion, Refusal> {
+    let chain = prepare_one(id, asked, alphabet, encode, None, undetermined)?;
+    Ok(PreparedQuestion { temperature: head.temperature, reasoning: head.reasoning, ..chain })
+}
+
 fn prepare_one(
     id: &str,
     question: &Question,
@@ -1556,7 +1564,7 @@ fn prepare_one(
     // size may still be the chain's, which reads the option: it is refused
     // once its image says the heads answer it ([`head_size`]).
     let deferred = question.method.is_none()
-        && head.and_then(|calibration| served_for(calibration, question.kind)).is_some_and(has_size);
+        && head.and_then(|calibration| served_for(calibration, question.kind)).is_some_and(|served| served.is_sized());
     // GitHub #1001: the heads read no "no value". Asked of a head point or
     // box on the question, the option is refused; the request's and the
     // server's pass it by, as they pass a `locate`.
@@ -1801,7 +1809,8 @@ fn prepare_locate(id: &str, question: &Question) -> Result<PreparedQuestion, Ref
 ///
 /// Omitted, the measured-better method runs: for a `point`, the heads when
 /// the load has a calibration and the chain otherwise; for a `box`,
-/// [`BOX_DEFAULT_METHOD`] where the load has a head set. Asked for by name,
+/// the head box where the load's calibration serves it by default (none does:
+/// the 27B's is by name alone), the chain otherwise. Asked for by name,
 /// `head` is refused on a load that cannot answer it — a `point` needs a
 /// pointing head, a `box` a head set — rather than silently served by the
 /// chain the caller explicitly did not ask for.
@@ -1884,12 +1893,6 @@ fn served_for(calibration: ignis_core::pointing::Calibration, kind: QuestionKind
     }
 }
 
-/// Whether an image's size decides a reading at all (GitHub #1011): not
-/// where the heads answer every image (the 27B's `point`).
-fn has_size(served: ignis_core::pointing::Served) -> bool {
-    served.default_cells != Some(0) || served.named_cells != 0 || served.largest_cells.is_some()
-}
-
 /// A count of image cells as the guide writes one: `6,400`.
 fn cells_text(cells: u32) -> String {
     let digits = cells.to_string();
@@ -1928,7 +1931,7 @@ fn head_size(
     if served.answers(cells, named) {
         let own = asked.undetermined.as_deref().map(|text| parse_undetermined(text, &format!("question {id:?}"))).transpose()?;
         return match own {
-            Some(setting @ (Undetermined::Hidden | Undetermined::Answer)) if !named && has_size(served) => {
+            Some(setting @ (Undetermined::Hidden | Undetermined::Answer)) if !named && served.is_sized() => {
                 Err(heads_read_no_value(id, primitive, setting))
             }
             _ => Ok(true),
@@ -3259,7 +3262,7 @@ Eight primitives. Read at one position: `noul` (yes/no, answered with the probab
 
 A `locate` names the **segment** of a JSON `state` the instruction asks for -- a line of a string, split on `\\n`, or an element of an array, `within` an optional JSON Pointer -- without writing anything into the state and without generating. By default (`method: shortlist`, ADR 0042) the loaded artifact's calibrated attention heads narrow the text to a few candidates and a labelled `choice` decides among them, and the text may be far longer than the context: prose and record arrays are read in windows of at most 200,000 keys, each with a content-free baseline. `kind` names the reading -- `auto` (default: `records` for an array of JSON objects, else `log` when the fold of its first 2,000 segments with content puts at least half of them in shared templates, else `prose`), `log`, `prose` or `records` -- and `compression` whether a log is folded into templates first (`template_fold`, the default for `log`: no long prefill) or read as it is (`none`, the default for prose and records). `method: vote` is the head vote of ADR 0041, unchanged, over at most the span it was measured on (`locate_too_long`). The answer names the resolved `kind`, `method` and `compression`; the segment's index into the state as sent, its `value`, a `confidence` and a `ranking` (the `choice`'s probabilities -- not calibrated), and `pointers`: every candidate at a share of 0.05 or more, the pick first. `found` (on `log` + `template_fold`, `prose` + `none`, `records` + `none`) says whether the text answers at all: below 0.5 the answer names no segment and keeps its ranking. On Qwen4-35B-A3B a file serves the kinds its study passed, each up to the length it was measured on and in one window, and reads `found` by the rule and the cut chosen for that kind and file (the `ignis.decide.locate` start event names them; the configuration moves each cut and length); a kind served with no `found` always names a segment, and the head vote and a reasoned `locate` are refused. Every prefill -- windows, their content-free baselines, a fold's levels, the `choice`s -- is counted in `usage.input_tokens`.
 
-A `point` is answered **in one pass** by default (ADR 0038): the prefill that forces its `{\"x\":` reads the loaded artifact's calibrated heads over the image and the server turns their maps into an answer, with no decode round (`method: head`). The pointing head names which object -- its `region.share` is the confidence to act on, and a near-flat map (about 0.03) is nothing found -- and the head set outlines it: the point is the centre of the object's `extent`, which the answer carries as `x0`, `y0`, `x1`, `y1` in pixels of the submitted image. Its `uncertainty` is one image token per axis. A load calibrated with the pointing head alone answers without `extent`, at the part of the object that head reads. `\"method\": \"chain\"` asks for the digit chain instead -- finer than one token, with a per-digit trace -- and a load with no calibrated head answers every `point` by chain.
+A `point` is answered **in one pass** by default (ADR 0038): the prefill that forces its `{\"x\":` reads the loaded artifact's calibrated heads over the image and the server turns their maps into an answer, with no decode round (`method: head`). The pointing head names which object -- its `region.share` is the confidence to act on, and a near-flat map (about 0.03) is nothing found -- and the head set outlines it: the point is the centre of the object's `extent`, which the answer carries as `x0`, `y0`, `x1`, `y1` in pixels of the submitted image. Its `uncertainty` is one image token per axis. A load calibrated with the pointing head alone answers without `extent`, at the part of the object that head reads. `\"method\": \"chain\"` asks for the digit chain instead -- finer than one token, with a per-digit trace -- and a load with no calibrated head answers every `point` by chain. Where a file's heads were measured to pass from an image size (Qwen4-35B-A3B's, from 4,096 or 6,400 image cells, the image's merged tokens, up to 16,384), a `point` with no `method` on an image outside it is the chain's, and one that asks for `\"method\": \"head\"` over it is refused (`image_outside_head_size`).
 
 A `box` answers with the digit chain unless it asks for `\"method\": \"head\"`: the same extent, read in the same one pass, in the same pixels and 0-999 scale as the chain's, with one image token of `uncertainty` per edge and no `digits`. A load without a head set refuses a head `box`. Every point and box answer names its `method`.
 
@@ -3470,8 +3473,7 @@ async fn serve(
         // chain's point, prepared as on a load with none: its undetermined
         // option, which the heads do not read, included.
         if heads && question.head.is_none() {
-            let chain = prepare_one(id, asked, &server.active().alphabet, &encode, None, &undetermined)?;
-            *question = PreparedQuestion { temperature, reasoning: question.reasoning, ..chain };
+            *question = to_the_chains_question(id, asked, &server.active().alphabet, &encode, &undetermined, question)?;
         }
     }
     let evidence = Evidence::read(&request.state);
@@ -3625,19 +3627,26 @@ async fn serve(
                 // head, so only the first question under each system text asks for
                 // them: the others share the state and claim the fan-out's head,
                 // which covers every end.
-                let first_of_kind = systems.insert(question.prompt_kind().system_text(question.digits));
+                let system = question.prompt_kind().system_text(question.digits);
+                let first_of_kind = systems.insert(system.clone());
                 let part_ends = first_of_kind && matches!(evidence, Evidence::Parts(_));
                 let mut ready = render(server, &evidence, question, model.clone(), part_ends).await?;
                 // GitHub #1011: a file's heads answer from a size, counted in
                 // the cells of the image as prepared, which only the render
                 // knows. A question its image gives to the chain is the
                 // chain's question, prepared as on a load with no heads — its
-                // undetermined option included — and rendered as one.
+                // undetermined option included — and rendered as one, under
+                // its own system text: a head box's (the point's) is left to
+                // the next question that renders under it.
                 if let (Some(calibration), Some((rows, cols))) = (question.head, ready.grid) {
                     let (id, asked) = &request.questions.entries()[slot];
                     if !head_size(id, asked, question, calibration, rows * cols)? {
-                        let chain = prepare_one(id, asked, &server.active().alphabet, &encode, None, &undetermined)?;
-                        let chain = PreparedQuestion { temperature, reasoning: question.reasoning, ..chain };
+                        let chain = to_the_chains_question(id, asked, &server.active().alphabet, &encode, &undetermined, question)?;
+                        if first_of_kind {
+                            systems.remove(&system);
+                        }
+                        let first_of_kind = systems.insert(chain.prompt_kind().system_text(chain.digits));
+                        let part_ends = first_of_kind && matches!(evidence, Evidence::Parts(_));
                         ready = render(server, &evidence, &chain, model.clone(), part_ends).await?;
                         to_the_chain.push((slot, chain));
                     }

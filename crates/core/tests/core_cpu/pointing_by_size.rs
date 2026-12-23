@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use ignis_core::ArtifactHash;
 use ignis_core::pointing::{
-    Calibration, PointingHead, Served, UnreadKeys, calibration, read_anchored, read_anchored_with,
-    read_head_map, read_head_map_with,
+    Calibration, HeadCellsUnmeasured, PointingHead, Served, UnreadKeys, calibration, read_anchored,
+    read_anchored_with, read_head_map, read_head_map_with,
 };
 use serde_json::Value;
 
@@ -25,15 +25,6 @@ fn record(name: &str) -> Value {
         .join(format!("pointing-heads-qwen4-{name}.json"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
-
-fn hash_of(hex: &str) -> ArtifactHash {
-    assert_eq!(hex.len(), 64, "{hex}");
-    let mut bytes = [0u8; 32];
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("a hex byte");
-    }
-    ArtifactHash::from_bytes(bytes)
 }
 
 /// `[layer, head]` as the records write a head: backbone layer `4k + 3`.
@@ -59,7 +50,7 @@ fn calibrated(name: &str) -> (Value, Calibration) {
     let record = record(name);
     let hash = record["artifact_content_hash"].as_str().expect("a content hash");
     assert!(hash.starts_with(name), "{name}: {hash}");
-    let found = calibration(hash_of(hash)).unwrap_or_else(|| panic!("{name}: the table has no calibration for {hash}"));
+    let found = calibration(ArtifactHash::from_hex(hash).expect("a content hash")).unwrap_or_else(|| panic!("{name}: the table has no calibration for {hash}"));
     (record, found)
 }
 
@@ -142,31 +133,75 @@ fn the_27bs_heads_have_no_size() {
 }
 
 /// GitHub #1011: a configuration field moves a calibrated size and keeps the
-/// rest; a box the calibration does not serve is served from the field's
-/// size, up to the point's largest; an unset field changes nothing.
+/// rest; an unset field changes nothing; on the 27B, whose heads answer
+/// every image, a field set gives them a size too.
 #[test]
 fn a_size_field_overrides_the_calibrated_size() {
     let trellis = calibrated("c6e64547").1;
-    assert_eq!(trellis.with_head_cells(None, None), trellis, "unset, the calibration's own");
-    let moved = trellis.with_head_cells(Some(2_304), None);
+    assert_eq!(trellis.with_head_cells(None, None), Ok(trellis), "unset, the calibration's own");
+    let moved = trellis.with_head_cells(Some(2_304), None).expect("under the largest size");
     assert_eq!(
         moved.point_served,
         Some(Served { default_cells: Some(2_304), named_cells: 2_304, largest_cells: Some(16_384) })
     );
     assert_eq!(moved.box_served, None, "the box's field unset: still not served");
-    let boxed = trellis.with_head_cells(None, Some(9_216));
     assert_eq!(
-        boxed.box_served,
-        Some(Served { default_cells: Some(9_216), named_cells: 9_216, largest_cells: Some(16_384) })
+        trellis.with_head_cells(Some(16_384), None).map(|moved| moved.point_served.map(|served| served.named_cells)),
+        Ok(Some(16_384)),
+        "the largest size measured is a size"
     );
-    assert_eq!(boxed.point_served, trellis.point_served);
     let the_27b = ignis_core::pointing::calibrated_artifacts().next().and_then(calibration).expect("the 27B");
-    let sized = the_27b.with_head_cells(Some(500), Some(700));
+    let sized = the_27b.with_head_cells(Some(500), Some(700)).expect("the 27B's sizes have no bound");
     assert_eq!(sized.point_served, Some(Served { default_cells: Some(500), named_cells: 500, largest_cells: None }));
     assert_eq!(
         sized.box_served,
         Some(Served { default_cells: None, named_cells: 700, largest_cells: None }),
         "the 27B's box stays the chain's by default"
+    );
+}
+
+/// Whether an image's size decides a reading: every Qwen4-35B-A3B file's
+/// `point`, never the 27B's `point` nor its `box` by name, which answer
+/// every image.
+#[test]
+fn a_reading_is_sized_where_an_image_can_fall_outside_it() {
+    for name in RECORDS {
+        assert!(calibrated(name).1.point_served.expect("a point").is_sized(), "{name}");
+    }
+    let the_27b = ignis_core::pointing::calibrated_artifacts().next().and_then(calibration).expect("the 27B");
+    assert!(!the_27b.point_served.expect("a point").is_sized());
+    assert!(!the_27b.box_served.expect("a box by name").is_sized());
+    assert!(Served { default_cells: None, named_cells: 1, largest_cells: None }.is_sized());
+}
+
+/// GitHub #1011 (spec #1017's review): a box field moves only a head `box`
+/// the calibration already serves. No Qwen4-35B-A3B file serves one (its
+/// head box missed the buttons' floor), so the field does nothing there and
+/// a `box` stays the chain's: no field serves a box nobody measured.
+#[test]
+fn a_box_field_serves_no_box_the_calibration_does_not() {
+    for name in RECORDS {
+        let file = calibrated(name).1;
+        assert_eq!(file.box_served, None, "{name}");
+        let boxed = file.with_head_cells(None, Some(9_216)).expect("nothing to bound");
+        assert_eq!(boxed, file, "{name}: the field moves nothing");
+    }
+}
+
+/// GitHub #1011 (spec #1017's review): the largest image a reading answers
+/// on is its calibration's, the largest it was measured on, and a size field
+/// set past it refuses the load, naming the reading, the size and the bound,
+/// rather than leaving the heads to answer no image at all.
+#[test]
+fn a_size_field_past_the_largest_measured_size_is_refused() {
+    let trellis = calibrated("c6e64547").1;
+    assert_eq!(
+        trellis.with_head_cells(Some(16_385), None),
+        Err(HeadCellsUnmeasured { reading: "point", cells: 16_385, largest_cells: 16_384 })
+    );
+    assert_eq!(
+        trellis.with_head_cells(Some(20_000), Some(1)).map_err(|refused| refused.reading),
+        Err("point")
     );
 }
 

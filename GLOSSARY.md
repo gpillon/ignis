@@ -2024,17 +2024,24 @@ calibration measured, the cells it found there (on 32x32 also (0,1) and
 keeps them, and a map flat enough to fall back to one (`region.share` about
 0.03) is nothing found.
 
+**Image cell**:
+One merged image token: 32 by 32 pixels of an image as the server prepares it,
+so a square of side `s` pixels has `(s / 32)²` of them and a 2,560 px square
+6,400 (GitHub #1011). What a **head size** counts, whatever the submitted
+pixels and shape.
+_Avoid_: image token (for a size), pixel size
+
 **Head size**:
-The fewest **image cells** — merged image tokens, 32 by 32 pixels of the
-image as prepared, so a 2,560 px square is 6,400 — on which a file's attention
-heads answer a `point`, or a head `box`, with no `method` (GitHub #1011,
-ADR 0117): the smallest size at which they held the 27B's floors and beat the
-digit chain there and at every larger size measured. Below it, and past the
-largest image measured, the digit chain answers and the heads asked by name
-are refused. Keyed to the file's content hash with its heads, and moved by
-`model.point_head_cells` and `model.box_head_cells`. Qwen4-35B-A3B's are 6,400
-(trellis file) and 4,096 (NVFP4 file); the 27B's heads have none, and answer
-every image.
+The fewest **image cells** on which a file's attention heads answer a
+`point`, or a head `box`, with no `method` (GitHub #1011, ADR 0117): the
+smallest size at which they held the 27B's floors and beat the digit chain
+there and at every larger size measured. Below it, and past the largest image
+measured, the digit chain answers and the heads asked by name are refused.
+Keyed to the file's content hash with its heads; `model.point_head_cells` and
+`model.box_head_cells` move a size the calibration serves, never the largest
+and never a reading it does not serve. Qwen4-35B-A3B's are 6,400 (trellis
+file) and 4,096 (NVFP4 file); the 27B's heads have none, and answer every
+image.
 _Avoid_: served size, pointing threshold
 
 **Sub-cell peak**:

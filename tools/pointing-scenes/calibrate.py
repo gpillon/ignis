@@ -35,7 +35,7 @@ can be deleted as soon as they are reduced. The geometry (`layers`, `q_heads`,
                calibrate.py ladder <r.json> ... --out <ladder.json>
   record     a calibration and a file's ladder -> the record the server reads
              (GitHub #1011), keyed to the file's content hash, with each
-             reading's served size in image cells.
+             reading's head size in image cells.
                calibrate.py record --heads heads.json --ladder <ladder.json> --out <record.json>
 
 GitHub #1018 calibrates over every size at once: `choose` takes feature files
@@ -734,7 +734,7 @@ def verdict(tallies, point_rows, box_rows, what, pass_rows=(), readings=None):
 def ladder(verdicts, sides=SIDES):
     """One reading on one file (GitHub #1018's rule, written before the run):
     `verdicts` maps each size read so far to its verdict. The sizes are read
-    largest first, and the first miss ends the ladder. A file's served size is
+    largest first, and the first miss ends the ladder. A file's head size is
     the smallest size at which the reading and every larger size pass: with no
     `method` where each beat the chain (`default`), by name where each passed
     either way (`named`); None where the largest misses. `next` is the size to
@@ -814,7 +814,7 @@ def read(args):
 
 def ladder_cmd(args):
     """The ladders of one file: each reading's verdicts by size, from `read`'s
-    reports, its served sizes and the size to read next."""
+    reports, its head sizes and the size to read next."""
     by_reading = {}
     for path in args.reports:
         report = json.loads(Path(path).read_text())

@@ -489,29 +489,44 @@ pub struct Calibration {
 impl Calibration {
     /// This calibration with its sizes moved by the load's configuration
     /// (GitHub #1011, `model.point_head_cells` and `model.box_head_cells`):
-    /// a field set is the size its reading is answered from, by default and
-    /// by name, in place of the calibrated one; unset, the calibrated size
-    /// stays. A reading served by name alone stays so, and a `box` the
-    /// calibration does not serve is served from the field's size, by
-    /// default and by name, up to the largest image the `point` was measured
-    /// on.
-    pub fn with_head_cells(self, point: Option<u32>, boxed: Option<u32>) -> Self {
-        let moved = |served: Option<Served>, cells: Option<u32>, largest: Option<u32>| match (served, cells) {
-            (served, None) => served,
-            (Some(served), Some(cells)) => Some(Served {
-                default_cells: served.default_cells.map(|_| cells),
-                named_cells: cells,
-                ..served
-            }),
-            (None, Some(cells)) => Some(Served { default_cells: Some(cells), named_cells: cells, largest_cells: largest }),
+    /// a field set is the size a reading the calibration serves is answered
+    /// from, by default and by name, in place of the calibrated one; unset,
+    /// the calibrated size stays. A field moves only what the calibration
+    /// already serves: a reading served by name alone stays so, and one it
+    /// does not serve from the heads stays unserved whatever its field says
+    /// (no Qwen4-35B-A3B file serves a head `box`, so there a `box` stays
+    /// the chain's), so no field serves a reading nobody measured.
+    ///
+    /// The largest image a reading answers on is its calibration's, the
+    /// largest it was measured on, and no field moves it: a size set past
+    /// it is refused ([`HeadCellsUnmeasured`]).
+    pub fn with_head_cells(self, point: Option<u32>, boxed: Option<u32>) -> Result<Self, HeadCellsUnmeasured> {
+        let moved = |reading: &'static str, served: Option<Served>, cells: Option<u32>| match (served, cells) {
+            (Some(served), Some(cells)) => match served.largest_cells {
+                Some(largest_cells) if cells > largest_cells => Err(HeadCellsUnmeasured { reading, cells, largest_cells }),
+                _ => Ok(Some(Served { default_cells: served.default_cells.map(|_| cells), named_cells: cells, ..served })),
+            },
+            (served, _) => Ok(served),
         };
-        let largest = self.point_served.and_then(|served| served.largest_cells);
-        Self {
-            point_served: moved(self.point_served, point, largest),
-            box_served: moved(self.box_served, boxed, largest),
+        Ok(Self {
+            point_served: moved("point", self.point_served, point)?,
+            box_served: moved("box", self.box_served, boxed)?,
             ..self
-        }
+        })
     }
+}
+
+/// A size field set past the largest image its reading was measured on
+/// (GitHub #1011): the load is refused, since the field would serve a size
+/// nobody measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadCellsUnmeasured {
+    /// The reading the field sizes: `point` or `box`.
+    pub reading: &'static str,
+    /// The size the field set, in image cells.
+    pub cells: u32,
+    /// The largest image the reading was measured on, in image cells.
+    pub largest_cells: u32,
 }
 
 /// The images a reading of the heads answers on (GitHub #1011), in **image
@@ -554,6 +569,13 @@ impl Served {
             false => self.default_cells,
         };
         from.is_some_and(|from| cells >= from) && self.largest_cells.is_none_or(|largest| cells <= largest)
+    }
+
+    /// Whether an image's size decides this reading at all: not where the
+    /// heads answer every image they answer, whatever its size (the 27B's
+    /// `point`, and its `box` by name).
+    pub fn is_sized(&self) -> bool {
+        self.named_cells > 0 || self.default_cells.is_some_and(|cells| cells > 0) || self.largest_cells.is_some()
     }
 }
 
@@ -609,7 +631,12 @@ const CALIBRATED: &[([u8; 32], Calibration)] = &[
             point_after_reasoning: true,
             box_after_reasoning: false,
             // Admitted at 1,024 px and 4,096 px alike: every image. Its box
-            // by name alone, the chain by default (spec 14 § Acceptance 6).
+            // by name alone, the chain by default (spec 14 § Acceptance 6,
+            // decided by a rule written before the measurement: `head` only
+            // if the head box's IoU >= 0.5 rate is at least the chain box's
+            // on every acceptance set; it was not on 1,024 px buttons, 43%
+            // against 79%,
+            // `docs/findings/2026-09-23-the-head-set-holds-through-decide.md`).
             point_served: Some(Served::EVERY_IMAGE),
             box_served: Some(Served {
                 default_cells: None,
@@ -627,7 +654,10 @@ const CALIBRATED: &[([u8; 32], Calibration)] = &[
 ];
 
 /// The largest image Qwen4-35B-A3B's heads were measured on: 4,096 px
-/// square, 128 x 128 image cells (GitHub #1018).
+/// square, 128 x 128 image cells (GitHub #1018). Calibration data, as the
+/// heads are, and no configuration field: a field raising it would serve
+/// sizes nobody measured, so `model.point_head_cells` set past it refuses
+/// the load ([`Calibration::with_head_cells`]).
 const QWEN4_LARGEST_CELLS: u32 = 16_384;
 
 /// A Qwen4-35B-A3B calibration (GitHub #1018): `head` and `set`, a `point`

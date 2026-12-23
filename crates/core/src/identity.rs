@@ -90,6 +90,19 @@ impl ArtifactHash {
         Self(bytes)
     }
 
+    /// The digest a finding or a calibration record writes as 64 hex
+    /// digits, or `None` for any other text.
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        if hex.len() != 64 || !hex.is_ascii() {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(Self(bytes))
+    }
+
     /// The digest's bytes (a blob header writes these).
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -758,6 +771,21 @@ mod tests {
 
     fn dflash2(draft_tokens: u32) -> Speculation {
         Speculation::new(SpeculativeBackend::Dflash2, draft_tokens).unwrap()
+    }
+
+    /// A digest written as 64 hex digits reads back byte for byte, in
+    /// either case; any other text is no digest.
+    #[test]
+    fn a_hash_reads_from_its_64_hex_digits_and_nothing_else() {
+        let hex = "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508";
+        let hash = ArtifactHash::from_hex(hex).expect("64 hex digits");
+        assert_eq!(&hash.as_bytes()[..4], &[0xc6, 0xe6, 0x45, 0x47]);
+        assert_eq!(hash.as_bytes()[31], 0x08);
+        assert_eq!(ArtifactHash::from_hex(&hex.to_uppercase()), Some(hash));
+        assert_eq!(ArtifactHash::from_hex(&hex[..62]), None, "too short");
+        assert_eq!(ArtifactHash::from_hex(&format!("{hex}00")), None, "too long");
+        assert_eq!(ArtifactHash::from_hex(&format!("zz{}", &hex[2..])), None, "not hex");
+        assert_eq!(ArtifactHash::from_hex(&format!("é{}", &hex[2..])), None, "not ASCII");
     }
 
     /// A media item over `count` placeholders at `begin`, with a synthetic

@@ -631,12 +631,19 @@ async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_const
     let app = loaded.app();
     let model = loaded.model.as_ref().expect("the model is only taken by Drop");
     println!("{what} answer labels of one token: {}", model.alphabet.len());
-    refusals(app, &what, model.locate.is_some()).await;
+    // What the file under test serves, by its studies (GitHub #1018, #1019),
+    // and never from the load under test: each standard file serves a head
+    // `point` and a `locate` over logs.
+    let (points, locates) = match ignis_core::flash_next::qwen4_test_experts_nvfp4() {
+        true => (true, true),
+        false => (true, true),
+    };
+    refusals(app, &what, locates).await;
     score(app, &what).await;
     authored_choices(app, &loaded.metrics, &what).await;
     widths(app, &loaded.metrics, &what).await;
     assert!(model.media.is_some(), "{what}: the profile's load takes images");
-    images(app, &what, model.calibration.is_some()).await;
+    images(app, &what, points).await;
 }
 
 /// The time one constrained decode takes through the route, asked ten times

@@ -574,6 +574,45 @@ async fn a_choice_and_a_point_share_no_head() {
     assert_eq!(published(&together, 0), published(&alone, 0), "no head, no slot");
 }
 
+#[tokio::test]
+async fn a_head_box_its_image_gives_to_the_chain_leaves_the_points_fork_to_the_point() {
+    // GitHub #1011 (spec #1017's review): a head `box` is rendered under the
+    // point's system text, and one whose image is under the size its heads
+    // answer from goes to the chain, rendered under the box's. The point's
+    // text is then the next point's to ask part ends under: asked after such
+    // a box, a head `point` keeps its own fork in the request after. Here the
+    // 27B's heads, a box served from 100 image cells, a 64 x 64 image of 4.
+    let compute = Arc::new(MockCompute::new());
+    let server = server_over(compute.clone());
+    let the_27b = ignis_core::pointing::calibrated_artifacts()
+        .next()
+        .and_then(ignis_core::pointing::calibration)
+        .expect("the 27B");
+    let sized = ignis_core::pointing::Served { default_cells: Some(100), named_cells: 100, largest_cells: None };
+    server.update_active(|model| {
+        model.calibration = Some(ignis_core::pointing::Calibration { box_served: Some(sized), ..the_27b });
+    });
+    let app = server.app();
+    let point_system = ignis_server::numbers::point_system(ignis_server::numbers::DEFAULT_DIGITS)
+        .split_whitespace()
+        .count() as u32;
+    let body = |varying: &str| {
+        let state = JsonValue::Array(vec![image(10), text(&words("s", 45)), text(&words(varying, 10))]);
+        format!(
+            r#"{{"state":{state},"questions":{{"b":{{"type":"box","instructions":"Frame the door."}},"p":{{"type":"point","instructions":"Where is the door?"}}}}}}"#
+        )
+    };
+    for varying in ["a", "b"] {
+        let (status, response) = decide(&app, &body(varying)).await;
+        assert_eq!(status, 200, "{response}");
+        let methods = (&response["answers"]["b"]["method"], &response["answers"]["p"]["method"]);
+        assert_eq!(methods, (&json!("chain"), &json!("head")), "{response}");
+    }
+    // Requests 0 and 1 are the first decide request's questions, 2 and 3 the
+    // second's: the point is 3.
+    assert!(published(&compute, 3).contains(&floor(point_system + 4 + 45)), "{:?}", published(&compute, 3));
+}
+
 // ── the fan-out head's lifetime ─────────────────────────────────────────
 
 /// `GET /metrics` off the metrics listener's own app.

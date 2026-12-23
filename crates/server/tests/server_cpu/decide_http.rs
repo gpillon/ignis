@@ -2646,7 +2646,6 @@ async fn a_box_asking_for_the_head_is_the_extent_in_one_pass() {
 /// the acceptance's rule).
 #[tokio::test]
 async fn a_box_by_default_or_asking_for_the_chain_is_answered_digit_by_digit() {
-    assert_eq!(ignis_server::decide::BOX_DEFAULT_METHOD, ignis_server::decide::SpatialMethod::Chain);
     for method in ["", r#","method":"chain""#] {
         let compute = calibrated_compute();
         let body = point_over_image(
@@ -2714,11 +2713,7 @@ const QWEN4_TRELLIS: &str = "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b65
 const QWEN4_NVFP4: &str = "a090c0140040e45d099bf668772e6a742db34bbdcbd5312dce57d9a3b8b957e5";
 
 fn artifact_of(hex: &str) -> ignis_core::ArtifactHash {
-    let mut bytes = [0u8; 32];
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("a hex byte");
-    }
-    ignis_core::ArtifactHash::from_bytes(bytes)
+    ignis_core::ArtifactHash::from_hex(hex).expect("a content hash")
 }
 
 fn qwen4_compute(file: &str) -> Arc<MockCompute> {
@@ -2818,7 +2813,7 @@ async fn on_qwen4_the_heads_asked_by_name_on_an_image_under_the_files_size_are_r
 #[tokio::test]
 async fn on_qwen4_a_size_field_moves_the_size_and_past_the_largest_image_measured_the_chain_answers() {
     let compute = qwen4_compute(QWEN4_TRELLIS);
-    let app = qwen4_server(compute.clone()).with_head_cells(Some(100), None).app();
+    let app = qwen4_server(compute.clone()).with_head_cells(Some(100), None).expect("under the largest size").app();
     let body = point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button"}"#);
     let (status, response) = decide(&app, &body).await;
     assert_eq!((status, &response["answers"]["where"]["method"]), (200, &json!("head")), "{response}");
@@ -2843,12 +2838,12 @@ async fn on_qwen4_a_size_field_moves_the_size_and_past_the_largest_image_measure
 /// No file serves a head `box`: with no `method` it is the chain's even on an
 /// image the heads answer a `point` on, and asked of the heads by name it is
 /// refused as on a file with no calibration for it. Its size field set, the
-/// box is read in the point's pass from that size, as a later calibration
-/// that passed one would serve it.
+/// same: the field moves only a box the calibration serves, so no field
+/// serves a box nobody measured, and the load logs nothing of it.
 #[tokio::test]
-async fn on_qwen4_a_box_is_the_chains_unless_its_size_field_serves_it() {
+async fn on_qwen4_a_box_is_the_chains_whatever_its_size_field_says() {
     let compute = qwen4_compute(QWEN4_TRELLIS);
-    let app = qwen4_server(compute.clone()).with_head_cells(Some(100), None).app();
+    let app = qwen4_server(compute.clone()).with_head_cells(Some(100), None).expect("under the largest size").app();
     let (status, response) = decide(&app, &point_over_image(640, 360, r#""frame":{"type":"box","instructions":"the button"}"#)).await;
     assert_eq!((status, &response["answers"]["frame"]["method"]), (200, &json!("chain")), "{response}");
     let before = compute.prefill_calls().len();
@@ -2857,14 +2852,27 @@ async fn on_qwen4_a_box_is_the_chains_unless_its_size_field_serves_it() {
     assert_eq!(compute.prefill_calls().len(), before, "refused before any prefill");
 
     let compute = qwen4_compute(QWEN4_TRELLIS);
-    let app = qwen4_server(compute.clone()).with_head_cells(None, Some(100)).app();
-    for method in ["", r#","method":"head""#] {
-        let body = point_over_image(640, 360, &format!(r#""frame":{{"type":"box","instructions":"the button"{method}}}"#));
-        let (status, response) = decide(&app, &body).await;
-        let answer = &response["answers"]["frame"];
-        assert_eq!((status, &answer["method"]), (200, &json!("head")), "{method}: {response}");
-        assert!(answer["pixels"]["x0"].is_i64() && answer.get("digits").is_none(), "{answer}");
-    }
+    let server = qwen4_server(compute.clone());
+    let unmoved = server.active().calibration;
+    let server = server.with_head_cells(None, Some(100)).expect("nothing to bound");
+    assert_eq!(server.active().calibration, unmoved, "the box's field moves nothing");
+    let app = server.app();
+    let (status, response) = decide(&app, &point_over_image(640, 360, r#""frame":{"type":"box","instructions":"the button"}"#)).await;
+    assert_eq!((status, &response["answers"]["frame"]["method"]), (200, &json!("chain")), "{response}");
+    let before = compute.prefill_calls().len();
+    let (status, response) = decide(&app, &point_over_image(640, 360, r#""frame":{"type":"box","instructions":"the button","method":"head"}"#)).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("pointing_head_unavailable")), "{response}");
+    assert_eq!(compute.prefill_calls().len(), before, "refused before any prefill");
+}
+
+/// A size field past the largest image the file's heads were measured on is
+/// refused, naming the reading and the bound, as the load refuses it: no
+/// field serves a size nobody measured.
+#[tokio::test]
+async fn on_qwen4_a_size_field_past_the_largest_measured_size_is_refused() {
+    let server = qwen4_server(qwen4_compute(QWEN4_TRELLIS));
+    let refused = server.with_head_cells(Some(20_000), None).err().expect("past 16,384");
+    assert_eq!((refused.reading, refused.cells, refused.largest_cells), ("point", 20_000, 16_384));
 }
 
 /// A size field does nothing on a file with no calibration: a `point` there
@@ -2875,7 +2883,8 @@ async fn a_size_field_on_a_file_with_no_calibration_does_nothing() {
     let compute = Arc::new(MockCompute::new());
     let server = seeing_server(compute.clone())
         .with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b)
-        .with_head_cells(Some(100), Some(100));
+        .with_head_cells(Some(100), Some(100))
+        .expect("nothing to bound");
     assert_eq!(server.active().calibration, None);
     let app = server.app();
     let (status, response) = decide(&app, &point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button"}"#)).await;
@@ -2894,7 +2903,7 @@ async fn a_size_field_on_a_file_with_no_calibration_does_nothing() {
 async fn on_qwen4_the_undetermined_option_follows_the_method_the_image_gets() {
     let own = r#""where":{"type":"point","instructions":"the button","undetermined":"hidden"}"#;
     let compute = qwen4_compute(QWEN4_TRELLIS);
-    let app = qwen4_server(compute.clone()).with_head_cells(Some(100), None).app();
+    let app = qwen4_server(compute.clone()).with_head_cells(Some(100), None).expect("under the largest size").app();
     let (status, response) = decide(&app, &point_over_image(640, 360, own)).await;
     assert_eq!((status, response["error"]["code"].as_str()), (422, Some("undetermined_unsupported")), "{response}");
     assert!(compute.prefill_calls().is_empty(), "refused before any prefill");
@@ -2967,6 +2976,7 @@ async fn on_qwen4_a_key_the_attention_did_not_read_carries_no_mass() {
             .with_media(Arc::new(MediaAcquirer::new(Arc::new(processor(limits.clone())), limits, MediaPolicy::new(false, 1 << 20))))
             .with_family(family)
             .with_head_cells(Some(100), None)
+            .expect("under the largest size")
     };
     let body = point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button"}"#);
     let qwen4 = seeing(artifact_of(QWEN4_TRELLIS), ignis_core::compute::ModelFamily::Qwen4_35bA3b);

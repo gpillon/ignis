@@ -1035,7 +1035,8 @@ fn a_load_says_how_point_and_box_will_be_answered() {
         let m = load_methods(calibration, vision);
         (m.point, m.box_methods, m.box_default)
     };
-    let default = ignis_server::decide::BOX_DEFAULT_METHOD.label();
+    // Spec 14 § Acceptance 6: the head box by name alone, the chain by default.
+    let default = "chain";
     assert_eq!(said(Some(served), true), ("head_set", "chain,head", default));
     assert_eq!(said(Some(head_only), true), ("head", "chain", "chain"));
     assert_eq!(said(None, true), ("chain", "chain", "chain"));
@@ -1049,7 +1050,8 @@ fn a_load_says_how_point_and_box_will_be_answered() {
 
 /// GitHub #1011: a Qwen4-35B-A3B file's load says its heads answer a `point`
 /// from its size to the largest image measured, in image cells, and that a
-/// `box` is the chain's; its box field set, the box's size too.
+/// `box` is the chain's, its box field set or not: the field moves only a
+/// box the calibration serves.
 #[test]
 fn a_qwen4_load_names_the_size_its_heads_answer_from() {
     use ignis_server::decide::load_methods;
@@ -1061,8 +1063,8 @@ fn a_qwen4_load_names_the_size_its_heads_answer_from() {
     assert_eq!((m.point, m.box_methods, m.box_default), ("head_set", "chain", "chain"));
     assert_eq!((m.point_cells, m.point_largest_cells, m.box_cells), (trellis.point_served.and_then(|s| s.default_cells), Some(16_384), None));
     assert!(m.summary.contains("image cells") && m.summary.contains("digit chain"), "{}", m.summary);
-    let boxed = load_methods(Some(trellis.with_head_cells(None, Some(9_216))), true);
-    assert_eq!((boxed.box_methods, boxed.box_default, boxed.box_cells), ("chain,head", "head", Some(9_216)));
+    let boxed = load_methods(Some(trellis.with_head_cells(None, Some(9_216)).expect("nothing to bound")), true);
+    assert_eq!((boxed.box_methods, boxed.box_default, boxed.box_cells), ("chain", "chain", None));
 }
 
 // ── the scalar (GitHub #255, spec 10) ────────────────────────────────────

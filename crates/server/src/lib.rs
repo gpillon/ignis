@@ -556,10 +556,19 @@ impl Server {
     }
 
     /// Answer a `point` and a `box` off the heads from these sizes, in image
-    /// cells (see [`ActiveModel::with_head_cells`], GitHub #1011).
-    pub fn with_head_cells(self, point: Option<u32>, boxed: Option<u32>) -> Self {
-        self.update_active(|model| *model = model.clone().with_head_cells(point, boxed));
-        self
+    /// cells (see [`ActiveModel::with_head_cells`], GitHub #1011), or the
+    /// refusal a load gives a size past the largest measured.
+    pub fn with_head_cells(
+        self,
+        point: Option<u32>,
+        boxed: Option<u32>,
+    ) -> Result<Self, ignis_core::pointing::HeadCellsUnmeasured> {
+        let mut refused = None;
+        self.update_active(|model| match model.clone().with_head_cells(point, boxed) {
+            Ok(moved) => *model = moved,
+            Err(refusal) => refused = Some(refusal),
+        });
+        refused.map_or(Ok(self), Err)
     }
 
     /// The content-part check every endpoint runs before admission (GitHub

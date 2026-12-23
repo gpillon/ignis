@@ -168,8 +168,14 @@ by; a `point` the chain answers takes them as any chain answer does.
 The sizes are the load's `model.point_head_cells` and `model.box_head_cells`
 ([configuration](../reference/configuration.md#modelpoint_head_cells)),
 patchable with a reload: unset, the file's own, as in the table; set, the
-heads answer from that many cells instead, a `box` included (one that was
-never measured to pass); on a file with no calibrated heads they do nothing.
+heads answer from that many cells instead. A field moves only what the file's
+calibration serves: no Qwen4-35B-A3B file serves a head `box`, so there
+`model.box_head_cells` does nothing and a `box` stays the chain's. The
+largest image is the file's own, 16,384 cells, the largest size measured: a
+field set past it refuses the load, naming the field and the bound
+([troubleshooting](../troubleshooting.md#a-load-refuses-a-head-size-past-the-largest-measured)).
+On a file with no calibrated heads, and on a load without vision, they do
+nothing.
 The load says the heads and the sizes at start, on
 `ignis.decide.pointing_head` (`point_cells`, `point_largest_cells`,
 `box_cells`).
@@ -191,7 +197,7 @@ Buttons inside, heads against the chain:
 | 1,536 px | not read | 217 / 209, under the floor |
 
 Rectangles land inside 237 to 240 of 240 at every size read. Under the
-served sizes the heads still land inside more scenes than the chain and miss
+head sizes the heads still land inside more scenes than the chain and miss
 only the floor. Asked again through this route on scenes no study read, one
 size above each file's, the trellis file's heads landed inside 231 of 240
 buttons and 239 of 240 rectangles at 3,072 px against the chain's 209 and

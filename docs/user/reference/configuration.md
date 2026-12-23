@@ -521,7 +521,7 @@ The temperature `/v1/decide` reads this model's answers at: every probability a 
 | Per model | `--qwen38-model-point-head-cells`, `--qwen38flashnext-model-point-head-cells`, `--qwen435ba3b-model-point-head-cells` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The image size, in image cells (merged image tokens: a 2,560 px square is 6,400), from which `/v1/decide` reads a `point` off the loaded file's attention heads, by default and by `"method": "head"`; on a smaller image the digit chain answers, and a `point` asked of the heads is refused. Unset, the file's calibrated size: on Qwen4-35B-A3B 6,400 for its trellis file, 4,096 for its NVFP4 file, 6,400 for each uncensored file, up to 16,384, the largest image measured; the 27B's heads answer every image. A file with no calibrated heads ignores it.
+The image size, in image cells (merged image tokens: a 2,560 px square is 6,400), from which `/v1/decide` reads a `point` off the loaded file's attention heads, by default and by `"method": "head"`; on a smaller image the digit chain answers, and a `point` asked of the heads is refused. Unset, the file's calibrated size: on Qwen4-35B-A3B 6,400 for its trellis file, 4,096 for its NVFP4 file, 6,400 for each uncensored file. The largest image the heads answer on is the file's own, the largest size measured (16,384 on Qwen4-35B-A3B), and no field moves it: a value past it refuses the load. The 27B's heads answer every image unset; set, from this size up, with no largest. A file with no calibrated heads, and a load without vision, ignore it.
 
 ### `model.box_head_cells`
 
@@ -536,7 +536,7 @@ The image size, in image cells (merged image tokens: a 2,560 px square is 6,400)
 | Per model | `--qwen38-model-box-head-cells`, `--qwen38flashnext-model-box-head-cells`, `--qwen435ba3b-model-box-head-cells` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The same for a `box` read off the heads, in the `point`'s pass. Unset, the file's calibrated size: no Qwen4-35B-A3B file serves one, its head box having missed its floors, so set it serves an unmeasured box from that size; the 27B's answers every image by `"method": "head"`. A file with no calibrated heads ignores it.
+The same for a `box` read off the heads, in the `point`'s pass, on a file whose calibration serves one: it moves a size measured, never serves a box nobody measured. No Qwen4-35B-A3B file serves one, its head box having missed its floors, so there it does nothing and a `box` stays the chain's. The 27B's answers every image by `"method": "head"` unset, and from this size up set. A file with no calibrated heads, and a load without vision, ignore it.
 
 ### `model.describe_schema`
 

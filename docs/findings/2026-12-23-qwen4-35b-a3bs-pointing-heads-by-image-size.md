@@ -163,10 +163,10 @@ for `"method": "head"` alone, the default staying the chain. Otherwise it
 misses. As good as the chain is not enough: a reading level with the chain
 over both sets misses.
 
-#### A file's served size
+#### A file's head size
 
 For each reading and file, the smallest size at which it and every larger
-size pass: by beating the chain, its served size with no `method`; by either
+size pass: by beating the chain, its head size with no `method`; by either
 route, its size by name. If 4,096 px misses, it has none (`calibrate.py
 ladder`).
 
@@ -185,7 +185,7 @@ the number of scenes each set held by. #993's pass of the NVFP4 file at
 Last, each uncensored file is read with its standard file's calibration (the
 same pointing head, set and fallback cells), through the same harness
 (`IGNIS_POINT_ARTIFACT`), on the same fresh scenes, at every size from its
-standard file's served size up and only for the readings its standard file
+standard file's head size up and only for the readings its standard file
 passed, against the same floors and its own chain on the same scenes, by the
 same rule. Where it passes at each such size it may share that calibration,
 keyed to its own content hash; where it misses it keeps the chain. If the
@@ -334,7 +334,7 @@ over the chain on the rectangles.
 
 Each read with its standard file's calibration on the same fresh scenes, the
 `point` alone (the standard files passed no box), at every size from its
-standard file's served size up, against the same floors and its own chain.
+standard file's head size up, against the same floors and its own chain.
 The uncensored trellis file's content hash is `c05fa615...f834654e`.
 
 | file, size | set | n | point: set / chain (floor) | distance: set / chain | share AUC | held by: floor / chain |
@@ -356,7 +356,7 @@ The uncensored trellis file's content hash is `c05fa615...f834654e`.
 
 The uncensored NVFP4 file's content hash is `6aa9216c...a200453f`. The
 registered rule is read per size: a verdict at each size, and the file's
-served size by the same rule as its standard file's, the smallest size from
+head size by the same rule as its standard file's, the smallest size from
 which it and every larger size pass, never below its standard file's.
 
 | file | 4,096 px | 3,072 px | 2,560 px | 2,048 px | shares its standard file's calibration from |
@@ -364,7 +364,7 @@ which it and every larger size pass, never below its standard file's.
 | uncensored trellis | PASS | PASS | PASS | (below the trellis file's size) | 2,560 px (6,400 cells), as the trellis file |
 | uncensored NVFP4 | PASS | PASS | PASS | MISS: buttons 2 under the floor | 2,560 px (6,400 cells), one size above the NVFP4 file's |
 
-Both are recorded under their own content hash with their own served size
+Both are recorded under their own content hash with their own head size
 (`tools/pointing-scenes/pointing-heads-qwen4-c05fa615.json`,
 `pointing-heads-qwen4-6aa9216c.json`, written by `calibrate.py record`).
 
@@ -374,7 +374,7 @@ Once #1011 served the `point`, its GPU test
 (`crates/server/tests/qwen4_decide_heads_gpu.rs`) asked new scenes, seeds
 202612231101 to 202612231106, registered with the bars in the test before
 its run, through `/v1/decide` on the two served files, with #1020's served
-readout: at one size above each standard file's served size, a `point` with
+readout: at one size above each standard file's head size, a `point` with
 no `method` beside the same `point` by the chain under `"undetermined":
 "off"`, the prompt the chain was read on here; at one size below, a `point`
 with no `method`. The bars are this study's floors and rule. 2026-12-23, RTX
@@ -387,7 +387,7 @@ with no `method`. The bars are this study's floors and rule. 2026-12-23, RTX
 | NVFP4, 2,560 px | buttons | 240 | 237 / 219 (230) | +7 / +18 |
 | | rectangles | 240 | 240 / 236 (216) | +24 / +4 |
 
-Both pass. Below the served size every answer named the chain (trellis
+Both pass. Below the head size every answer named the chain (trellis
 2,048 px, 56 of 60 buttons inside; NVFP4 1,536 px, 54 of 60), and the heads
 asked by name there were refused. The trellis file's buttons cleared their
 floor by one scene again, as at 3,072 and 4,096 px above.
@@ -400,7 +400,7 @@ Observed, against the bars written before the run:
   below it.** On the trellis file it passes at 4,096, 3,072 and 2,560 px and
   misses at 2,048 px (228 of 240 buttons against a floor of 230); on the NVFP4
   file it passes at 4,096 down to 2,048 px and misses at 1,536 px (217 of
-  240). The served sizes are **2,560 px (6,400 image cells) on the trellis file
+  240). The head sizes are **2,560 px (6,400 image cells) on the trellis file
   and 2,048 px (4,096 cells) on the NVFP4 file**, up to the largest measured,
   4,096 px (16,384 cells).
 - **The uncensored files hold their standard file's calibration** from
@@ -441,7 +441,7 @@ Inferred, not measured:
   the NVFP4 file passes there by two over the floor, the trellis file misses
   by two under it, and the uncensored NVFP4 file by two under it too. On sets
   of 240 that is within what one seed's scenes move,
-  so the two served sizes say where each file passed on these scenes rather
+  so the two head sizes say where each file passed on these scenes rather
   than that the files differ.
 
 ## Implications
@@ -470,7 +470,7 @@ What a miss left that is worth another look:
   fit of them on this model's calibration scenes, registered and judged on
   fresh seeds, may lift the buttons past their floor. It already lands inside
   more boxes than the chain's box on every set.
-- **The point just under the served sizes**: at 2,048 px on the trellis file
+- **The point just under the head sizes**: at 2,048 px on the trellis file
   and 1,536 px on the NVFP4 file the heads still land inside more scenes than
   the chain that answers there today, and miss only the 27B's floor on the
   buttons (by 2 and 13). The floor is this spec's bar and stays; whether a

@@ -203,7 +203,7 @@ class CalibrateTest(unittest.TestCase):
 class SizesStudyTest(unittest.TestCase):
     """GitHub #1018's rules, written before its first run: one calibration
     over every size, the floors at the sizes between, the box read in the
-    point's pass, and a file's served size by its ladder."""
+    point's pass, and a file's head size by its ladder."""
 
     def test_one_calibration_is_chosen_on_the_scenes_of_every_size_pooled(self):
         # Two grids: 16x16 at 1,024 px and 24x24 at 1,536 px. On the first a

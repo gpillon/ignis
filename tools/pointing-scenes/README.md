@@ -14,7 +14,7 @@ and not a new study.
 | `c5_score.py` | The region rule, the argmax reading and the cross-validation `engine_score.py` imports (first written for the PyTorch vehicle's maps). Needs NumPy. |
 | `rectangles.py` | Large coloured rectangles among one to three distractors of other colours, asked for by colour -- the regime where an object's corner and its centre are different image tokens (spec 14). `--blank` writes five blank priors instead (grey, black, white, noise, gradient) for the fallback cells. Deterministic per `--seed`; sizes scale with `--side`. |
 | `ensemble_score.py` | Spec 14's head set: `select` chooses it (and the fallback cells) from harness dumps; `score` reads every scene with the anchored ensemble beside the anchor alone and the chain; `golden` writes the golden cases `crates/core/tests/fixtures/anchored_reading.json` holds the host rule to. Its `read_anchored` is the reading rule the server ships (`ignis_core::pointing::read_anchored`) — spec 14's, reading inside the image cell and with spec 15's allowance. Needs NumPy. |
-| `calibrate.py` | The calibration of a file's pointing head and head set, for Qwen4-35B-A3B's harness dumps (GitHub #993, #1018): each dump part reduced to compact features, then the fallback cells of each grid, one head and one set's thresholds chosen by cross-validation on the calibration scenes of every size pooled, fresh scenes read against the bars written before the run (the head box in the `point`'s own pass among them), and a file's served size by its ladder. See "Calibrating Qwen4-35B-A3B's heads" below. Needs NumPy. |
+| `calibrate.py` | The calibration of a file's pointing head and head set, for Qwen4-35B-A3B's harness dumps (GitHub #993, #1018): each dump part reduced to compact features, then the fallback cells of each grid, one head and one set's thresholds chosen by cross-validation on the calibration scenes of every size pooled, fresh scenes read against the bars written before the run (the head box in the `point`'s own pass among them), and a file's head size by its ladder. See "Calibrating Qwen4-35B-A3B's heads" below. Needs NumPy. |
 | `test_calibrate.py` | `calibrate.py` on synthetic dumps of Qwen4-35B-A3B's geometry with a planted head and set, on one grid and on two pooled, and the rules of GitHub #1018 (`python tools/pointing-scenes/test_calibrate.py`). |
 | `pointing-heads-4bdc7b13.json` | The head set chosen for the served NVFP4 27B (content hash `4bdc7b13...6542513`): anchor L39.h10, 96 heads over L31-L63, the fallback cells measured on the 32x32 and 128x128 grids. `ensemble_score.py select` reproduces it from the dumps named inside; it is compiled into `crates/core/src/pointing.rs` (`SERVED_NVFP4_27B_SET`). |
 | `pointing-heads-qwen4-c6e64547.json` | The calibration chosen for Qwen4-35B-A3B's trellis file (content hash `c6e64547...683d40508`) by GitHub #1018: pointing head L19.h4, 60 heads, the fallback cells of the six grids from 40x40 to 128x128, the `point` served from 6,400 image cells, no `box`, the held-out counts by grid. `calibrate.py choose` chooses it from the study's features and `calibrate.py record` writes it. |
@@ -159,7 +159,7 @@ digit chain
 (`docs/findings/2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md`),
 on its two standard files, the fresh sets read once on each down to the size
 the file's ladder ended at and again on the two uncensored files from their
-standard file's served size up; the commands, in full, are in that finding.
+standard file's head size up; the commands, in full, are in that finding.
 `s` is the side in px.
 
 | Set | Command | Role |
@@ -205,7 +205,7 @@ size is read. Hold it about 30 minutes a run.
    before any dump. `calibrate.py`'s `FLOORS` and `floors_at` are the 27B's
    floors at 1,024 and 4,096 px and, between, the higher of the two rates;
    `verdict` is the rule (beat the chain: at least its count on each set and
-   more over both); `ladder` is the served size.
+   more over both); `ladder` is the head size.
 3. **Build the harness once**, outside the lock:
    `CARGO_BUILD_JOBS=6 cargo test -p ignis-server --features cuda,attn-tap --test qwen4_attention_head_point_gpu --no-run`.
 4. **Dump the calibration sets**, every size, the `point` question, on the
@@ -251,7 +251,7 @@ size is read. Hold it about 30 minutes a run.
    `IGNIS_POINT_KINDS=point,box` (the `box` question only while the box's
    ladder runs: it gives the chain's box), reduce them (step 5), read them
    once, then the file's ladder says each reading's verdict by size, its
-   served size with no `method` and by name, and the size to dump next, or
+   head size with no `method` and by name, and the size to dump next, or
    that its ladder ended at its first miss:
 
    ```text
@@ -262,9 +262,9 @@ size is read. Hold it about 30 minutes a run.
    ```
 
 9. **A variant of a calibrated file** (an uncensored one): step 8 alone, with
-   its standard file's `heads.json`, at each size from that file's served size
+   its standard file's `heads.json`, at each size from that file's head size
    up and for the readings it passed, a verdict at each. Its own ladder over
-   those verdicts gives its served size by the same rule (the smallest size
+   those verdicts gives its head size by the same rule (the smallest size
    from which it and every larger size pass), never below its standard
    file's; where it passes nothing, it keeps the chain.
 10. **After a reasoning** (GitHub #1003): dump the scenes the head and the set
@@ -287,7 +287,7 @@ size is read. Hold it about 30 minutes a run.
     (`anchor`, `[backbone layer, query head]`), the set (`heads`), each
     grid's fallback cells (`fallback_cells`, `"<rows>x<cols>"` to row-major
     cells, the first and the last always among them), the file's
-    `artifact_content_hash`, the served sizes (`served.point`,
+    `artifact_content_hash`, the head sizes (`served.point`,
     `served.box`: `default_cells` with no `method`, `named_cells` by name,
     `largest_cells` measured, or `null` where nothing passed; an image cell
     is 32 px, so a side of `s` px is `(s / 32)` squared cells), the

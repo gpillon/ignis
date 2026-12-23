@@ -118,6 +118,11 @@ pub enum LoadError {
     RouteUnsupported(String),
     /// The GPU load itself failed (`ignis.model.load_failed`).
     LoadFailed(String),
+    /// `model.point_head_cells` or `model.box_head_cells` is set past the
+    /// largest image the loaded file's heads were measured to answer on
+    /// (`ignis.config.head_cells_unmeasured`, GitHub #1011): it would serve
+    /// a size nobody measured. The refusal names the field and the bound.
+    HeadCellsUnmeasured(String),
     /// A host plan refused the load -- Flash-Next's, or the 27B's (ADR
     /// 0062): not enough RAM for its pinned lines and the margin
     /// (`ignis.model.load_failed`; the lines in bytes are
@@ -177,6 +182,7 @@ impl std::fmt::Display for LoadError {
             | Self::VisionProcessorInvalid(message)
             | Self::RouteUnsupported(message)
             | Self::Dflash2Drafter(message)
+            | Self::HeadCellsUnmeasured(message)
             | Self::LoadFailed(message) => write!(f, "{message}"),
             Self::VisionCompanion(refusal) => write!(f, "{refusal}"),
             Self::HostPlan(refusal) => write!(f, "{refusal}"),
@@ -221,6 +227,9 @@ impl LoadError {
                 tracing::error!(name: "ignis.config.thinking_budget_inert", %error, "{outcome}")
             }
             Self::ThinkingInvalid(error) => tracing::error!(name: "ignis.config.thinking_invalid", %error, "{outcome}"),
+            Self::HeadCellsUnmeasured(error) => {
+                tracing::error!(name: "ignis.config.head_cells_unmeasured", %artifact, %error, "{outcome}")
+            }
             Self::VisionProcessorInvalid(error) => {
                 tracing::error!(name: "ignis.vision.processor_invalid", %error, "{outcome}")
             }
@@ -439,6 +448,18 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     };
     crate::thinking::validate_defaults(&defaults, &provider.thinking_capabilities())
         .map_err(LoadError::ThinkingInvalid)?;
+    // GitHub #1011: a head size past the largest its file's heads were
+    // measured on, before anything loads.
+    if config.vision.is_some() && (config.point_head_cells.is_some() || config.box_head_cells.is_some()) {
+        let hash = ignis_artifact::Reader::open(artifact)
+            .map(|reader| ignis_core::ArtifactHash::from_bytes(reader.content_hash()))
+            .map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
+        if let Some(calibration) = ignis_core::pointing::calibration(hash) {
+            calibration
+                .with_head_cells(config.point_head_cells, config.box_head_cells)
+                .map_err(|refused| head_cells_unmeasured(&config, refused))?;
+        }
+    }
 
     Ok(PreparedModel {
         artifact: artifact.to_path_buf(),
@@ -581,14 +602,31 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
         .with_source(crate::ModelSource { artifact, model })
         .with_adapted(adapted)
         .with_expert_context(expert_context)
-        .with_decision_temperature(f64::from(config.decision_temperature_milli) / 1000.0)
-        .with_head_cells(config.point_head_cells, config.box_head_cells);
+        .with_decision_temperature(f64::from(config.decision_temperature_milli) / 1000.0);
+    // GitHub #1011: the head sizes, which only a load that sees reads
+    // (`prepare_model` refused one past its file's largest).
+    if config.vision.is_some() {
+        active = active
+            .with_head_cells(config.point_head_cells, config.box_head_cells)
+            .map_err(|refused| head_cells_unmeasured(&config, refused))?;
+    }
     if let Some(acquirer) = acquirer {
         active = active.with_media(acquirer);
     }
     // GitHub #1012: a `locate`'s cuts and lengths, where the load sets them.
     active = active.with_locate_settings(config.locate.settings());
     Ok(LoadedModel { model: active, reservations })
+}
+
+/// The refusal of a head size past the largest image its reading was
+/// measured on (GitHub #1011), naming the field as the operator gave it and
+/// the bound.
+fn head_cells_unmeasured(config: &crate::config::Config, refused: ignis_core::pointing::HeadCellsUnmeasured) -> LoadError {
+    let field = config.basis.resolution().spelled("model", &format!("{}_head_cells", refused.reading));
+    LoadError::HeadCellsUnmeasured(format!(
+        "`{field}` is {} image cells, past the {} the loaded file's heads were measured to answer a {} on (the largest size measured); set it at most {}, or leave it unset for the file's own size",
+        refused.cells, refused.largest_cells, refused.reading, refused.largest_cells
+    ))
 }
 
 /// `provider` with the vision processor a `--vision-enabled` load serves,

@@ -522,15 +522,21 @@ config_group! {
         /// "head"`; on a smaller image the digit chain answers, and a `point`
         /// asked of the heads is refused. Unset, the file's calibrated size:
         /// on Qwen4-35B-A3B 6,400 for its trellis file, 4,096 for its NVFP4
-        /// file, 6,400 for each uncensored file, up to 16,384, the largest
-        /// image measured; the 27B's heads answer every image. A file with
-        /// no calibrated heads ignores it.
+        /// file, 6,400 for each uncensored file. The largest image the heads
+        /// answer on is the file's own, the largest size measured (16,384 on
+        /// Qwen4-35B-A3B), and no field moves it: a value past it refuses
+        /// the load. The 27B's heads answer every image unset; set, from
+        /// this size up, with no largest. A file with no calibrated heads,
+        /// and a load without vision, ignore it.
         point_head_cells: Opt<ImageCells> = None, at_least(1), VISION_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
-        /// The same for a `box` read off the heads, in the `point`'s pass.
-        /// Unset, the file's calibrated size: no Qwen4-35B-A3B file serves
-        /// one, its head box having missed its floors, so set it serves an
-        /// unmeasured box from that size; the 27B's answers every image by
-        /// `"method": "head"`. A file with no calibrated heads ignores it.
+        /// The same for a `box` read off the heads, in the `point`'s pass,
+        /// on a file whose calibration serves one: it moves a size measured,
+        /// never serves a box nobody measured. No Qwen4-35B-A3B file serves
+        /// one, its head box having missed its floors, so there it does
+        /// nothing and a `box` stays the chain's. The 27B's answers every
+        /// image by `"method": "head"` unset, and from this size up set. A
+        /// file with no calibrated heads, and a load without vision, ignore
+        /// it.
         box_head_cells: Opt<ImageCells> = None, at_least(1), VISION_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// Whether structured output describes a `json_schema` request's
         /// schema to the model, in a block after the conversation where the
