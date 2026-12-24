@@ -25,6 +25,13 @@ impl FollowerSteps {
         Self(std::array::from_fn(|step| std::array::from_fn(|prefix| self.0[step][prefix] - before.0[step][prefix])))
     }
 
+    /// Whether every heads reading and every `found` step claimed the prompt
+    /// kept for it: what a `locate` holds to on a server with no other
+    /// traffic, whatever number of questions one request asks.
+    pub fn locates_all_claimed(&self) -> bool {
+        self.0[..2].iter().all(|&[_, lost, unkept]| lost == 0 && unkept == 0)
+    }
+
     /// Each step that was asked, "claimed/lost/unkept".
     pub fn line(&self) -> String {
         let named = ["readings", "found steps", "reasoned reads"];

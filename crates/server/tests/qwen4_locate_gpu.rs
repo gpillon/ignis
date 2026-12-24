@@ -59,7 +59,8 @@
 //! Prints the loaded file's content hash, the one its calibration is looked
 //! up by, then, per file and route, each floor's hits over its questions and
 //! the wall time, and how many of the route's **follower steps** claimed the
-//! prompt an earlier request of their question kept (GitHub #1025). `IGNIS_QWEN4_LOCATE_KINDS` (a comma list of `log` and
+//! prompt an earlier request of their question kept (GitHub #1025), which
+//! every one must: a floor is held on the readings its study made. `IGNIS_QWEN4_LOCATE_KINDS` (a comma list of `log` and
 //! `records`) asks those kinds alone; unset, every kind the file serves. So
 //! GitHub #1022 checked the uncensored NVFP4 file, loaded under the standard
 //! file's name, on its records alone. Machine-local: CI has neither the
@@ -350,6 +351,7 @@ async fn judge(
     println!("{line} {seconds:.0} s");
     let followed = FollowerSteps::of(server).since(before);
     println!("{file} {} {}: {}", kind.label(), compression.label(), followed.line());
+    assert!(followed.locates_all_claimed(), "{file} {}: a follower step read its whole prompt: {}", kind.label(), followed.line());
     holds
 }
 

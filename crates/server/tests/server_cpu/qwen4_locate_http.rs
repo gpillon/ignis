@@ -423,6 +423,147 @@ async fn a_decisions_follower_steps_are_counted_by_what_they_claimed() {
     }
 }
 
+/// Twenty records questions of one request, each over an array of its own, so
+/// each asks its `choice` over records no other question's does.
+fn twenty() -> String {
+    let array = |n: usize| {
+        let items: Vec<String> =
+            (0..12).map(|i| format!(r#"{{"id":{i},"name":"worker {i} of team {n}","status":"it ran on node{n} today"}}"#)).collect();
+        format!(r#""a{n}":[{}]"#, items.join(","))
+    };
+    let state: Vec<String> = (0..20).map(array).collect();
+    let questions: Vec<String> = (0..20)
+        .map(|n| format!(r#""q{n}":{{"type":"locate","instructions":"which one failed","kind":"records","within":"/a{n}"}}"#))
+        .collect();
+    format!(r#"{{"state":{{{}}},"questions":{{{}}}}}"#, state.join(","), questions.join(","))
+}
+
+/// GitHub #1025: a request of twenty questions, over the lanes and retained
+/// slots this model loads with, and over as few slots as two, does not lose
+/// its own prefixes: every question's `found` claims the records its
+/// `choice` kept, whatever its other questions keep meanwhile.
+#[tokio::test]
+async fn twenty_questions_of_one_request_do_not_lose_each_others_prefixes() {
+    use ignis_server::metrics::{FollowerPrefix, FollowerStep};
+    let family = ModelFamily::Qwen4_35bA3b;
+    let lanes = family.default_decode_lanes();
+    for slots in [family.default_retained_host_slots(lanes), 2] {
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig { model: "test-model".into(), max_in_flight: lanes as usize, retained_slots: slots, ..SchedulerConfig::default() },
+            compute(NVFP4) as Arc<dyn ignis_core::Compute>,
+        );
+        let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(ReasoningTemplate)).with_family(family).with_metrics();
+        let (status, response) = decide(&server.app(), &twenty()).await;
+        assert_eq!(status, 200, "{response}");
+        let metrics = server.metrics.clone().expect("metrics on");
+        for step in [FollowerStep::Reading, FollowerStep::Found] {
+            assert_eq!(metrics.follower_steps(step, FollowerPrefix::Claimed), 20, "{slots} slots, {step:?}: claimed");
+        }
+        for n in 0..20 {
+            assert_eq!(response["answers"][format!("q{n}")]["type"], "locate", "{slots} slots: {response}");
+        }
+    }
+}
+
+/// A server of `family` over `compute` with one retained slot, and that slot
+/// held by a request still generating: nothing a decision asks is kept for
+/// its next request until [`Held::let_go`].
+struct Held {
+    server: Server,
+    holder: ignis_core::types::RequestId,
+    events: ignis_server::engine::EventStream,
+}
+
+impl Held {
+    async fn over(compute: Arc<MockCompute>, family: ModelFamily) -> Self {
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig {
+                model: "test-model".into(),
+                retained_slots: 1,
+                max_sequence_tokens: 8_000_000,
+                kv_capacity_pages: 1_000_000,
+                ..SchedulerConfig::default()
+            },
+            compute as Arc<dyn ignis_core::Compute>,
+        );
+        let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(ReasoningTemplate))
+            .with_family(family)
+            .with_decide(DecideGroup { thinking_budget: 3, ..DecideGroup::default() })
+            .with_metrics();
+        let input = ignis_core::types::RequestInput {
+            decision: None,
+            constrained: None,
+            forced_literal: None,
+            grammar: None,
+            warm_up: false,
+            multimodal: None,
+            opener_tokens: None,
+            user_turn_tokens: None,
+            system_block_tokens: Some(48),
+            reuse_boundaries: Vec::new(),
+            model: "test-model".into(),
+            tokens: (0..64).collect(),
+            params: ignis_core::types::DecodeParams { max_tokens: Some(7_000_000), ..Default::default() },
+        };
+        let engine = server.active().text_engine().clone();
+        let (holder, mut events) = engine.submit(input, ignis_core::types::RequestClass::Interactive).await.expect("admitted");
+        while !matches!(events.recv().await.expect("it generates"), ignis_core::types::SchedEvent::Token { .. }) {}
+        Self { server, holder, events }
+    }
+
+    fn lost(&self) -> u64 {
+        use ignis_server::metrics::{FollowerPrefix, FollowerStep};
+        self.server.metrics.as_ref().expect("metrics on").follower_steps(FollowerStep::Found, FollowerPrefix::Lost)
+    }
+
+    async fn let_go(&mut self) {
+        self.server.active().text_engine().cancel(self.holder);
+        while self.events.recv().await.is_some() {}
+    }
+}
+
+/// GitHub #1025: a follower step that finds the prompt kept for it gone
+/// refuses its question by name, retryable, rather than read its whole
+/// prompt: here the `choice` that picks finds no slot to keep its text in for
+/// the yes/no on its pick. The same question is answered once a slot is free.
+#[tokio::test]
+async fn a_follower_step_whose_prefix_is_gone_is_refused_by_name_and_answers_on_a_retry() {
+    let mut held = Held::over(compute(TRELLIS), ModelFamily::Qwen4_35bA3b).await;
+    let app = held.server.app();
+    let asked = body(&log(3, 4), "");
+    let (status, response) = decide(&app, &asked).await;
+    let answer = &response["answers"]["q"];
+    assert_eq!((status, answer["code"].as_str()), (200, Some("locate_prefix_lost")), "{response}");
+    assert!(answer["message"].as_str().unwrap().contains("retry"), "{answer}");
+    assert!(answer.get("segment").is_none() && answer.get("found").is_none(), "no answer from the whole prompt: {answer}");
+    assert_eq!(held.lost(), 1);
+
+    held.let_go().await;
+    let (status, response) = decide(&app, &asked).await;
+    assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{response}");
+}
+
+/// The 27B's too, and asked with an effort: the reasoning of its "none"
+/// variant and of its yes/no is what reads the text the `choice` kept, so
+/// each is stopped as it begins, and what was written is billed.
+#[tokio::test]
+async fn a_reasoned_follower_step_whose_prefix_is_gone_is_refused_as_its_reasoning_begins() {
+    let the_27b = ignis_core::locate::calibrated_artifacts().next().expect("the 27B");
+    let mock = Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity { artifact: the_27b, ..ignis_core::BlobIdentity::UNSET }));
+    let mut held = Held::over(mock, ModelFamily::Qwen38_27b).await;
+    let app = held.server.app();
+    let asked = body(&log(3, 4), r#","reasoning_effort":"low""#);
+    let (status, response) = decide(&app, &asked).await;
+    assert_eq!((status, response["answers"]["q"]["code"].as_str()), (200, Some("locate_prefix_lost")), "{response}");
+    assert_eq!(held.lost(), 2, "the none variant and the yes/no");
+    let written = response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().expect("the choice reasoned");
+    assert!((3..=5).contains(&written), "the choice's reasoning, and a token at most of each stopped one: {response}");
+
+    held.let_go().await;
+    let (status, response) = decide(&app, &asked).await;
+    assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{response}");
+}
+
 /// A field moves its file's value: a length shorter than the target
 /// refuses it, a cut of 1 leaves every answer unnamed with its ranking kept.
 /// On a route with no `found`, a cut does nothing; on the 27B, which keeps

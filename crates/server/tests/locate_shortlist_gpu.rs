@@ -245,7 +245,9 @@ async fn ask_the_fixture(harness: &Harness, effort: Option<&str>) {
         let started = Instant::now();
         let (status, response) = decide(harness.app(), body.to_string()).await;
         assert_eq!(status, 200, "{name}: {response}");
-        println!("{name}: {}", harness.followed().since(before).line());
+        let followed = harness.followed().since(before);
+        println!("{name}: {}", followed.line());
+        assert!(followed.locates_all_claimed(), "{name}: a follower step read its whole prompt");
         println!("{name}: {:.1} s, {}", started.elapsed().as_secs_f64(), response["usage"]);
         for question in questions {
             let id = question["id"].as_str().unwrap();
@@ -263,8 +265,8 @@ async fn ask_the_fixture(harness: &Harness, effort: Option<&str>) {
 }
 
 /// GitHub #1025: twenty questions over one array, each asking its `choice`
-/// and then its "none" variant over the records the `choice` kept: how many
-/// of those claim them while the request's other questions keep theirs.
+/// and then its "none" variant over the records the `choice` kept: every one
+/// claims them, whatever the request's other questions keep.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "GPU profile: loads the served artifact"]
 async fn twenty_questions_over_one_array_each_name_their_record() {
@@ -275,6 +277,7 @@ async fn twenty_questions_over_one_array_each_name_their_record() {
     let (status, response) = decide(harness.app(), json!({"state": records(80, 53), "questions": asked}).to_string()).await;
     assert_eq!(status, 200, "{response}");
     println!("twenty questions: {}", harness.followed().line());
+    assert!(harness.followed().locates_all_claimed(), "the request's own questions took each other's prefixes");
     for n in 0..20 {
         judge(&format!("q{n}"), &response["answers"][format!("q{n}")], Some(n * 4));
     }

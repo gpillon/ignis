@@ -1095,6 +1095,13 @@ The **reuse boundary** at the longest common prefix of a decision fan-out's
 rendered questions, computed before the first is submitted. Kept only until
 that fan-out ends.
 
+**Follower step**:
+A request a decision asks after an earlier one of its own, over the prompt
+that one kept: a `locate`'s heads reading over its content-free baseline, the
+request its `found` is read from over its labelled `choice`'s candidates, a
+reasoned question's read over its reasoning's prompt. Not a fan-out's
+follower, which is another question of the same request.
+
 **Observed fork**:
 A **reuse boundary** at the end of the longest run of leading content parts
 that a recent decision `state` also began with, keyed by the **match key**

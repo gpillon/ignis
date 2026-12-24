@@ -980,22 +980,6 @@ pub(super) async fn answer_all(
     // kept until every step is answered.
     let _reasoning_prompts_kept: Vec<_> =
         lasts.iter_mut().flatten().filter_map(|last| keep_reasoning_prompts(server, &mut last.prompts)).collect();
-    // Every question's plain `choice` first — each keeps its candidates'
-    // text — then its "none" variant and its yes/no, or its `choice` under
-    // `hidden`, which claim it.
-    let mut leaders = Vec::new();
-    let mut followers = Vec::new();
-    for (index, last) in lasts.iter_mut().enumerate() {
-        let Some(last) = last else {
-            continue;
-        };
-        for (n, ready) in std::mem::take(&mut last.prompts).into_iter().enumerate() {
-            match n {
-                0 => leaders.push((index * STEPS + n, ready)),
-                _ => followers.push((index * STEPS + n, ready)),
-            }
-        }
-    }
     let mut replies: HashMap<(usize, usize), Answer> = HashMap::new();
     let mut reasonings: HashMap<(usize, usize), Reasoning> = HashMap::new();
     let mut take = |answered: Vec<(usize, Reply)>, replies: &mut HashMap<(usize, usize), Answer>| {
@@ -1011,40 +995,60 @@ pub(super) async fn answer_all(
             replies.insert(step, answer);
         }
     };
-    let answered = {
-        let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
-        let leaders: Vec<_> = leaders.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
-        in_waves(server, leaders, class).await
-    };
-    take(answered, &mut replies);
-    // GitHub #1012: the yes/no on each pick, once its `choice` has picked,
-    // over the same labelled text — a follower that claims it.
-    for (index, (question, last)) in questions.iter_mut().zip(lasts.iter_mut()).enumerate() {
-        let Some(last) = last.as_mut().filter(|_| question.route.found == FoundRule::Picked) else {
-            continue;
-        };
-        // A `choice` that failed is the question's failure, which
-        // `assemble` reads.
-        let Some(Ok((p, _))) = replies.get(&(index, 0)).map(|reply| probabilities(reply, &last.labels)) else {
-            continue;
-        };
-        let step = picked_step(&question.id, &question.instruction, &last.labels[pick(&p)], &server.active().alphabet);
-        match render(server, &last.evidence, &step, model.clone(), false).await {
-            Ok(ready) => {
-                spent = spent.saturating_add(ready.prompt_tokens);
-                question.tokens = question.tokens.saturating_add(ready.prompt_tokens);
-                followers.push((index * STEPS + last.steps.len(), ready));
-                last.steps.push(step);
+    // A few questions at a time (GitHub #1025, [`group_width`]): each one's
+    // plain `choice` first, which keeps its candidates' text, then its "none"
+    // variant and its yes/no, or its `choice` under `hidden`, which claim it
+    // before the next questions' `choice`s take the retained slots.
+    let asked: Vec<usize> = (0..count).filter(|&index| lasts[index].is_some()).collect();
+    for group in asked.chunks(group_width(server)) {
+        let mut leaders = Vec::new();
+        let mut followers = Vec::new();
+        for &index in group {
+            let last = lasts[index].as_mut().expect("asked");
+            for (n, ready) in std::mem::take(&mut last.prompts).into_iter().enumerate() {
+                match n {
+                    0 => leaders.push((index * STEPS + n, ready)),
+                    _ => followers.push((index * STEPS + n, ready)),
+                }
             }
-            Err(refusal) => question.fail(failed(refusal.code, refusal.message)),
         }
+        let answered = {
+            let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
+            let leaders: Vec<_> = leaders.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
+            in_waves(server, leaders, class).await
+        };
+        take(answered, &mut replies);
+        // GitHub #1012: the yes/no on each pick, once its `choice` has
+        // picked, over the same labelled text — a follower that claims it.
+        for &index in group {
+            let question = &mut questions[index];
+            let Some(last) = lasts[index].as_mut().filter(|_| question.route.found == FoundRule::Picked) else {
+                continue;
+            };
+            // A `choice` that failed is the question's failure, which
+            // `assemble` reads.
+            let Some(Ok((p, _))) = replies.get(&(index, 0)).map(|reply| probabilities(reply, &last.labels)) else {
+                continue;
+            };
+            let step = picked_step(&question.id, &question.instruction, &last.labels[pick(&p)], &server.active().alphabet);
+            match render(server, &last.evidence, &step, model.clone(), false).await {
+                Ok(ready) => {
+                    spent = spent.saturating_add(ready.prompt_tokens);
+                    question.tokens = question.tokens.saturating_add(ready.prompt_tokens);
+                    followers.push((index * STEPS + last.steps.len(), ready));
+                    last.steps.push(step);
+                }
+                Err(refusal) => question.fail(failed(refusal.code, refusal.message)),
+            }
+        }
+        let answered = {
+            let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
+            let followers: Vec<_> =
+                followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::StepOnPrefix(step_of(slot)))).collect();
+            in_waves(server, followers, class).await
+        };
+        take(answered, &mut replies);
     }
-    let answered = {
-        let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
-        let followers: Vec<_> = followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::StepOnPrefix(step_of(slot)))).collect();
-        in_waves(server, followers, class).await
-    };
-    take(answered, &mut replies);
 
     let mut out = Vec::with_capacity(count);
     for (index, (mut question, last)) in questions.into_iter().zip(lasts).enumerate() {
@@ -1072,6 +1076,18 @@ pub(super) async fn answer_all(
 /// The most steps a last request asks: the plain `choice`, its "none" variant
 /// and the yes/no.
 const STEPS: usize = 3;
+
+/// How many questions' last requests are asked together (GitHub #1025): a
+/// wave ([`super::fan_out_width`]), and no more than the load's retained
+/// slots hold. A step keeps its evidence in one slot and, while it runs, its
+/// prompt's last page in another, so two are counted for each.
+fn group_width(server: &crate::Server) -> usize {
+    let wave = super::fan_out_width(server);
+    match server.active().text_engine().retained_prefix_slots() as usize {
+        0 => wave,
+        slots => wave.min((slots / 2).max(1)),
+    }
+}
 
 /// What question `index`'s last request reasoned (GitHub #1003), taken out of
 /// `reasonings`: every step's tokens, and its plain `choice`'s text.

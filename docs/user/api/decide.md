@@ -665,6 +665,20 @@ several sentences a two-part answer needs.
   window is read as its own prefill, with the window alone as its state. A
   window's prefix is kept while the questions over it run, so a second
   question over the same text costs its own short prefills, not the text's.
+- **A step that finds its prompt gone is refused, not read again.** Where
+  `found` is read by a request of its own (the "none" variant, a yes/no, the
+  undetermined option asked apart), that request claims the candidates the
+  labelled `choice` kept. From 0.12.2, on every model, one that finds them
+  gone, their retained slot given up to other requests meanwhile or none free
+  to keep them, answers its question with the error `locate_prefix_lost`:
+  read whole, the same prompt can give another `found`. Retry it
+  ([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
+  The questions of one request do not do this to each other, however many
+  they are: each one's steps finish before the next ones' take the slots. On
+  a load that keeps no retained prefix (`--reuse-prompt off`, or no slot)
+  every step reads its whole prompt, and none is refused for it.
+  `ignis_decide_follower_steps_total` counts them
+  ([metrics](../reference/metrics.md)).
 - **Every prefill is billed**: `usage.input_tokens` counts windows, their
   content-free baselines, a fold's levels and every `choice`; `output_tokens`
   is 0 unless the `locate` reasons
@@ -761,7 +775,8 @@ So on such a load a `locate` over records is refused before any prefill
 With the slots on, a records question that finds no prefix of its baseline's
 left to claim (its slot given up to other requests meanwhile, or none free)
 read its whole prompt, and answers with an error, `locate_prefix_lost`,
-rather than from that reading: retry it
+rather than from that reading, as a yes/no on the pick or an undetermined
+option asked apart does that finds the `choice`'s candidates gone: retry it
 ([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
 
 Refused before any prefill, `422`, on this model:

@@ -1005,13 +1005,22 @@ prefill, each by its code
 
 ### A `locate` answers `locate_prefix_lost`
 
-From 0.12.2, on Qwen4-35B-A3B, as an answer's `error` with `200`: a
-`locate` over records read its whole prompt because the prefix its
-content-free baseline kept in a retained slot was gone when its question came
-to claim it (given up to other requests, or none was free), and records were
-measured only on that prefix. Retry the question; a server under heavy reuse
-load keeps more slots with `--reuse-retained-host`
+From 0.12.2, as an answer's `error` with `200`: one of the `locate`'s
+requests came to claim a prompt an earlier one of the same question had kept
+in a retained slot, and found it gone (given up to other requests, or no slot
+was free to keep it). A whole prompt reads otherwise than a kept one, so the
+question is not answered from it. The message says which request it was:
+
+- **the heads' reading** of records on Qwen4-35B-A3B, over what its
+  content-free baseline kept: records were measured only on that prefix;
+- **the step `found` is read from**, on any model, over the candidates the
+  labelled `choice` kept.
+
+Retry the question. The questions of one request do not take each other's
+slots, so this comes from other traffic: a server under heavy reuse load keeps
+more with `--reuse-retained-host`
 ([a locate on Qwen4-35B-A3B](api/decide.md#a-locate-on-qwen4-35b-a3b)).
+`ignis_decide_follower_steps_total{prefix="lost"}` says how often it happens.
 
 ### WARN `ignis.structured.vocabulary_unreadable`
 

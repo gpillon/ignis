@@ -5148,7 +5148,11 @@ enum Collect<'a> {
     Step(&'a PreparedQuestion),
     /// GitHub #1025: a [`Collect::Step`] asked once the shortlist's last
     /// labelled `choice` has picked, over the prompt that `choice` kept: a
-    /// **follower step**.
+    /// **follower step**. One that finds it gone would read its whole prompt,
+    /// which reads otherwise than a claimed one, and fails
+    /// (`locate_prefix_lost`) instead; where nothing is ever kept
+    /// ([`kept_block`]) it reads its whole prompt, as every question of such
+    /// a load does.
     StepOnPrefix(&'a PreparedQuestion),
     Rows,
     /// A reading over the prefix an earlier one of the same `locate` kept, a
@@ -5198,6 +5202,9 @@ enum Wrote {
     /// ended any other way is closed for it.
     /// `reused` is what its prompt claimed of one kept before it.
     Done { tokens: Vec<TokenId>, closed: bool, reused: u32 },
+    /// It had to claim a prompt kept before it, and that was gone: stopped at
+    /// the first token it wrote, if any.
+    PrefixLost { written: u32, reused: u32 },
 }
 
 impl Reply {
@@ -5304,11 +5311,17 @@ async fn ask(
     let submitted = match &ready.reasoned {
         None => engine.submit_with_media(ready.input.clone(), class, ready.media).await,
         Some(plan) => {
-            let (tokens, closed, reused) = match write_reasoning(&engine, &ready.input, plan.think_end, class, ready.media, asked).await {
+            let must = if matches!(collect, Collect::StepOnPrefix(_)) { kept } else { 0 };
+            let (tokens, closed, reused) = match write_reasoning(&engine, &ready.input, plan.think_end, class, ready.media, asked, must).await {
                 Wrote::Full => return Attempt::Full(ready),
                 Wrote::Failed { answer, written } => {
                     let wrote = (written > 0).then(|| Reasoning { written, fed: 0, text: String::new() });
                     return Attempt::Answered(Reply::failed(collect, answer).carrying(wrote));
+                }
+                Wrote::PrefixLost { written, reused } => {
+                    count_follower(server, crate::metrics::FollowerStep::Found, kept, reused);
+                    let wrote = (written > 0).then(|| Reasoning { written, fed: 0, text: String::new() });
+                    return Attempt::Answered(Reply::failed(collect, step_prefix_lost()).carrying(wrote));
                 }
                 Wrote::Done { tokens, closed, reused } => (tokens, closed, reused),
             };
@@ -5365,6 +5378,13 @@ async fn ask(
             }
             (None, Some(step)) => count_follower(server, step, kept, decided.reused),
             (None, None) => {}
+        }
+    }
+    // GitHub #1025: a reasoned step's reasoning has claimed it above.
+    if let (Collect::StepOnPrefix(_), None, Ok(decided)) = (collect, &ready.reasoned, &decided) {
+        if decided.reused < kept {
+            guard.completed();
+            return Attempt::Answered(reply(Reply::Answer(step_prefix_lost())));
         }
     }
     // GitHub #275: a `locate`'s completion, or its baseline's, carries the
@@ -5476,6 +5496,8 @@ async fn ask(
 /// it is written after, submitted as a request that generates, read until
 /// the model writes `think_end` — and released there — or the request ends,
 /// at its limit or on the model's end of turn, by `deadline`, the question's.
+/// One that claimed fewer than `must` tokens of a prompt kept before it is
+/// stopped as it begins ([`Wrote::PrefixLost`]).
 async fn write_reasoning(
     engine: &crate::engine::Engine,
     input: &ignis_core::types::RequestInput,
@@ -5483,6 +5505,7 @@ async fn write_reasoning(
     class: ignis_core::types::RequestClass,
     media: Option<crate::media::MediaStats>,
     deadline: tokio::time::Instant,
+    must: u32,
 ) -> Wrote {
     use ignis_core::types::{FinishReason, SchedEvent};
     let (id, mut events) = match engine.submit_with_media(input.clone(), class, media).await {
@@ -5498,6 +5521,10 @@ async fn write_reasoning(
         match tokio::time::timeout_at(deadline, events.recv()).await {
             Ok(Some(SchedEvent::Token { token, .. })) => {
                 tokens.push(token);
+                if reused < must {
+                    guard.stop(written(&tokens));
+                    return Wrote::PrefixLost { written: written(&tokens), reused };
+                }
                 if token == think_end {
                     guard.stop(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
                     return Wrote::Done { tokens, closed: true, reused };
@@ -5510,6 +5537,9 @@ async fn write_reasoning(
             }
             Ok(Some(SchedEvent::Done { .. })) => {
                 guard.completed();
+                if reused < must {
+                    return Wrote::PrefixLost { written: written(&tokens), reused };
+                }
                 return Wrote::Done { tokens, closed: false, reused };
             }
             Ok(Some(other)) => reused = reused.max(crate::engine::reused_prompt_tokens(&other).unwrap_or(0)),
@@ -5637,6 +5667,16 @@ fn no_image() -> Answer {
     failed(
         "state_carries_no_image",
         "a point or a box is a place on an image, and this `state` carried none".to_owned(),
+    )
+}
+
+/// The answer of a `locate` whose `found` step finds the prompt its labelled
+/// `choice` kept gone (GitHub #1025). The heads reading's code, as a caller
+/// does the same about either: ask again.
+fn step_prefix_lost() -> Answer {
+    failed(
+        "locate_prefix_lost",
+        "the step this `locate` reads its `found` from found the prompt its labelled `choice` kept gone (its retained slot was given up to another request meanwhile, or none was free to keep it), and a whole prompt reads otherwise than a kept one; retry".to_owned(),
     )
 }
 
