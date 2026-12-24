@@ -979,7 +979,7 @@ pub fn locate_summary(calibration: Option<ignis_core::locate::LocateCalibration>
 
 /// What the `ignis.decide.locate` event says of one kind read one way
 /// (GitHub #1012): `refused`, or its arm, its `found` rule and cut and its
-/// length — `shortlist found=undetermined cut=0.002994983996525924 segments=10500`.
+/// length — `shortlist found=undetermined cut=0.9929252313509408 segments=10500`.
 pub fn route_summary(route: Option<ignis_core::locate::Route>) -> String {
     let Some(route) = route else {
         return "refused".to_owned();

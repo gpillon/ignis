@@ -65,11 +65,9 @@
 //! **The logs' cuts** are GitHub #1029's: each route's `found` rule as GitHub
 //! #1019 chose it, its cut moved from the smallest that flags the study's
 //! rates to the largest that keeps every right pick of the same calibration
-//! (`tools/locate-sets/log_cuts.py`).
-//!
-//! **A registered arm the file does not serve yet** takes its route's place
-//! for the test's load alone ([`registered`]), so nothing a caller sees
-//! changes before a verdict.
+//! (`tools/locate-sets/log_cuts.py`). Registered with the floors before their
+//! run on these questions, they held every one on both files
+//! (`docs/findings/2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md`).
 //!
 //! `IGNIS_QWEN4_LOCATE_ANSWERS` names a file each answer is appended to, one
 //! JSON line a question (its pick, its `found`, whether a segment was named),
@@ -101,7 +99,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
-use ignis_core::locate::{Compression, FoundRule, Kind, LocateCalibration, Narrowing, Route, Routes};
+use ignis_core::locate::{Compression, FoundRule, Kind, Narrowing, Route};
 use serde_json::{Value as JsonValue, json};
 use tower::ServiceExt;
 
@@ -140,26 +138,6 @@ const RECORDS_APART: Route = Route {
     whole_prompt: false,
 };
 
-/// GitHub #1029's cuts, as registered before their run
-/// (`docs/findings/2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md`):
-/// a log read whole, then a folded one, on each file.
-const TRELLIS_LOG_CUTS: (f64, f64) = (0.9929252313509408, 0.3924370344220374);
-const NVFP4_LOG_CUTS: (f64, f64) = (0.999148033621232, 0.19656610558203003);
-
-/// `served` with the arms registered for the file `name` in place of the
-/// routes they are judged against; a route the file does not serve stays
-/// unserved.
-fn registered(name: &str, served: LocateCalibration) -> LocateCalibration {
-    let routes = served.routes;
-    let (whole, folded) = if name == "trellis" { TRELLIS_LOG_CUTS } else { NVFP4_LOG_CUTS };
-    let routes = Routes {
-        log: routes.log.map(|route| Route { cut: whole, ..route }),
-        folded_log: routes.folded_log.map(|route| Route { cut: folded, ..route }),
-        ..routes
-    };
-    LocateCalibration { routes, ..served }
-}
-
 /// The model loaded; dropping it shuts the model down, which releases the
 /// card before the next load.
 struct Loaded {
@@ -180,10 +158,9 @@ impl Drop for Loaded {
 }
 
 /// `main`'s load of `path` under `--profile rtx5090`, its reuse the
-/// default's, no config file read, the arms registered for `name` in place
-/// of its routes ([`registered`]);
+/// default's, no config file read;
 /// `None` where the profile allows a skip.
-fn load(name: &str, path: &PathBuf) -> Option<Loaded> {
+fn load(path: &PathBuf) -> Option<Loaded> {
     if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
@@ -203,7 +180,6 @@ fn load(name: &str, path: &PathBuf) -> Option<Loaded> {
         }
     };
     let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(1800)).with_metrics();
-    server.update_active(|model| model.locate = model.locate.map(|served| registered(name, served)));
     Some(Loaded { app: Some(server.app()), server: Some(server), model: Some(loaded.model) })
 }
 
@@ -428,14 +404,14 @@ async fn judge(
 /// ([`RECORDS_FRESH`], [`TRELLIS_RECORDS_FRESH`]).
 async fn file(name: &str, path: PathBuf) {
     let started = Instant::now();
-    let Some(loaded) = load(name, &path) else {
+    let Some(loaded) = load(&path) else {
         return;
     };
     println!("{name}: loaded in {:.0} s", started.elapsed().as_secs_f64());
     let model = loaded.model.as_ref().unwrap();
     let hash: String = model.text_engine().artifact().as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
     println!("{name}: content hash {hash}");
-    let calibration = loaded.server.as_ref().unwrap().active().locate.expect("the served file is calibrated for locate");
+    let calibration = model.locate.expect("the served file is calibrated for locate");
     let kinds = std::env::var("IGNIS_QWEN4_LOCATE_KINDS").ok();
     if let Some(kinds) = &kinds {
         for kind in kinds.split(',') {
@@ -475,7 +451,7 @@ async fn file(name: &str, path: PathBuf) {
 #[ignore = "GPU: Qwen4-35B-A3B's served NVFP4 file (machine-local)"]
 async fn a_records_array_under_one_page_is_answered_and_names_its_record() {
     let path = ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME);
-    let Some(loaded) = load("nvfp4", &path) else {
+    let Some(loaded) = load(&path) else {
         return;
     };
     let (app, server) = (loaded.app.as_ref().unwrap(), loaded.server.as_ref().unwrap());

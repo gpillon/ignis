@@ -644,9 +644,9 @@ const QWEN4_NVFP4_END_HEADS: &[PointingHead] = &[
 const QWEN4_TRELLIS_RECORDS: Option<Route> =
     qwen4_route(FoundRule::Unmeasured, FOUND_THRESHOLD, QWEN4_RECORDS, Narrowing::EndPlusSum, false);
 /// The NVFP4 file's folded logs: `found` by the undetermined option, cut
-/// 0.0153748.
+/// 0.196566 (GitHub #1029, as the logs' other cuts).
 const QWEN4_NVFP4_FOLDED_LOG: Option<Route> =
-    qwen4_route(FoundRule::Undetermined, 0.015374822204839489, QWEN4_FOLDED_LOG_LINES, Narrowing::End, true);
+    qwen4_route(FoundRule::Undetermined, 0.19656610558203003, QWEN4_FOLDED_LOG_LINES, Narrowing::End, true);
 /// The NVFP4 file's records (GitHub #1022): by the shortlist to 3,300,
 /// narrowed by the end and sum readings, the plain `choice` picking and
 /// `found` read apart from it, cut 0.110074 (chosen on GitHub #1019's
@@ -658,8 +658,10 @@ const QWEN4_NVFP4_RECORDS: Option<Route> =
     qwen4_route(FoundRule::UndeterminedApart, 0.11007376298083899, QWEN4_RECORDS, Narrowing::EndPlusSum, false);
 
 /// Qwen4-35B-A3B's trellis file (GitHub #1019,
-/// `docs/findings/2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md`,
-/// cuts from `.scratch/1019/work/trellis/chosen.json`): logs read whole to
+/// `docs/findings/2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md`;
+/// each log cut the largest that keeps every right pick of its calibration,
+/// GitHub #1029,
+/// `docs/findings/2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md`): logs read whole to
 /// 10,500 lines, `found` by the undetermined option; folded logs to 30,000,
 /// `found` by the yes/no on the pick; records to 3,300 with no `found`;
 /// prose refused (its pointers missed).
@@ -667,16 +669,16 @@ const QWEN4_TRELLIS_LOCATE: LocateCalibration = qwen4(
     QWEN4_TRELLIS_SUM_HEADS,
     QWEN4_TRELLIS_END_HEADS,
     Routes {
-        log: qwen4_route(FoundRule::Undetermined, 0.002994983996525924, QWEN4_LOG_LINES, Narrowing::End, true),
-        folded_log: qwen4_route(FoundRule::Picked, 0.02763479397457661, QWEN4_FOLDED_LOG_LINES, Narrowing::End, true),
+        log: qwen4_route(FoundRule::Undetermined, 0.9929252313509408, QWEN4_LOG_LINES, Narrowing::End, true),
+        folded_log: qwen4_route(FoundRule::Picked, 0.3924370344220374, QWEN4_FOLDED_LOG_LINES, Narrowing::End, true),
         prose: None,
         records: QWEN4_TRELLIS_RECORDS,
         folded_records: None,
     },
 );
 
-/// Qwen4-35B-A3B's NVFP4 file (GitHub #1019, cuts from
-/// `.scratch/1019/work/nvfp4/chosen.json`): logs read whole to 10,500 lines
+/// Qwen4-35B-A3B's NVFP4 file (GitHub #1019, its log cuts GitHub #1029's as
+/// the trellis file's): logs read whole to 10,500 lines
 /// and folded to 30,000, each with `found` by the undetermined option at its
 /// own cut; prose refused. Records by GitHub #1022's arm: by the undetermined
 /// option alone they passed GitHub #1019's study and then missed two floors
@@ -686,7 +688,7 @@ const QWEN4_NVFP4_LOCATE: LocateCalibration = qwen4(
     QWEN4_NVFP4_SUM_HEADS,
     QWEN4_NVFP4_END_HEADS,
     Routes {
-        log: qwen4_route(FoundRule::Undetermined, 0.01172991646640631, QWEN4_LOG_LINES, Narrowing::End, true),
+        log: qwen4_route(FoundRule::Undetermined, 0.999148033621232, QWEN4_LOG_LINES, Narrowing::End, true),
         folded_log: QWEN4_NVFP4_FOLDED_LOG,
         prose: None,
         records: QWEN4_NVFP4_RECORDS,
@@ -975,8 +977,8 @@ mod tests {
 
     /// GitHub #1012: Qwen4-35B-A3B's two standard files are calibrated with
     /// GitHub #992's heads and serve what GitHub #1019 passed on each, with
-    /// its rule, its cut and its length (the finding's figures; the cuts to
-    /// the last digit `.scratch/1019/work/<file>/chosen.json` holds); no
+    /// its rule and its length, the logs' cuts GitHub #1029's (to the last
+    /// digit its finding registers); no
     /// vote, no reasoning, rows the attention may have left unread, one
     /// window.
     #[test]
@@ -987,8 +989,8 @@ mod tests {
         assert_eq!(
             routes_of(&trellis),
             [
-                ("log", "none", "undetermined", 0.002994983996525924, Some(10_500)),
-                ("log", "template_fold", "picked", 0.02763479397457661, Some(30_000)),
+                ("log", "none", "undetermined", 0.9929252313509408, Some(10_500)),
+                ("log", "template_fold", "picked", 0.3924370344220374, Some(30_000)),
                 ("records", "none", "none", FOUND_THRESHOLD, Some(3_300)),
             ]
         );
@@ -999,8 +1001,8 @@ mod tests {
         assert_eq!(
             routes_of(&nvfp4),
             [
-                ("log", "none", "undetermined", 0.01172991646640631, Some(10_500)),
-                ("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000)),
+                ("log", "none", "undetermined", 0.999148033621232, Some(10_500)),
+                ("log", "template_fold", "undetermined", 0.19656610558203003, Some(30_000)),
                 ("records", "none", "undetermined_apart", 0.11007376298083899, Some(3_300)),
             ]
         );
@@ -1030,7 +1032,7 @@ mod tests {
         assert_eq!(
             routes_of(&uncensored),
             [
-                ("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000)),
+                ("log", "template_fold", "undetermined", 0.19656610558203003, Some(30_000)),
                 ("records", "none", "undetermined_apart", 0.11007376298083899, Some(3_300)),
             ]
         );
@@ -1118,13 +1120,13 @@ mod tests {
         assert_eq!(
             routes_of(&whole),
             [
-                ("log", "none", "undetermined", 0.002994983996525924, Some(10_500)),
-                ("log", "template_fold", "picked", 0.02763479397457661, Some(30_000)),
+                ("log", "none", "undetermined", 0.9929252313509408, Some(10_500)),
+                ("log", "template_fold", "picked", 0.3924370344220374, Some(30_000)),
             ]
         );
         assert_eq!(qwen4(UNCENSORED_TRELLIS).with_retained_slots(0).routes.served().count(), 0, "its records alone");
         let uncensored = qwen4(UNCENSORED_NVFP4).with_retained_slots(0);
-        assert_eq!(routes_of(&uncensored), [("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000))], "its folded logs held");
+        assert_eq!(routes_of(&uncensored), [("log", "template_fold", "undetermined", 0.19656610558203003, Some(30_000))], "its folded logs held");
         let nvfp4 = qwen4(NVFP4).with_retained_slots(0);
         assert_eq!(nvfp4.routes.records, None, "its records were measured over their baseline's prefix alone");
         assert_eq!(nvfp4.routes.served().count(), 2, "its logs, both held");

@@ -270,13 +270,11 @@ A `box` is the digit chain's. A `locate` reads, on its standard file's heads,
 `found` rule and cut, what the same check passed on each file, on the fresh
 sets its standard files were judged on: on the trellis file records alone, to
 3,300 and with no `found` (94 of 96 right), on the NVFP4 file folded logs,
-to 30,000 lines (154 of 156 right, 109 of 156 removed lines and 39 of 52
-written-absent questions flagged), and records to 3,300, picked by the plain
+to 30,000 lines (176 of 180 right, 158 of 180 removed lines and 50 of 60
+written-absent questions flagged, at its standard file's cut 0.1966), and records to 3,300, picked by the plain
 `choice` with `found` read apart, at its standard file's cut 0.1101, on the
 fresh questions that file's records were judged on (90 of 96 right, 130 of
-133 short arrays, 22 of 24 absent ones flagged, read before a question's
-second request was held to the records its first one kept, and not read again
-since); every other kind is refused
+133 short arrays, 22 of 24 absent ones flagged); every other kind is refused
 naming these ([a locate on Qwen4-35B-A3B](../api/decide.md#a-locate-on-qwen4-35b-a3b)).
 
 ### What was checked

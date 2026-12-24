@@ -208,11 +208,11 @@ async fn each_kind_a_file_serves_is_answered_by_its_route_with_the_27bs_shape() 
     // lines is all candidates; folded, its few templates and rows read no
     // heads.
     let cases: [(&str, &str, &str, &str, &str, Option<f64>, &[usize], Vec<usize>); 6] = [
-        (TRELLIS, &log, r#","kind":"log","compression":"none""#, "log", "none", Some(0.002994983996525924), &[14], vec![8, 8]),
-        (TRELLIS, &log, "", "log", "template_fold", Some(0.02763479397457661), &[2], vec![]),
+        (TRELLIS, &log, r#","kind":"log","compression":"none""#, "log", "none", Some(0.9929252313509408), &[14], vec![8, 8]),
+        (TRELLIS, &log, "", "log", "template_fold", Some(0.3924370344220374), &[2], vec![]),
         (TRELLIS, &records, "", "records", "none", None, &[12], vec![11, 11]),
-        (NVFP4, &log, r#","compression":"none""#, "log", "none", Some(0.01172991646640631), &[14], vec![8, 8]),
-        (NVFP4, &log, r#","kind":"log""#, "log", "template_fold", Some(0.015374822204839489), &[], vec![]),
+        (NVFP4, &log, r#","compression":"none""#, "log", "none", Some(0.999148033621232), &[14], vec![8, 8]),
+        (NVFP4, &log, r#","kind":"log""#, "log", "template_fold", Some(0.19656610558203003), &[], vec![]),
         (NVFP4, &records, "", "records", "none", Some(0.11007376298083899), &[12, 13], vec![11, 11]),
     ];
     for (file, state, fields, kind, compression, cut, last, rows) in cases {
@@ -365,7 +365,7 @@ async fn a_load_with_no_retained_slot_refuses_records_and_answers_logs() {
     assert!(compute.prefill_calls().is_empty(), "refused before any prefill");
     let (status, response) = decide(&app, &body(&log(3, 4), r#","compression":"none""#)).await;
     assert_eq!(status, 200, "{response}");
-    check_shape(&response["answers"]["q"], "log", "none", Some(0.002994983996525924));
+    check_shape(&response["answers"]["q"], "log", "none", Some(0.9929252313509408));
 }
 
 /// GitHub #1022: the NVFP4 file's records were measured over their
@@ -406,7 +406,7 @@ async fn a_records_question_that_claims_no_baseline_prefix_fails_rather_than_ans
     assert!(answer.get("segment").is_none() && answer.get("ranking").is_none(), "no answer from the whole prompt: {answer}");
     let (status, response) = decide(&server_with(compute(TRELLIS), 0).app(), &body(&log(3, 4), r#","compression":"none""#)).await;
     assert_eq!(status, 200, "{response}");
-    check_shape(&response["answers"]["q"], "log", "none", Some(0.002994983996525924));
+    check_shape(&response["answers"]["q"], "log", "none", Some(0.9929252313509408));
 }
 
 /// GitHub #1025: every request a decision asks after one of its own is
@@ -763,8 +763,8 @@ async fn a_field_moves_its_files_cut_or_length_and_does_nothing_where_the_file_h
 fn the_start_event_names_each_kinds_route() {
     use ignis_server::decide::route_summary;
     let trellis = ignis_core::locate::calibration(hash(TRELLIS)).expect("calibrated");
-    assert_eq!(route_summary(trellis.routes.log), "shortlist found=undetermined cut=0.002994983996525924 segments=10500");
-    assert_eq!(route_summary(trellis.routes.folded_log), "shortlist found=picked cut=0.02763479397457661 segments=30000");
+    assert_eq!(route_summary(trellis.routes.log), "shortlist found=undetermined cut=0.9929252313509408 segments=10500");
+    assert_eq!(route_summary(trellis.routes.folded_log), "shortlist found=picked cut=0.3924370344220374 segments=30000");
     assert_eq!(route_summary(trellis.routes.records), "shortlist found=none segments=3300");
     assert_eq!(route_summary(trellis.routes.prose), "refused");
     let nvfp4 = ignis_core::locate::calibration(hash(NVFP4)).expect("calibrated");

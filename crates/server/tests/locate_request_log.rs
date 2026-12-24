@@ -263,11 +263,11 @@ async fn qwen4s_load_names_each_kinds_route_found_rule_and_length() {
     let at_start = &events[0];
     assert_eq!(at_start["available"], true, "{at_start}");
     assert_eq!(at_start["vote"], false, "{at_start}");
-    assert_eq!(at_start["log"], "shortlist found=undetermined cut=0.002994983996525924 segments=10500", "{at_start}");
-    assert_eq!(at_start["folded_log"], "shortlist found=picked cut=0.02763479397457661 segments=30000", "{at_start}");
+    assert_eq!(at_start["log"], "shortlist found=undetermined cut=0.9929252313509408 segments=10500", "{at_start}");
+    assert_eq!(at_start["folded_log"], "shortlist found=picked cut=0.3924370344220374 segments=30000", "{at_start}");
     assert_eq!(at_start["records"], "shortlist found=none segments=3300", "{at_start}");
     assert_eq!((at_start["prose"].as_str(), at_start["folded_records"].as_str()), (Some("refused"), Some("refused")), "{at_start}");
-    assert_eq!(events[1]["log"], "shortlist found=undetermined cut=0.002994983996525924 segments=9000", "{:?}", events[1]);
+    assert_eq!(events[1]["log"], "shortlist found=undetermined cut=0.9929252313509408 segments=9000", "{:?}", events[1]);
     assert_eq!((events[2]["records"].as_str(), events[2]["log"].as_str()), (Some("refused"), events[1]["log"].as_str()), "{:?}", events[2]);
 }
 

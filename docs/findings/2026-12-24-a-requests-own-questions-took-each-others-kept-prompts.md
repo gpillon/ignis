@@ -188,7 +188,9 @@ Inferred, from the code and a CPU test over the mock:
 - **The uncensored NVFP4 file was neither counted nor read again** after the
   change, though its records are read by the same route: its figures (90/96,
   130/133, 22/24, GitHub #1022) are from before it, an unknown share of its
-  second requests on whole prompts.
+  second requests on whole prompts. Read again since (2026-12-24, [GitHub
+  #1029's runs](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md)):
+  the same figures, all 253 second requests claimed.
 - No study's set holds a records array under one page: the smallest it read is
   about 2,500 characters.
 - How often a lost prompt moves `found` is not measured alone: only whole

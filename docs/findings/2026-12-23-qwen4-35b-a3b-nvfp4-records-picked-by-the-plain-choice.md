@@ -176,8 +176,9 @@ both kinds of read; the picks are the first request's, which follows none.
 Read again
 with all 253 on their kept prompt: 92/96 right, 129/133 short arrays, 92/92
 kept, 23/24 absent flagged, on a load of another context, a difference no
-larger than one run against another can give. The uncensored file was neither
-counted nor read again.)
+larger than one run against another can give. The uncensored file, read again
+in [GitHub #1029's runs](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md):
+90/96, 130/133, 90/92 and 22/24, all 253 claimed.)
 
 Observed, by the floors registered before the run:
 

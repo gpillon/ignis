@@ -1,18 +1,18 @@
-# Qwen4-35B-A3B's logs with the `found` cut that keeps every right calibration pick: registered, not yet run
+# Qwen4-35B-A3B's logs with the `found` cut that keeps every right calibration pick flag 86% to 98% of removed targets, served
 
 - Kind: experiment
 - Status: current
 - Observed: 2026-12-24
 - Last verified: 2026-12-24
-- Scope: `/v1/decide` `locate` over logs, read whole and folded, on Qwen4-35B-A3B's served trellis and NVFP4 files,
-    RTX 5090: each route's `found` rule as it is, its cut moved; fresh questions through the endpoint, the server's
+- Scope: `/v1/decide` `locate` over logs, read whole and folded, on Qwen4-35B-A3B's served trellis and NVFP4 files
+    and its uncensored NVFP4 file, RTX 5090: each route's `found` rule as it is, its cut moved; fresh questions through the endpoint, the server's
     default reuse
 - Topic: decide-locate
 - Related: [GitHub #1029](https://github.com/gpillon/ignis/issues/1029); the study whose rules and calibration these
     are, [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md); the test,
     `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: Registered before its run: each log route's found cut moves to the largest that keeps every right calibration pick, held to 80% of removed and 75% of written-absent questions flagged on fresh logs, today's other floors kept.
+- Summary: RTX 5090, fresh logs, default reuse: with the cut that keeps every right calibration pick, absent questions are flagged 205/208 (trellis) and 201/208 (NVFP4) read whole, 219/240 and 205/240 folded, no right pick lost; served.
 
 ## Question
 
@@ -88,21 +88,82 @@ serves no log.
 
 ## Evidence
 
-None yet: the run follows this registration.
+**The runs** (2026-12-24, RTX 5090, each under the GPU lock, once, on commit
+6921cd1ca's test binary, contexts of 1,048,576; each floor's hits and, in
+brackets, the questions it held by):
+
+| File | Route | Right | Short states right | `found` kept | Removed flagged | Written absent flagged | Time |
+|---|---|---|---|---|---|---|---|
+| trellis | read whole | 155/156 (+22) | 67/67 (+6) | 155/155 (+7) | 153/156 (+28) | 52/52 (+13) | 482 s |
+| trellis | folded | 180/180 (+27) | 67/67 (+6) | 180/180 (+9) | 162/180 (+18) | 57/60 (+12) | 314 s |
+| NVFP4 | read whole | 154/156 (+21) | 67/67 (+6) | 154/154 (+7) | 150/156 (+25) | 51/52 (+12) | 398 s |
+| NVFP4 | folded | 180/180 (+27) | 67/67 (+6) | 180/180 (+9) | 154/180 (+10) | 51/60 (+6) | 264 s |
+| uncensored NVFP4 | folded | 176/180 (+23) | 67/67 (+6) | 176/178 (+6) | 158/180 (+14) | 50/60 (+5) | 283 s |
+
+Every heads reading and every yes/no on a pick claimed its kept prompt (none
+lost). The loads' content hashes are `c6e64547...`, `a090c014...` and, for the
+uncensored file, `6aa9216c2da81ea13c1968c930b62f18819351aba7be4aa8ff7da394a200453f`,
+its key in the calibration table; it was hard-linked in the worktree under the
+standard file's name, the link removed after.
+
+**The same answers at the cuts served before**, so on the same questions
+(`.scratch/1029/at.py`): the right picks kept are the same but for the
+uncensored file's, and the absent questions flagged, removed and written:
+
+| File | Route | Cut before | New cut |
+|---|---|---|---|
+| trellis | read whole | 105/156, 37/52 | 153/156, 52/52 |
+| trellis | folded | 143/180, 48/60 | 162/180, 57/60 |
+| NVFP4 | read whole | 108/156, 35/52 | 150/156, 51/52 |
+| NVFP4 | folded | 135/180, 47/60 | 154/180, 51/60 |
+| uncensored NVFP4 | folded, 178 of 178 kept before, 176 after | 135/180, 46/60 | 158/180, 50/60 |
+
+**Records in the same runs**: the NVFP4 file's, whose second requests GitHub
+#1025's change touched, on GitHub #1022's set: 92/96 right, 129/133 short
+arrays, 92/92 kept, 23/24 absent flagged, the figures of that change's own
+run. The uncensored NVFP4 file's, read for the first time since it: 90/96,
+130/133, 90/92 and 22/24, GitHub #1022's figures. All 253 second requests of
+each claimed the records the first had kept.
+
+The logs are `.scratch/1029/leg1-trellis.log`, `leg2-nvfp4.log` and
+`leg3-uncensored-nvfp4.log`, each answer in the `answers` file beside them.
 
 ## Finding
 
-Not run yet.
+Observed:
+
+- **Every floor holds on both standard files, read whole and folded, and on
+  the uncensored NVFP4 file's folded logs**, the narrowest the written-absent
+  folded questions (51 and 50 of 60, held by 6 and 5).
+- **The new cuts lose no right pick on the standard files** on these
+  questions, and 2 of 178 on the uncensored one.
+- Read on the same answers, they leave 3 absent questions of 208 named where
+  the cuts before left 66 (trellis, read whole), 7 for 65 (NVFP4, read
+  whole), 21 for 49 (trellis, folded) and 35 for 58 (NVFP4, folded).
+
+Inferred: the weak `found` GitHub #1019 reported on logs came from the cut's
+target rates, not from the signal.
 
 ## Implications
 
-None yet.
+- The cuts are served: 0.9929 and 0.3924 on the trellis file, 0.9991 and
+  0.1966 on the NVFP4 file, read whole and folded, and 0.1966 on the
+  uncensored NVFP4 file's folded logs. No request is added.
+  `model.locate_log_cut` and `model.locate_folded_log_cut` move them.
+- The served GPU test holds these logs at these floors. This set has given
+  its verdict and gives no other.
 
 ## Limits and unknowns
 
-- Synthetic logs only, of the same makers as the calibration's.
+- Synthetic logs only, of the same makers and events as the calibration's; a
+  real log's right lines may read a lower `found`. Read whole, the cuts are
+  close to 1, so a right pick the model gives even 1% of doubt is not named.
 - Each cut rests on one calibration question.
+- A load that keeps no retained slot reads whole prompts and serves logs at
+  the same cuts, which were not read there: GitHub #1012's first run, whose
+  logs held so, was at the cuts before.
+- The uncensored file read the standard file's questions and cut.
 
 ## Follow-ups
 
-- The run.
+- The cuts on real logs.
