@@ -733,8 +733,12 @@ on fresh synthetic logs
 
 So of the questions a folded log does not answer, about one in eleven still
 gets a line named on the trellis file and one in seven on the NVFP4 files;
-read whole, one in thirty at most. The cut rejected none of the right lines
-picked on the standard files, and 2 of 178 on the uncensored one.
+read whole, 3 of 208 on the trellis file and 7 of 208 on the NVFP4 file. The
+cut rejected none of the right lines picked on the standard files, and 2 of
+178 on the uncensored one. The cuts of a log read whole are close to 1, so a
+right line the model doubts a little (0.7% on the trellis file, 0.09% on the
+NVFP4 file) is not named: the `ranking` still lists it, and a lower
+`model.locate_log_cut` names it.
 
 What the study read, on its own fresh sets, against the 27B's floors as
 proportions: records 94 of 96 right on the trellis file, and on the NVFP4
@@ -804,6 +808,10 @@ missed the records'
 ([the check](../../findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)).
 So on such a load a `locate` over records is refused before any prefill
 (`locate_kind_unserved`, naming the logs it serves), and logs are answered.
+From 0.12.2 a load with no retained slots answers them at the lower cuts that
+check read, 0.002995 read whole and 0.02763 folded on the trellis file,
+0.01173 and 0.01537 on the NVFP4 files, which flag fewer absent questions than
+the table above, unless you set the cut yourself.
 With the slots on, a records question that finds no prefix of its baseline's
 left to claim (its slot given up to other requests meanwhile, or none free)
 read its whole prompt, and answers with an error, `locate_prefix_lost`,
@@ -843,7 +851,8 @@ Refused before any prefill, `422`, on this model:
 its [troubleshooting entry](../troubleshooting.md#a-locate-on-qwen4-35b-a3b-is-refused).
 
 **Configuration.** Each cut and length is a field of the model, unset by
-default, which takes the loaded file's value above: `model.locate_log_cut`,
+default, which takes the loaded file's value above (a cut you set is used with
+retained slots and without): `model.locate_log_cut`,
 `model.locate_folded_log_cut`, `model.locate_records_cut`,
 `model.locate_log_lines`, `model.locate_folded_log_lines` and
 `model.locate_records_count` (`--qwen435ba3b-model-locate-log-cut 0.9`, or

@@ -15,7 +15,7 @@
     the test, `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
 - Corrected by: [GitHub #1025's finding](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md)
-- Summary: RTX 5090, fresh questions, default reuse: NVFP4 records picked by the plain choice, found read apart (cut 0.11007), hold every floor: 90/96 right, 92/96 with each second request on its kept prompt; the uncensored file 90/96, before that.
+- Summary: RTX 5090, fresh questions, default reuse: NVFP4 records picked by the plain choice, found read apart (cut 0.11007), hold every floor: 90/96 right, then 92/96 with each second request on its kept prompt; the uncensored file 90/96 both times.
 
 ## Question
 

@@ -351,7 +351,9 @@ async fn a_folded_log_whose_level_2_spans_past_one_window_is_refused_before_any_
 /// GitHub #1012 (spec #1017's review): with no retained slot every question
 /// reads its whole prompt, under which records missed and logs held. On such
 /// a load a `locate` on records is refused before any prefill, naming the
-/// logs this file serves there, and a log is answered.
+/// logs this file serves there, and a log is answered, at the cut that
+/// reading held at (GitHub #1029: the higher one was read over kept prefixes
+/// alone), under which the mock's line is named.
 #[tokio::test]
 async fn a_load_with_no_retained_slot_refuses_records_and_answers_logs() {
     let compute = compute(TRELLIS);
@@ -365,7 +367,7 @@ async fn a_load_with_no_retained_slot_refuses_records_and_answers_logs() {
     assert!(compute.prefill_calls().is_empty(), "refused before any prefill");
     let (status, response) = decide(&app, &body(&log(3, 4), r#","compression":"none""#)).await;
     assert_eq!(status, 200, "{response}");
-    check_shape(&response["answers"]["q"], "log", "none", Some(0.9929252313509408));
+    check_shape(&response["answers"]["q"], "log", "none", Some(0.002994983996525924));
 }
 
 /// GitHub #1022: the NVFP4 file's records were measured over their

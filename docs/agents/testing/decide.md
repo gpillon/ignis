@@ -31,6 +31,27 @@ metrics), `locate_request_log.rs` its log line, and the vote's tests ask for
 `crates/server/tests/locate_shortlist_gpu.rs` answers the synthetic fixtures'
 questions on the card through `/v1/decide`, one of them past a window.
 
+## Qwen4-35B-A3B's served `locate` (GitHub #1012, #1022, #1029)
+
+`crates/server/tests/qwen4_locate_gpu.rs` (`full` tier) asks fresh questions
+through `/v1/decide` on each standard file and holds every kind it serves to
+the floors of `support/locate_floors.rs`, whose rule and regression logs
+`server_cpu`'s `locate_floors.rs` holds on CPU. Of the logs it asks the short
+ones and the first 14 long ones of the fixture, in its order: about 750 s for
+the file's tests (estimated from parts). Its variables:
+
+- `IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole log set, the one with folded
+  logs of 30,000 lines, about 1,760 s (a sum of parts, never one run): for a
+  change to a log's route, heads or cut.
+- `IGNIS_QWEN4_LOCATE_KINDS=log` or `records` asks one kind alone.
+- `IGNIS_QWEN4_LOCATE_ANSWERS=<file>` appends each answer to a file, which
+  `tools/locate-sets/answers_at_cuts.py` reads at any cut with no request
+  asked.
+
+A floor missed is a finding, never a floor moved, and never other logs chosen.
+The figures the regression logs are expected to give are in
+[GitHub #1029's finding](../../findings/2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md).
+
 ## Qwen4-35B-A3B's attention scores (GitHub #1010)
 
 The program's attention-score tap (`kernel/include/ignis_fn_attention_tap.h`,

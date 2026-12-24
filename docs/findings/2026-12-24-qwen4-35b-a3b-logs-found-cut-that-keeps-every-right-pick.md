@@ -12,7 +12,7 @@
     are, [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md); the test,
     `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: RTX 5090, fresh logs, default reuse: with the cut that keeps every right calibration pick, absent questions are flagged 205/208 (trellis) and 201/208 (NVFP4) read whole, 219/240 and 205/240 folded, no right pick lost; served.
+- Summary: RTX 5090, fresh logs, default reuse: the cut keeping every right calibration pick flags 205/208 absent (trellis), 201/208 (NVFP4) read whole, 219/240 and 205/240 folded, no right pick lost; uncensored NVFP4 folded 208/240, losing 2 of 178.
 
 ## Question
 
@@ -107,7 +107,9 @@ its key in the calibration table; it was hard-linked in the worktree under the
 standard file's name, the link removed after.
 
 **The same answers at the cuts served before**, so on the same questions
-(`.scratch/1029/at.py`): the right picks kept are the same but for the
+(`python tools/locate-sets/answers_at_cuts.py <answers> --kind log
+--compression <none|template_fold> <cuts>` over the answers files below, the
+cuts of the registration's table): the right picks kept are the same but for the
 uncensored file's, and the absent questions flagged, removed and written:
 
 | File | Route | Cut before | New cut |
@@ -126,7 +128,26 @@ run. The uncensored NVFP4 file's, read for the first time since it: 90/96,
 each claimed the records the first had kept.
 
 The logs are `.scratch/1029/leg1-trellis.log`, `leg2-nvfp4.log` and
-`leg3-uncensored-nvfp4.log`, each answer in the `answers` file beside them.
+`leg3-uncensored-nvfp4.log`, each answer beside them in
+`leg1-answers-trellis.jsonl`, `answers-nvfp4.jsonl` and
+`answers-uncensored-nvfp4.jsonl`.
+
+**The same answers over the regression logs**: from these runs on, the GPU
+test asks the set's short logs and its first 14 long ones in the file's order
+(thirteen of 3,000 lines, one of 10,500), at the same floors, unless
+`IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole set. The number was fixed by
+the time it takes, about 750 s for the file's tests against about 1,760 s,
+both sums of parts and never one run, before these figures were computed
+(`answers_at_cuts.py --first-logs 14`). They are what that test is expected
+to read:
+
+| File | Route | Right | Short states right | `found` kept | Removed flagged | Written absent flagged |
+|---|---|---|---|---|---|---|
+| trellis | read whole | 84/84 (+12) | 67/67 (+6) | 84/84 (+4) | 83/84 (+15) | 28/28 (+7) |
+| trellis | folded | 84/84 (+12) | 67/67 (+6) | 84/84 (+4) | 76/84 (+8) | 26/28 (+5) |
+| NVFP4 | read whole | 84/84 (+12) | 67/67 (+6) | 84/84 (+4) | 81/84 (+13) | 27/28 (+6) |
+| NVFP4 | folded | 84/84 (+12) | 67/67 (+6) | 84/84 (+4) | 69/84 (+1) | 25/28 (+4) |
+| uncensored NVFP4 | folded | 83/84 (+11) | 67/67 (+6) | 83/84 (+3) | 72/84 (+4) | 23/28 (+2) |
 
 ## Finding
 
@@ -150,18 +171,45 @@ target rates, not from the signal.
   0.1966 on the NVFP4 file, read whole and folded, and 0.1966 on the
   uncensored NVFP4 file's folded logs. No request is added.
   `model.locate_log_cut` and `model.locate_folded_log_cut` move them.
-- The served GPU test holds these logs at these floors. This set has given
-  its verdict and gives no other.
+- **A load that keeps no retained slot serves logs at the cuts before**
+  (0.002995 and 0.02763 on the trellis file, 0.01173 and 0.01537 on the NVFP4
+  file, 0.01537 on the uncensored one's folded logs): there every question
+  reads its whole prompt, which gives another `found`, and [GitHub #1012's
+  first run](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)
+  held the standard files' logs so at those cuts alone. A field set by the
+  user is the cut on either load.
+- The served GPU test holds the regression logs above at these floors. This
+  set has given its verdict and gives no other.
 
 ## Limits and unknowns
 
 - Synthetic logs only, of the same makers and events as the calibration's; a
-  real log's right lines may read a lower `found`. Read whole, the cuts are
-  close to 1, so a right pick the model gives even 1% of doubt is not named.
+  real log's right lines may read a lower `found`.
+- **Read whole, the cuts are close to 1 and fragile.** A right pick is not
+  named once the undetermined option takes 0.71% on the trellis file, 0.085%
+  on the NVFP4 file. The lowest right pick of this run read 0.99957 on the
+  NVFP4 file, 0.0004 over its cut (0.99915), and 0.9990 on the trellis file,
+  0.006 over (0.99293). The same policy lost 2 of 132 right picks (trellis)
+  and 1 of 131 (NVFP4) on GitHub #1019's fresh set.
+- **The same question can read another `found`, and a right answer lose its
+  own.** Read whole, `found` comes from the question's first `choice`, which
+  reads its candidates whole or over a kept prompt by whether an earlier
+  request left one: counted by no metric, and no request is refused for it.
+  [GitHub #1025's finding](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md)
+  saw a pick's share go from 0.99997 to 0.9796 between two asks of one
+  records question on the NVFP4 file (not a `found`, and no log): a move of
+  that size crosses both read-whole cuts.
+- Lowering `model.locate_log_cut` or `model.locate_folded_log_cut` to the cut
+  before restores the old behaviour: more right lines named, and more absent
+  questions too.
 - Each cut rests on one calibration question.
-- A load that keeps no retained slot reads whole prompts and serves logs at
-  the same cuts, which were not read there: GitHub #1012's first run, whose
-  logs held so, was at the cuts before.
+- With the retained slots on, a log question whose baseline's prefix is gone
+  is still answered from its whole prompt, at these cuts, which were not read
+  there: every reading of these runs claimed its prefix.
+- The uncensored NVFP4 file's folded logs were read on no load without
+  retained slots, at any cut: there it keeps the one it served.
+- The GPU test's regression logs hold no folded log of 30,000 lines, and
+  hold the NVFP4 file's folded removed floor by one question.
 - The uncensored file read the standard file's questions and cut.
 
 ## Follow-ups

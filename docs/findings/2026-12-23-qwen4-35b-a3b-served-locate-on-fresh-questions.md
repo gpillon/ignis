@@ -13,8 +13,8 @@
     [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md); the test,
     `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Corrected by: [the NVFP4 records' second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)
-- Summary: RTX 5090, fresh questions, default reuse: logs hold every floor on both files, trellis records too; NVFP4 records missed by one (43/48 right, 64/67 short), then held by a second arm, the plain choice picking.
+- Corrected by: [the NVFP4 records' second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md), [the logs' higher cuts](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md)
+- Summary: RTX 5090, fresh questions, default reuse: logs hold every floor on both files (since at higher cuts, but with no retained slot), trellis records too; NVFP4 records missed by one, then held by a second arm, the plain choice picking.
 
 ## Question
 
@@ -142,6 +142,11 @@ an option to the prompt; the trellis file's records, asked the plain
 
 - Logs on both files and records on the trellis file hold on fresh questions
   through the endpoint, at the server's default reuse.
+  Corrected 2026-12-24 ([the logs' higher cuts](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md),
+  GitHub #1029): with retained slots, the default, logs are served at higher
+  cuts than those in the tables above, held on fresh questions of their own at
+  higher absent floors. A load that keeps no retained slot still serves them
+  at the cuts above, the ones run 1 read on such a load.
 - The NVFP4 file's records missed two floors by one question each: a miss,
   reported to the owner with the spec (GitHub #1017); no floor was moved. By
   the rule that what misses is not served, they are refused on that file

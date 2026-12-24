@@ -235,14 +235,16 @@ pub struct Route {
     pub most_segments: Option<u32>,
     /// The reading the heads narrow by.
     pub narrowing: Narrowing,
-    /// Whether the route also held its floors where each question reads its
-    /// whole prompt (GitHub #1012's first run): a load that keeps no
-    /// retained slot, or a question whose content-free baseline's prefix was
-    /// gone when it came to claim it. Where `false`, the route was measured
-    /// only with each question claiming that prefix: such a load refuses the
-    /// kind ([`LocateCalibration::with_retained_slots`]), and such a question
-    /// fails rather than answer from a reading that missed.
-    pub whole_prompt: bool,
+    /// The cut the route held its floors at where each question reads its
+    /// whole prompt (GitHub #1012's first run), which a load that keeps no
+    /// retained slot serves in place of [`cut`](Self::cut)
+    /// ([`LocateCalibration::with_retained_slots`]): `found` differs between
+    /// the two readings, and a cut is served where a run read it. `None`
+    /// where the route was measured only with each question claiming its
+    /// content-free baseline's prefix: such a load refuses the kind, and a
+    /// question that finds that prefix gone fails rather than answer from a
+    /// reading that missed.
+    pub whole_prompt: Option<f64>,
 }
 
 impl Route {
@@ -323,10 +325,13 @@ pub struct LocateSettings {
 
 impl Route {
     /// This route with `cut` and `segments` in place of its own, each where
-    /// set and where the route has one.
+    /// set and where the route has one; the cut in place of both its own,
+    /// with retained slots and without.
     fn with(self, cut: Option<f64>, segments: Option<u32>) -> Self {
+        let set = cut.filter(|_| self.found.has_study_cut());
         Self {
-            cut: cut.filter(|_| self.found.has_study_cut()).unwrap_or(self.cut),
+            cut: set.unwrap_or(self.cut),
+            whole_prompt: self.whole_prompt.map(|own| set.unwrap_or(own)),
             most_segments: self.most_segments.map(|own| segments.unwrap_or(own)),
             ..self
         }
@@ -432,15 +437,16 @@ impl LocateCalibration {
     }
 
     /// This calibration on a load that keeps `slots` retained slots: with
-    /// none, every question reads its whole prompt, and a route measured
-    /// only with each question claiming its baseline's prefix
-    /// ([`Route::whole_prompt`]) is not served — the kind refused before any
-    /// prefill, naming the kinds that are (GitHub #1012).
+    /// none, every question reads its whole prompt, and a route is served at
+    /// the cut it held at there ([`Route::whole_prompt`]); one measured only
+    /// with each question claiming its baseline's prefix is not served — the
+    /// kind refused before any prefill, naming the kinds that are (GitHub
+    /// #1012).
     pub fn with_retained_slots(self, slots: u32) -> Self {
         if slots > 0 {
             return self;
         }
-        let held = |route: Option<Route>| route.filter(|route| route.whole_prompt);
+        let held = |route: Option<Route>| route.and_then(|route| route.whole_prompt.map(|cut| Route { cut, ..route }));
         let routes = self.routes;
         Self {
             routes: Routes {
@@ -461,7 +467,7 @@ impl LocateCalibration {
 /// window.
 const SPEC_22_ROUTES: Routes = {
     const fn route(found: FoundRule, narrowing: Narrowing) -> Option<Route> {
-        Some(Route { found, cut: FOUND_THRESHOLD, most_segments: None, narrowing, whole_prompt: true })
+        Some(Route { found, cut: FOUND_THRESHOLD, most_segments: None, narrowing, whole_prompt: Some(FOUND_THRESHOLD) })
     }
     Routes {
         log: route(FoundRule::Unmeasured, Narrowing::End),
@@ -575,10 +581,24 @@ const QWEN4_RECORDS: u32 = 3_300;
 
 /// A Qwen4-35B-A3B route by the shortlist (GitHub #1019): `found` by `found`
 /// at `cut`, to `segments`. A log's held where each question read its whole
-/// prompt, records did not (GitHub #1012's first run): `whole_prompt`.
-const fn qwen4_route(found: FoundRule, cut: f64, segments: u32, narrowing: Narrowing, whole_prompt: bool) -> Option<Route> {
+/// prompt, at the cut `whole_prompt`; records did not (GitHub #1012's first
+/// run).
+const fn qwen4_route(found: FoundRule, cut: f64, segments: u32, narrowing: Narrowing, whole_prompt: Option<f64>) -> Option<Route> {
     Some(Route { found, cut, most_segments: Some(segments), narrowing, whole_prompt })
 }
+
+/// The logs' cuts where each question reads its whole prompt, on a load that
+/// keeps no retained slot: GitHub #1019's, the smallest that flag the study's
+/// rates, at which GitHub #1012's first run read them so. GitHub #1029's
+/// higher ones were read over kept prefixes alone. The trellis file's log
+/// read whole.
+const QWEN4_TRELLIS_LOG_WHOLE_PROMPT_CUT: f64 = 0.002994983996525924;
+/// The trellis file's folded log, on the yes/no on the pick.
+const QWEN4_TRELLIS_FOLDED_LOG_WHOLE_PROMPT_CUT: f64 = 0.02763479397457661;
+/// The NVFP4 file's log read whole.
+const QWEN4_NVFP4_LOG_WHOLE_PROMPT_CUT: f64 = 0.01172991646640631;
+/// The NVFP4 file's folded log, and its uncensored twin's.
+const QWEN4_NVFP4_FOLDED_LOG_WHOLE_PROMPT_CUT: f64 = 0.015374822204839489;
 
 /// What a Qwen4-35B-A3B file's calibration shares, whatever it serves: the
 /// heads GitHub #992 chose on its `read` capture
@@ -642,11 +662,16 @@ const QWEN4_NVFP4_END_HEADS: &[PointingHead] = &[
 /// Not where each question reads its whole prompt: there its
 /// short arrays missed (GitHub #1012's first run).
 const QWEN4_TRELLIS_RECORDS: Option<Route> =
-    qwen4_route(FoundRule::Unmeasured, FOUND_THRESHOLD, QWEN4_RECORDS, Narrowing::EndPlusSum, false);
+    qwen4_route(FoundRule::Unmeasured, FOUND_THRESHOLD, QWEN4_RECORDS, Narrowing::EndPlusSum, None);
 /// The NVFP4 file's folded logs: `found` by the undetermined option, cut
 /// 0.196566 (GitHub #1029, as the logs' other cuts).
-const QWEN4_NVFP4_FOLDED_LOG: Option<Route> =
-    qwen4_route(FoundRule::Undetermined, 0.19656610558203003, QWEN4_FOLDED_LOG_LINES, Narrowing::End, true);
+const QWEN4_NVFP4_FOLDED_LOG: Option<Route> = qwen4_route(
+    FoundRule::Undetermined,
+    0.19656610558203003,
+    QWEN4_FOLDED_LOG_LINES,
+    Narrowing::End,
+    Some(QWEN4_NVFP4_FOLDED_LOG_WHOLE_PROMPT_CUT),
+);
 /// The NVFP4 file's records (GitHub #1022): by the shortlist to 3,300,
 /// narrowed by the end and sum readings, the plain `choice` picking and
 /// `found` read apart from it, cut 0.110074 (chosen on GitHub #1019's
@@ -655,7 +680,7 @@ const QWEN4_NVFP4_FOLDED_LOG: Option<Route> =
 /// (`docs/findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md`).
 /// Not where each question reads its whole prompt, as the trellis file's.
 const QWEN4_NVFP4_RECORDS: Option<Route> =
-    qwen4_route(FoundRule::UndeterminedApart, 0.11007376298083899, QWEN4_RECORDS, Narrowing::EndPlusSum, false);
+    qwen4_route(FoundRule::UndeterminedApart, 0.11007376298083899, QWEN4_RECORDS, Narrowing::EndPlusSum, None);
 
 /// Qwen4-35B-A3B's trellis file (GitHub #1019,
 /// `docs/findings/2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md`;
@@ -669,8 +694,20 @@ const QWEN4_TRELLIS_LOCATE: LocateCalibration = qwen4(
     QWEN4_TRELLIS_SUM_HEADS,
     QWEN4_TRELLIS_END_HEADS,
     Routes {
-        log: qwen4_route(FoundRule::Undetermined, 0.9929252313509408, QWEN4_LOG_LINES, Narrowing::End, true),
-        folded_log: qwen4_route(FoundRule::Picked, 0.3924370344220374, QWEN4_FOLDED_LOG_LINES, Narrowing::End, true),
+        log: qwen4_route(
+            FoundRule::Undetermined,
+            0.9929252313509408,
+            QWEN4_LOG_LINES,
+            Narrowing::End,
+            Some(QWEN4_TRELLIS_LOG_WHOLE_PROMPT_CUT),
+        ),
+        folded_log: qwen4_route(
+            FoundRule::Picked,
+            0.3924370344220374,
+            QWEN4_FOLDED_LOG_LINES,
+            Narrowing::End,
+            Some(QWEN4_TRELLIS_FOLDED_LOG_WHOLE_PROMPT_CUT),
+        ),
         prose: None,
         records: QWEN4_TRELLIS_RECORDS,
         folded_records: None,
@@ -688,7 +725,13 @@ const QWEN4_NVFP4_LOCATE: LocateCalibration = qwen4(
     QWEN4_NVFP4_SUM_HEADS,
     QWEN4_NVFP4_END_HEADS,
     Routes {
-        log: qwen4_route(FoundRule::Undetermined, 0.999148033621232, QWEN4_LOG_LINES, Narrowing::End, true),
+        log: qwen4_route(
+            FoundRule::Undetermined,
+            0.999148033621232,
+            QWEN4_LOG_LINES,
+            Narrowing::End,
+            Some(QWEN4_NVFP4_LOG_WHOLE_PROMPT_CUT),
+        ),
         folded_log: QWEN4_NVFP4_FOLDED_LOG,
         prose: None,
         records: QWEN4_NVFP4_RECORDS,
@@ -1007,7 +1050,7 @@ mod tests {
             ]
         );
         assert_eq!(nvfp4.routes.records.unwrap().narrowing, Narrowing::EndPlusSum);
-        assert!(!nvfp4.routes.records.unwrap().whole_prompt, "measured over its baseline's prefix alone");
+        assert_eq!(nvfp4.routes.records.unwrap().whole_prompt, None, "measured over its baseline's prefix alone");
         for file in [trellis, nvfp4] {
             assert!(!file.vote && !file.shortlist_after_reasoning && !file.windows && file.listed_keys);
             assert_eq!(file.routes.log.unwrap().narrowing, Narrowing::End);
@@ -1087,11 +1130,11 @@ mod tests {
     #[test]
     fn a_found_read_apart_has_a_measured_cut_a_setting_moves() {
         let route =
-            Route { found: FoundRule::UndeterminedApart, cut: 0.11, most_segments: Some(3_300), narrowing: Narrowing::EndPlusSum, whole_prompt: false };
+            Route { found: FoundRule::UndeterminedApart, cut: 0.11, most_segments: Some(3_300), narrowing: Narrowing::EndPlusSum, whole_prompt: None };
         assert!(route.finds());
         assert_eq!(route.found.label(), "undetermined_apart");
         let moved = route.with(Some(0.25), Some(1_000));
-        assert_eq!((moved.cut, moved.most_segments, moved.narrowing, moved.whole_prompt), (0.25, Some(1_000), Narrowing::EndPlusSum, false));
+        assert_eq!((moved.cut, moved.most_segments, moved.narrowing, moved.whole_prompt), (0.25, Some(1_000), Narrowing::EndPlusSum, None));
         assert!(!route.names(Some(0.1)) && route.names(Some(0.11)));
     }
 
@@ -1104,15 +1147,16 @@ mod tests {
             [FoundRule::Unmeasured, FoundRule::NoneOption, FoundRule::Undetermined, FoundRule::Picked, FoundRule::UndeterminedApart];
         assert_eq!(rules.map(FoundRule::has_study_cut), [false, false, true, true, true]);
         for found in rules {
-            let route = Route { found, cut: 0.5, most_segments: None, narrowing: Narrowing::End, whole_prompt: true };
+            let route = Route { found, cut: 0.5, most_segments: None, narrowing: Narrowing::End, whole_prompt: Some(0.5) };
             assert_eq!(route.with(Some(0.25), None).cut, if found.has_study_cut() { 0.25 } else { 0.5 }, "{found:?}");
         }
     }
 
     /// GitHub #1012 (spec #1017's review): a load that keeps no retained
     /// slot reads every question over its whole prompt, under which records
-    /// missed and logs held: there a Qwen4-35B-A3B file serves its logs and
-    /// no records. Any slot, and the 27B, keep every route.
+    /// missed and logs held: there a Qwen4-35B-A3B file serves its logs, at
+    /// the cuts that run read (GitHub #1029's were read over kept prefixes
+    /// alone), and no records. Any slot, and the 27B, keep every route.
     #[test]
     fn with_no_retained_slot_a_file_serves_only_the_routes_that_held_over_whole_prompts() {
         let trellis = qwen4(TRELLIS);
@@ -1120,18 +1164,39 @@ mod tests {
         assert_eq!(
             routes_of(&whole),
             [
-                ("log", "none", "undetermined", 0.9929252313509408, Some(10_500)),
-                ("log", "template_fold", "picked", 0.3924370344220374, Some(30_000)),
+                ("log", "none", "undetermined", 0.002994983996525924, Some(10_500)),
+                ("log", "template_fold", "picked", 0.02763479397457661, Some(30_000)),
             ]
         );
         assert_eq!(qwen4(UNCENSORED_TRELLIS).with_retained_slots(0).routes.served().count(), 0, "its records alone");
         let uncensored = qwen4(UNCENSORED_NVFP4).with_retained_slots(0);
-        assert_eq!(routes_of(&uncensored), [("log", "template_fold", "undetermined", 0.19656610558203003, Some(30_000))], "its folded logs held");
+        assert_eq!(routes_of(&uncensored), [("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000))], "its folded logs held");
         let nvfp4 = qwen4(NVFP4).with_retained_slots(0);
         assert_eq!(nvfp4.routes.records, None, "its records were measured over their baseline's prefix alone");
-        assert_eq!(nvfp4.routes.served().count(), 2, "its logs, both held");
+        assert_eq!(
+            routes_of(&nvfp4),
+            [
+                ("log", "none", "undetermined", 0.01172991646640631, Some(10_500)),
+                ("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000)),
+            ],
+            "its logs, both held"
+        );
         assert_eq!(trellis.with_retained_slots(1), trellis);
         let the_27b = calibration(served()).unwrap();
         assert_eq!(the_27b.with_retained_slots(0), the_27b);
+    }
+
+    /// GitHub #1029: a cut the user set is the load's whatever slots it
+    /// keeps, in place of either of the file's own, and in whichever order
+    /// the load applies the two; the one left unset is the file's for that
+    /// load.
+    #[test]
+    fn a_users_cut_is_served_with_and_without_retained_slots() {
+        let settings = LocateSettings { log_cut: Some(0.5), ..LocateSettings::default() };
+        let cuts = |calibration: LocateCalibration| (calibration.routes.log.unwrap().cut, calibration.routes.folded_log.unwrap().cut);
+        for (slots, folded) in [(8, 0.19656610558203003), (0, 0.015374822204839489)] {
+            assert_eq!(cuts(qwen4(NVFP4).with_settings(settings).with_retained_slots(slots)), (0.5, folded), "{slots} slots");
+            assert_eq!(cuts(qwen4(NVFP4).with_retained_slots(slots).with_settings(settings)), (0.5, folded), "{slots} slots");
+        }
     }
 }

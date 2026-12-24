@@ -28,6 +28,32 @@ pub const FLAGGED_RECORDS: f64 = 0.90;
 /// A floor is judged on at least this many questions.
 pub const LEAST: usize = 10;
 
+/// The logs of GitHub #1029's fresh set the GPU test reads as a regression
+/// check: the first this many in the file's order, its thirteen of 3,000
+/// lines and one of 10,500, chosen by the time they take and for the longest
+/// log read whole, before what they give was computed.
+pub const REGRESSION_LOGS: usize = 14;
+
+/// The log a long question is over, which its removed twin and its
+/// written-absent questions share: `l10500-00` of `l10500-00-pool~removed`.
+pub fn log_of(id: &str) -> &str {
+    id.match_indices('-').nth(1).map_or(id, |(at, _)| &id[..at])
+}
+
+/// The first `n` logs `ids` ask over, in their order.
+pub fn first_logs<'a>(ids: impl Iterator<Item = &'a str>, n: usize) -> Vec<&'a str> {
+    let mut logs = Vec::new();
+    for log in ids.map(log_of) {
+        if logs.len() == n {
+            break;
+        }
+        if !logs.contains(&log) {
+            logs.push(log);
+        }
+    }
+    logs
+}
+
 /// One floor's tally.
 #[derive(Default)]
 pub struct Tally {

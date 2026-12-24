@@ -542,7 +542,7 @@ async fn read_windows(
                 questions[*who].tokens = questions[*who].tokens.saturating_add(ready.prompt_tokens);
                 // GitHub #1012: a route measured only on its baseline's
                 // prefix is read on it, or not at all.
-                let must_claim = !questions[*who].route.whole_prompt;
+                let must_claim = questions[*who].route.whole_prompt.is_none();
                 items.push((1 + i, ready, Collect::RowsOnPrefix { must_claim }));
             }
         }
@@ -1512,7 +1512,7 @@ mod tests {
     /// Qwen4-35B-A3B's trellis file's log read whole (GitHub #1012):
     /// `found` by the undetermined option, at the cut its study chose.
     fn undetermined_route() -> Route {
-        Route { found: FoundRule::Undetermined, cut: 0.0029949, most_segments: Some(10_500), narrowing: Narrowing::End, whole_prompt: true }
+        Route { found: FoundRule::Undetermined, cut: 0.0029949, most_segments: Some(10_500), narrowing: Narrowing::End, whole_prompt: Some(0.0029949) }
     }
 
     fn hidden(pairs: &[(&str, f64)], undetermined: f64) -> Answer {
@@ -1561,7 +1561,7 @@ mod tests {
     /// GitHub #1012: under the yes/no on the pick, `found` is its `p_yes`.
     #[test]
     fn found_by_the_yes_no_on_the_pick_is_its_yes() {
-        let route = Route { found: FoundRule::Picked, cut: 0.0276, most_segments: Some(30_000), narrowing: Narrowing::End, whole_prompt: true };
+        let route = Route { found: FoundRule::Picked, cut: 0.0276, most_segments: Some(30_000), narrowing: Narrowing::End, whole_prompt: Some(0.0276) };
         let mut q = routed(Kind::Log, Compression::TemplateFold, route, &["a", "b", "c"]);
         let last = last(&[0, 1]);
         let replies: HashMap<(usize, usize), Answer> =
@@ -1579,7 +1579,7 @@ mod tests {
     /// GitHub #1022's arm for records: the plain `choice` picks, `found` read
     /// apart from it.
     fn apart_route() -> Route {
-        Route { found: FoundRule::UndeterminedApart, cut: 0.11, most_segments: Some(3_300), narrowing: Narrowing::EndPlusSum, whole_prompt: false }
+        Route { found: FoundRule::UndeterminedApart, cut: 0.11, most_segments: Some(3_300), narrowing: Narrowing::EndPlusSum, whole_prompt: None }
     }
 
     /// GitHub #1022: the pick, its ranking and its pointers are the plain
