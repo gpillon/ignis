@@ -12,6 +12,7 @@ FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", 
                         "locate")
 FIXTURE = os.path.join(FIXTURES, "qwen4-fresh.json.gz")
 RECORDS_FIXTURE = os.path.join(FIXTURES, "qwen4-records-fresh.json.gz")
+TRELLIS_RECORDS_FIXTURE = os.path.join(FIXTURES, "qwen4-trellis-records-fresh.json.gz")
 
 
 class Qwen4FreshSetTest(unittest.TestCase):
@@ -37,6 +38,24 @@ class Qwen4FreshSetTest(unittest.TestCase):
         self.assertEqual(sum(counts[("short", v)] for v in ("present", "absent")), qwen4_fresh_set.RECORDS_SHORT_STATES)
         self.assertTrue(set(qwen4_fresh_set.RECORDS_SEEDS).isdisjoint(qwen4_fresh_set.SEEDS + (20261240, 20261241, 20261242)),
                         "no seed another set of the GPU test used")
+
+    def test_the_trellis_records_fixture_names_this_maker_its_seeds_and_holds_records_alone(self):
+        """GitHub #1028's fresh questions: GitHub #1022's kinds and sizes, no question of that set."""
+        with gzip.open(TRELLIS_RECORDS_FIXTURE) as f:
+            doc = json.load(f)
+        self.assertEqual(doc["made_by"], qwen4_fresh_set.TRELLIS_RECORDS_MADE_BY)
+        self.assertEqual(tuple(doc["seeds"].values()), qwen4_fresh_set.TRELLIS_RECORDS_SEEDS)
+        counts = {}
+        for q in doc["questions"]:
+            self.assertEqual(q["family"], "records")
+            counts[(q["set"], q["variant"])] = counts.get((q["set"], q["variant"]), 0) + 1
+        self.assertEqual((counts[("records", "present")], counts[("records", "absent")]), (96, 24))
+        self.assertEqual(counts[("short", "present")] + counts[("short", "absent")], qwen4_fresh_set.RECORDS_SHORT_STATES)
+        used = qwen4_fresh_set.SEEDS + qwen4_fresh_set.RECORDS_SEEDS + (20261240, 20261241, 20261242)
+        self.assertTrue(set(qwen4_fresh_set.TRELLIS_RECORDS_SEEDS).isdisjoint(used), "no seed another set of the GPU test used")
+        with gzip.open(RECORDS_FIXTURE) as f:
+            read = {json.dumps(state) for state in json.load(f)["states"]}
+        self.assertTrue(read.isdisjoint(json.dumps(state) for state in doc["states"]), "no state another set holds")
 
     def test_a_removed_twin_is_kept_as_the_lines_it_changes(self):
         fixture = qwen4_fresh_set.Fixture()
