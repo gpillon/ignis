@@ -17,15 +17,21 @@
 // split kernels (GitHub #959, Qwen4-35B-A3B's build alone).
 //
 // A trap leaves the CUDA context unusable, so every mode is its own process (one CTest entry
-// each). ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
+// each). On a card with a display watchdog (every one under Windows) the launch sometimes ends with
+// cudaErrorLaunchTimeout after 6 to 8 s instead, most likely a trap the driver did not report; that can
+// go on from run to run (6.2 minutes measured, GitHub #1015). The test says so and runs the mode once
+// more, in a process of its own, which must trap; a second reset fails it, since another fault that
+// halts the kernel, an out-of-bounds access say, could go unreported the same way. The rule is
+// moe_trap_verdict.h's. ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
 #include "ignis_moe.h"
 #include "moe_experts_common.h"
 #include "moe_fixture.h"
+#include "moe_trap_case.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,7 +41,8 @@ using namespace moe_test;
 int main(int argc, char **argv) {
   // A "-clusters" suffix runs a decode mode on the clusters route, "-registers" on the register
   // ticket kernel, "-selected" on the selected route; without one, the tickets route (its staged kernel
-  // at these 2 tokens).
+  // at these 2 tokens). The selected route runs its own kernel from 3 tokens (moe_decode.cu's
+  // kSelectedMinTokens) and the register kernel below, so its modes run 3.
   std::string mode = argc > 1 ? argv[1] : "decode";
   auto strip = [&](const std::string &suffix) {
     const bool has = mode.size() > suffix.size() && mode.compare(mode.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -52,8 +59,9 @@ int main(int argc, char **argv) {
   const bool nan = mode == "decode-nan" || mode == "prefill-nan";
   int devices = 0;
   MOE_CUDA(cudaGetDeviceCount(&devices));
+  const TrapCase trap = trap_case("test_moe_slot_trap", argc, argv, "decode");
   MOE_CUDA(cudaFree(nullptr));  // a working context before the deliberate failure
-  const int tokens = prefill ? 32 : 2;
+  const int tokens = prefill ? 32 : selected ? 3 : 2;
   const uint32_t max_tokens = 64;
   std::vector<uint16_t> x(static_cast<std::size_t>(tokens) * kH, f32_to_bf16(0.5f));
   if (nan) {
@@ -98,31 +106,10 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  const auto launched = std::chrono::steady_clock::now();
   const int32_t rc = prefill ? ignis_moe_experts_prefill(dx.p, tokens, dids.as<int32_t>(), dw.as<float>(),
                                                          dslots.as<ignis_moe_slot>(), &ws, acc.as<int64_t>(), nullptr)
                              : ignis_moe_experts_decode(dx.p, tokens, dids.as<int32_t>(), dw.as<float>(),
                                                         dslots.as<ignis_moe_slot>(), &ws, acc.as<int64_t>(), nullptr);
-  const cudaError_t err = cudaDeviceSynchronize();
-  // stderr, which is unbuffered: std::_Exit flushes nothing, and under CTest stdout is a pipe.
-  const std::string op_error = rc != 0 ? ignis_moe_last_error() : "";
-  std::fprintf(stderr, "trap (%s): launch rc %d%s%s, synchronize: %s (%d)\n", mode.c_str(), rc, op_error.empty() ? "" : ": ",
-               op_error.c_str(), cudaGetErrorString(err), static_cast<int>(err));
-  // The trap is asynchronous, and the first call into the driver after the trapping kernel has
-  // run reports it. That is usually the synchronize above. On a loaded host the op's own launch
-  // check can come first (prefill: after its grouping kernels; decode: right after its launch),
-  // and the op then returns -1 naming the launch failure (GitHub #424). Either way the context
-  // holds cudaErrorLaunchFailure. A rejection before any launch leaves it at cudaSuccess, and an
-  // out-of-bounds access at cudaErrorIllegalAddress.
-  const std::string launch_failure = std::string("launch failed: ") + cudaGetErrorString(cudaErrorLaunchFailure);
-  const bool trap_at_launch = rc != 0 && op_error.find(launch_failure) != std::string::npos;
-  if ((rc != 0 && !trap_at_launch) || err != cudaErrorLaunchFailure) {
-    std::fprintf(stderr, "test_moe_slot_trap (%s): expected the launch to trap (cudaErrorLaunchFailure)\n", mode.c_str());
-    std::fflush(stderr);
-    std::_Exit(1);
-  }
-  std::printf("test_moe_slot_trap (%s): OK, trap seen by %s\n", mode.c_str(),
-              trap_at_launch ? "the op's launch check" : "the synchronize");
-  // The context is gone after the trap; leave without touching it again.
-  std::fflush(stdout);
-  std::_Exit(0);
+  end_trap_case(trap, launched, rc);
 }

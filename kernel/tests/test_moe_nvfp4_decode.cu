@@ -42,7 +42,8 @@
 //               not 16-byte aligned: -1 with the reason, nothing launched.
 //   traps       (argv[1], one process each, as test_moe_slot_trap) trap-tag: a selected expert's
 //               slot holds a trellis record's tag; trap-null: its record is NULL. The kernel traps
-//               (cudaErrorLaunchFailure) rather than read either as NVFP4 weights.
+//               (cudaErrorLaunchFailure) rather than read either as NVFP4 weights. A display
+//               watchdog's reset is told apart and tried once more (moe_trap_verdict.h).
 //
 // Tolerance. Every product the kernel forms is exact (e2m1 x e4m3 is a BF16, its product with a
 // BF16 activation exact in FP32); it rounds only where it sums, in FP32 over 2048 (gate/up) and 512
@@ -61,10 +62,12 @@
 #include "moe_experts_common.h"
 #include "moe_fixture.h"
 #include "moe_nvfp4_host.h"
+#include "moe_trap_case.h"
 
 #include "../src/pdl_launch.cuh"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -708,7 +711,7 @@ void refusals_arm(const Fixture &f, Buffers &b) {
 }
 
 // One row whose first expert's gate/up slot is not an NVFP4 record: the kernel must trap.
-int trap_mode(const std::string &mode) {
+[[noreturn]] void trap_mode(const TrapCase &trap) {
   Fixture f;
   std::vector<int> identity(2 * kNvfp4Records);
   std::iota(identity.begin(), identity.end(), 0);
@@ -717,7 +720,7 @@ int trap_mode(const std::string &mode) {
   const Rows rows = make_rows(4900);
   std::vector<ignis_moe_slot> slots = download<ignis_moe_slot>(f.d_slots.p, static_cast<std::size_t>(kE) * 2);
   ignis_moe_slot &victim = slots[rows.ids[0] * 2 + IGNIS_MOE_PROJ_GATE_UP];
-  if (mode == "trap-tag") {
+  if (std::strcmp(trap.mode, "trap-tag") == 0) {
     victim.k2 = 4;  // a trellis K
   } else {
     victim.record = nullptr;
@@ -726,24 +729,10 @@ int trap_mode(const std::string &mode) {
   upload(b.dx, std::vector<uint16_t>(rows.x.begin(), rows.x.begin() + kH));
   upload(b.dids, std::vector<int32_t>(rows.ids.begin(), rows.ids.begin() + kTop));
   upload(b.dw, std::vector<float>(rows.weights.begin(), rows.weights.begin() + kTop));
+  const auto launched = std::chrono::steady_clock::now();
   const int32_t rc = ignis_moe_nvfp4_experts_decode_mma(b.dx.p, 1, b.dids.as<int32_t>(), b.dw.as<float>(),
                                                         f.d_slots.as<ignis_moe_slot>(), &b.ws, b.acc.as<int64_t>(), nullptr);
-  const cudaError_t err = cudaDeviceSynchronize();
-  const std::string op_error = rc != 0 ? ignis_moe_last_error() : "";
-  std::fprintf(stderr, "trap (%s): launch rc %d%s%s, synchronize: %s (%d)\n", mode.c_str(), rc, op_error.empty() ? "" : ": ",
-               op_error.c_str(), cudaGetErrorString(err), static_cast<int>(err));
-  // As test_moe_slot_trap: the op's own launch check may report the trap first (GitHub #424).
-  const std::string launch_failure = std::string("launch failed: ") + cudaGetErrorString(cudaErrorLaunchFailure);
-  const bool trap_at_launch = rc != 0 && op_error.find(launch_failure) != std::string::npos;
-  if ((rc != 0 && !trap_at_launch) || err != cudaErrorLaunchFailure) {
-    std::fprintf(stderr, "test_moe_nvfp4_decode (%s): expected the launch to trap (cudaErrorLaunchFailure)\n", mode.c_str());
-    std::fflush(stderr);
-    std::_Exit(1);
-  }
-  std::printf("test_moe_nvfp4_decode (%s): OK, trap seen by %s\n", mode.c_str(),
-              trap_at_launch ? "the op's launch check" : "the synchronize");
-  std::fflush(stdout);
-  std::_Exit(0);
+  end_trap_case(trap, launched, rc);
 }
 
 }  // namespace
@@ -757,7 +746,7 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "test_moe_nvfp4_decode: unknown mode %s (trap-tag, trap-null)\n", mode.c_str());
       return 1;
     }
-    return trap_mode(mode);
+    trap_mode(trap_case("test_moe_nvfp4_decode", argc, argv, nullptr));
   }
   std::printf("routed experts in NVFP4, A16 on the decode route, at %d / %d / %d x top-%d\n", kH, kI, kE, kTop);
   layout_arm();
