@@ -11,7 +11,7 @@
   https://github.com/gpillon/ignis/issues/979,
   [the chunk as one captured graph](2026-12-07-qwen4-35b-a3bs-prompt-chunk-as-one-captured-graph.md)
 - Superseded by: none
-- Summary: The prompt graphs' budget summed device-wide free memory, which other programs move: the slow pattern at most starts. It now plans an exec by its node count, the same at every start; the judged runs are pending.
+- Summary: The prompt graphs' budget summed device-wide free memory, which other programs move: the slow pattern at most starts. Planned by an exec's node count, 12 of 12 trellis starts and 6 of 6 NVFP4 ones run the fast one.
 
 ## Question
 
@@ -78,7 +78,31 @@ process 12 MiB up over its load both times).
 
 ### The judged runs
 
-Not run yet.
+Each start: two short requests, the five prompts one at a time, then four at
+once; the counters over the five.
+
+| File | Starts | Graphed / eager, every start | Execs launched as readied ahead | First token, median of the starts' medians (their range) | Process's memory, end over load |
+|---|---|---|---|---|---|
+| trellis | 12 | 20 / 5 | 10 | 0.499 s (0.462-0.556) | +10 MiB, every start |
+| NVFP4 | 6 | 20 / 5 | 10 | 0.370 s (0.352-0.407) | +10 MiB, every start |
+
+- Pattern: met, 12 of 12 and 6 of 6, the faster one each time.
+- Memory, as the bar was written: not met. The trellis starts ended at 28,341
+  to 28,445 MiB, the ones before the change at 27,611 to 27,635. The bar left
+  out that the plan sizes the KV pool by the memory free at the start: the card
+  had about 0.8 GB more free hours later, and the pool took it. The graphs' own
+  share did not grow: 10 MiB over the load at every judged start, and 10 at
+  four of the five starts before the change (4 at the one that never held two
+  execs).
+- First token: 0.363 s and 0.373 s were read with the whole n-gram table in
+  RAM; host RAM was short here, and every start held a tenth of it (1.2 GB) and
+  read the rest from disk. The five starts before the change, under the same
+  limit and beside heavier builds, read 0.635 to 0.794 s. No time here says
+  what the change is worth; the diagnosis's two values do.
+
+The captured chunks' bits against the eager ones
+(`flash_next_prefill_graphs_gpu.rs`, both Qwen4-35B-A3B tests) passed on the
+changed build, once.
 
 ## Finding
 
