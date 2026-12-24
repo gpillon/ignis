@@ -98,6 +98,7 @@ pub mod image_transformer;
 pub mod image_vae;
 pub mod image_vision;
 pub mod identity;
+pub mod kept;
 pub mod kv;
 pub mod kv_format;
 pub mod lane_lines;

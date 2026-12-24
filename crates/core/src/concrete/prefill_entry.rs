@@ -403,7 +403,7 @@ impl ConcreteScheduler {
         // have moved what the first choice stood on.
         let mut returned_from_kv_ram = false;
         if let Some((spilled, length)) = returns
-            && self.return_prefix(spilled, events)
+            && self.return_prefix(i, spilled, events)
         {
             returned_from_kv_ram = true;
             retained = self.claimable(self.checkpoints.select(&lookup, length));

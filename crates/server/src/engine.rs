@@ -85,6 +85,9 @@ enum Command {
         /// Asked of the request's first token (#518), when it has stop
         /// sequences.
         first_stop: Option<FirstTokenStop>,
+        /// The server's request it is asked for, which what it keeps is kept
+        /// for (GitHub #1030).
+        kept_for: Option<ignis_core::kept::KeptFor>,
         reply: oneshot::Sender<Result<(RequestId, EventStream), SubmitError>>,
     },
     /// Whether the scheduler would refuse a request for good, whatever is
@@ -515,8 +518,33 @@ impl Engine {
         notes: RequestNotes,
         first_stop: Option<FirstTokenStop>,
     ) -> Result<(RequestId, EventStream), SubmitError> {
+        self.send_submit(input, class, notes, first_stop, None).await
+    }
+
+    /// [`Engine::submit_with_media`] for one of the prompts a request in
+    /// flight asks (GitHub #1030, ADR 0023): the retained state it leaves or
+    /// resumes from is kept until that request ends.
+    pub async fn submit_kept(
+        &self,
+        input: RequestInput,
+        class: RequestClass,
+        media: Option<MediaStats>,
+        kept_for: ignis_core::kept::KeptFor,
+    ) -> Result<(RequestId, EventStream), SubmitError> {
+        let notes = RequestNotes { media, ..RequestNotes::default() };
+        self.send_submit(input, class, notes, None, Some(kept_for)).await
+    }
+
+    async fn send_submit(
+        &self,
+        input: RequestInput,
+        class: RequestClass,
+        notes: RequestNotes,
+        first_stop: Option<FirstTokenStop>,
+        kept_for: Option<ignis_core::kept::KeptFor>,
+    ) -> Result<(RequestId, EventStream), SubmitError> {
         let (reply, reply_rx) = oneshot::channel();
-        if self.commands.send(Command::Submit { input, class, notes, first_stop, reply }).is_err() {
+        if self.commands.send(Command::Submit { input, class, notes, first_stop, kept_for, reply }).is_err() {
             return Err(SubmitError::Full);
         }
         let mut pending = Unread { engine: self, reply: reply_rx, read: false };
@@ -785,7 +813,7 @@ fn handle_command(
     freed: &watch::Sender<u64>,
 ) -> bool {
     match command {
-        Command::Submit { input, class, notes, first_stop, reply } => {
+        Command::Submit { input, class, notes, first_stop, kept_for, reply } => {
             chain_timing::mark("submitted");
             // P3-06: the request log's `prompt_tokens` field is read here,
             // before `input` moves into `submit` — the scheduler's own
@@ -793,6 +821,9 @@ fn handle_command(
             let prompt_tokens = input.tokens.len() as u32;
             let notes = RequestNotes { structured: input.grammar.as_ref().map(|grammar| grammar.kind()), ..notes };
             let result = scheduler.submit(input, class).map(|id| {
+                if let Some(kept_for) = kept_for {
+                    scheduler.keep_for(id, kept_for);
+                }
                 let (route, stream) = unbounded_channel();
                 streams.insert(id, route);
                 if let Some(first_stop) = first_stop {

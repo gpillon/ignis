@@ -1218,7 +1218,9 @@ The one ordering that decides what loses residency, on the device, in KV-RAM
 and on KV-disk (ADR 0023, ADR 0045). A need moves only what ranks below its
 requester: retained state first, for pages only, since it holds no **resident
 slot**; then `Agent` before `Interactive`, then what is not in the decode
-round, then the latest-submitted.
+round, then the latest-submitted. Retained state a decision in flight has kept
+goes after all other retained state, and never for another request's **retained
+slot**, until that decision ends.
 
 **Chunked prefill**:
 Prefilling a prompt span through the span+position prefill call in **prefill

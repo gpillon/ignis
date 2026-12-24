@@ -3547,6 +3547,10 @@ async fn serve(
     // engine does not load is refused like any other request.
     let (model, lane) = crate::api::split_model_lane(request.model.clone());
     let class = ignis_core::types::RequestClass::for_decision(lane);
+    // GitHub #1030: what its prompts keep is kept for it until it is dropped
+    // with this handler's future: answered, refused or its client gone.
+    let in_flight = ignis_core::kept::InFlight::new();
+    let asker = &Asker { class, kept_for: in_flight.kept_for() };
     // A model this engine does not load can never be served, so it is a
     // refusal of the whole request rather than N identical errors in N
     // answer slots — and it is checked here, before the first submit, for
@@ -3796,11 +3800,11 @@ async fn serve(
         // prefix to share, but it is still one question's failure and not
         // the request's — the same slot an engine-full follower gets, and
         // the same one the sequential loop before #240 gave it.
-        replies[slot] = Some(alone(server, collect(slot), ready, class).await);
+        replies[slot] = Some(alone(server, collect(slot), ready, asker).await);
     }
     // The followers, in waves ([`in_waves`]).
     let followers = followers.into_iter().map(|(slot, ready)| (slot, ready, collect(slot))).collect();
-    for (slot, reply) in in_waves(server, followers, class).await {
+    for (slot, reply) in in_waves(server, followers, asker).await {
         replies[slot] = Some(reply);
     }
 
@@ -3812,7 +3816,7 @@ async fn serve(
         (None, true) => None,
     };
     if let (Some(calibration), false) = (locate, shortlists.is_empty()) {
-        let (answered, spent) = shortlist::answer_all(server, shortlists, shared, calibration, model.clone(), class).await;
+        let (answered, spent) = shortlist::answer_all(server, shortlists, shared, calibration, model.clone(), asker).await;
         input_tokens = input_tokens.saturating_add(spent);
         for (slot, answer, summary) in answered {
             shortlisted.insert(slot, (answer, summary));
@@ -5367,6 +5371,13 @@ fn kept_reasoning(engine: &crate::engine::Engine, input: &ignis_core::types::Req
     }
 }
 
+/// Who asks a decision's prompts: its class, and the request in flight that
+/// what they keep is kept for (GitHub #1030).
+struct Asker {
+    class: ignis_core::types::RequestClass,
+    kept_for: ignis_core::kept::KeptFor,
+}
+
 /// Put one rendered question to the model and shape its answer.
 ///
 /// A failure here is per-question by design (spec 04): the engine already
@@ -5377,7 +5388,7 @@ async fn ask(
     server: &crate::Server,
     collect: Collect<'_>,
     mut ready: Rendered,
-    class: ignis_core::types::RequestClass,
+    asker: &Asker,
 ) -> Attempt {
     // GitHub #260: a head question over a state with no image fails as the
     // chain's does, and costs nothing — there is no span to read.
@@ -5408,10 +5419,10 @@ async fn ask(
         _ => kept_block(&engine, &ready.input),
     };
     let submitted = match &ready.reasoned {
-        None => engine.submit_with_media(ready.input.clone(), class, ready.media).await,
+        None => engine.submit_kept(ready.input.clone(), asker.class, ready.media, asker.kept_for.clone()).await,
         Some(plan) => {
             let least = if collect.must_claim() { kept } else { 0 };
-            let (tokens, closed, reused) = match write_reasoning(&engine, &ready.input, plan.think_end, class, ready.media, asked, least).await {
+            let (tokens, closed, reused) = match write_reasoning(&engine, &ready.input, plan.think_end, asker, ready.media, asked, least).await {
                 Wrote::Full => return Attempt::Full(ready),
                 Wrote::Failed { answer, written } => {
                     let wrote = (written > 0).then(|| Reasoning { written, fed: 0, text: String::new() });
@@ -5439,7 +5450,7 @@ async fn ask(
             };
             wrote.fed = fed;
             reasoning = Some(wrote);
-            submit_admitted(&engine, input, class, ready.media, asked).await
+            submit_admitted(&engine, input, asker, ready.media, asked).await
         }
     };
     let (id, mut events) = match submitted {
@@ -5589,13 +5600,13 @@ async fn write_reasoning(
     engine: &crate::engine::Engine,
     input: &ignis_core::types::RequestInput,
     think_end: TokenId,
-    class: ignis_core::types::RequestClass,
+    asker: &Asker,
     media: Option<crate::media::MediaStats>,
     deadline: tokio::time::Instant,
     least: u32,
 ) -> Wrote {
     use ignis_core::types::{FinishReason, SchedEvent};
-    let (id, mut events) = match engine.submit_with_media(input.clone(), class, media).await {
+    let (id, mut events) = match engine.submit_kept(input.clone(), asker.class, media, asker.kept_for.clone()).await {
         Ok(pair) => pair,
         Err(ignis_core::SubmitError::Full) => return Wrote::Full,
         Err(error) => return Wrote::Failed { answer: failed("submit_failed", format!("{error:?}")), written: 0 },
@@ -5647,14 +5658,14 @@ async fn write_reasoning(
 async fn submit_admitted(
     engine: &crate::engine::Engine,
     input: ignis_core::types::RequestInput,
-    class: ignis_core::types::RequestClass,
+    asker: &Asker,
     media: Option<crate::media::MediaStats>,
     deadline: tokio::time::Instant,
 ) -> Result<(ignis_core::types::RequestId, crate::engine::EventStream), ignis_core::SubmitError> {
     loop {
         let mut freed = engine.freed();
         freed.borrow_and_update();
-        match engine.submit_with_media(input.clone(), class, media).await {
+        match engine.submit_kept(input.clone(), asker.class, media, asker.kept_for.clone()).await {
             Err(ignis_core::SubmitError::Full) => {
                 if !matches!(tokio::time::timeout_at(deadline, freed.changed()).await, Ok(Ok(()))) {
                     return Err(ignis_core::SubmitError::Full);
@@ -5679,7 +5690,7 @@ async fn submit_admitted(
 async fn in_waves<'a>(
     server: &crate::Server,
     items: Vec<(usize, Rendered, Collect<'a>)>,
-    class: ignis_core::types::RequestClass,
+    asker: &Asker,
 ) -> Vec<(usize, Reply)> {
     let mut out = Vec::with_capacity(items.len());
     let mut pending: std::collections::VecDeque<_> = items.into();
@@ -5690,7 +5701,7 @@ async fn in_waves<'a>(
         let asked: Vec<(usize, Collect<'a>)> = wave.iter().map(|(slot, _, collect)| (*slot, *collect)).collect();
         let run = wave
             .into_iter()
-            .map(|(_, ready, collect)| ask(server, collect, ready, class))
+            .map(|(_, ready, collect)| ask(server, collect, ready, asker))
             .collect();
         let mut answered_one = false;
         for ((slot, collect), attempt) in asked.into_iter().zip(concurrently(run).await) {
@@ -5716,14 +5727,14 @@ async fn in_waves<'a>(
 async fn led<'a>(
     server: &crate::Server,
     mut items: Vec<(usize, Rendered, Collect<'a>)>,
-    class: ignis_core::types::RequestClass,
+    asker: &Asker,
 ) -> Vec<(usize, Reply)> {
     if items.is_empty() {
         return Vec::new();
     }
     let (slot, ready, collect) = items.remove(0);
-    let mut out = vec![(slot, alone(server, collect, ready, class).await)];
-    out.extend(in_waves(server, items, class).await);
+    let mut out = vec![(slot, alone(server, collect, ready, asker).await)];
+    out.extend(in_waves(server, items, asker).await);
     out
 }
 
@@ -5733,9 +5744,9 @@ async fn alone(
     server: &crate::Server,
     collect: Collect<'_>,
     ready: Rendered,
-    class: ignis_core::types::RequestClass,
+    asker: &Asker,
 ) -> Reply {
-    match ask(server, collect, ready, class).await {
+    match ask(server, collect, ready, asker).await {
         Attempt::Answered(reply) => reply,
         Attempt::Full(_) => Reply::failed(collect, engine_full()),
     }

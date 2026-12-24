@@ -1156,6 +1156,17 @@ pub trait Scheduler: Send {
         Vec::new()
     }
 
+    /// `request`, just submitted, is one of those a server's request asks:
+    /// the retained state its prompt leaves or resumes from is not given up
+    /// for a retained slot while that one is in flight (GitHub #1030, ADR
+    /// 0023).
+    ///
+    /// The default keeps nothing for it: a scheduler with no retained state
+    /// has none to give up.
+    fn keep_for(&mut self, request: RequestId, kept_for: crate::kept::KeptFor) {
+        let _ = (request, kept_for);
+    }
+
     /// Advance the engine by one scheduling step:
     /// - run **batched prefill** for queued requests (grouped into one GPU
     ///   batch to saturate the GPU and cut burst TTFT),

@@ -38,6 +38,7 @@ use std::time::Instant;
 use crate::checkpoint::{ReuseSource, TierSet};
 use crate::gdn::GdnState;
 use crate::identity::{MatchKey, PromptContent, PromptKeys};
+use crate::kept::{Keepers, KeptFor};
 use crate::types::{BoundaryLifetime, FanOutId, RequestClass, RequestId};
 
 /// An opaque handle to a cached prefix entry (a claimant's reference to a
@@ -146,6 +147,8 @@ pub struct PrefixEntry {
     /// from, and the backend holds no handle on it -- it lives as long as
     /// something stands on it.
     pub pages_only: bool,
+    /// The requests in flight its retention is kept for (GitHub #1030).
+    pub kept_for: Keepers,
 }
 
 /// An entry [`PrefixCache::release`] dropped: the pages it gives back, and the
@@ -375,6 +378,7 @@ impl PrefixCache {
             refcount: 1, // the registrant is the first claimant
             retained: None,
             pages_only,
+            kept_for: Keepers::default(),
         };
         let (id, pages) = (entry.id, entry.pages);
         self.next_id += 1;
@@ -583,14 +587,29 @@ impl PrefixCache {
             .collect()
     }
 
+    /// Keep every entry `prompt` begins with for `request`, still in flight
+    /// (GitHub #1030), and name those whose copy is in KV-RAM.
+    pub fn keep_for(&mut self, prompt: &PromptKeys, request: &KeptFor) -> Vec<SpilledPrefixId> {
+        for e in self.entries.iter_mut().filter(|e| !e.pages_only && prompt.matches(e.length_tokens, e.key)) {
+            e.kept_for.add(request);
+        }
+        self.spilled.iter().filter(|s| prompt.matches(s.length_tokens, s.key)).map(|s| s.id).collect()
+    }
+
+    /// Whether `entry` is a retained prefix a request in flight keeps.
+    pub fn is_kept(&self, entry: PrefixId) -> bool {
+        self.entry(entry).is_some_and(|e| e.retained.is_some() && e.kept_for.any())
+    }
+
     /// The least recently used reclaimable retained prefix — the first-victim
     /// path's choice among them (GitHub #188), or `None` when nothing can be
-    /// given up.
+    /// given up. One a request in flight keeps comes after every other
+    /// (GitHub #1030).
     pub fn lru_retained(&self) -> Option<PrefixId> {
         self.entries
             .iter()
             .filter(|e| e.retained.is_some() && e.refcount == 1)
-            .min_by_key(|e| (e.retained.map(|r| r.at), e.id))
+            .min_by_key(|e| (e.kept_for.any(), e.retained.map(|r| r.at), e.id))
             .map(|e| e.id)
     }
 
@@ -602,10 +621,22 @@ impl PrefixCache {
     ///
     /// The page path's [`PrefixCache::lru_retained`] keeps #188's order, least
     /// recently used alone.
+    ///
+    /// Never one a request in flight keeps (GitHub #1030).
     pub fn retained_slot_victim(&self) -> Option<PrefixId> {
+        self.slot_victim_among(|e| !e.kept_for.any())
+    }
+
+    /// [`PrefixCache::retained_slot_victim`] among those `request` alone
+    /// keeps: what it may give up of its own for what it keeps next.
+    pub fn own_slot_victim(&self, request: &KeptFor) -> Option<PrefixId> {
+        self.slot_victim_among(|e| e.kept_for.only(request))
+    }
+
+    fn slot_victim_among(&self, candidate: impl Fn(&PrefixEntry) -> bool) -> Option<PrefixId> {
         self.entries
             .iter()
-            .filter(|e| e.refcount == 1)
+            .filter(|e| e.refcount == 1 && candidate(e))
             .filter_map(|e| e.retained.map(|r| (e.id, r)))
             .min_by_key(|&(id, r)| (r.class.eviction_rank(), r.at, id))
             .map(|(id, _)| id)

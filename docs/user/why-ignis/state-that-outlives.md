@@ -37,7 +37,8 @@ VRAM, so the KV pool is larger.
 
 Under pressure state moves down: device, then KV-RAM (a pinned arena), then
 KV-disk (one file per state). One eviction order spans the tiers: class first,
-`agent` before `interactive`, then protection and recency
+`agent` before `interactive`, then protection and recency; what a decision in
+flight has kept is the last retained state to go
 ([ADR 0023](../../adr/0023-unified-eviction-priority.md)). A sequence moves
 only when a request ranked above it needs the room, a window at a time between
 decode rounds, and resumes bit-exact where it stopped. A match in a lower tier

@@ -68,6 +68,7 @@ use std::time::Instant;
 use crate::gdn::GdnState;
 use crate::identity::{BlobHeader, BlobIdentity, IdentityMismatch, MatchKey, PromptContent, PromptKeys};
 use crate::prefix::PrefixId;
+use crate::kept::{Keepers, KeptFor};
 use crate::types::{RequestClass, RequestId};
 
 /// An opaque handle to a retained prompt checkpoint.
@@ -495,6 +496,8 @@ pub struct CheckpointEntry {
     /// keeps once it is a bet rather than a request (ADR 0023's class order,
     /// carried because the request itself is long gone when KV-RAM ranks it).
     pub class: RequestClass,
+    /// The requests in flight it is kept for (GitHub #1030).
+    pub kept_for: Keepers,
 }
 
 impl CheckpointEntry {
@@ -850,6 +853,7 @@ impl CheckpointPool {
             use_tick,
             used_at: capture.captured_at,
             class: capture.class,
+            kept_for: Keepers::default(),
         });
         Ok(Retained {
             id,
@@ -1091,10 +1095,37 @@ impl CheckpointPool {
     ///
     /// [`CheckpointPool::victim_in`] keeps the page path's least recently used
     /// alone.
+    ///
+    /// Never one a request in flight keeps (GitHub #1030).
     pub fn retained_slot_victim(&self, claimed: &[CheckpointId]) -> Option<CheckpointEntry> {
+        self.slot_victim_among(claimed, |e| !e.kept_for.any())
+    }
+
+    /// [`CheckpointPool::retained_slot_victim`] among those `request` alone
+    /// keeps: what it may give up of its own for what it keeps next.
+    pub fn own_slot_victim(&self, claimed: &[CheckpointId], request: &KeptFor) -> Option<CheckpointEntry> {
+        self.slot_victim_among(claimed, |e| e.kept_for.only(request))
+    }
+
+    /// Keep every entry `prompt` begins with for `request`, still in flight
+    /// (GitHub #1030), and name them.
+    pub fn keep_for(&mut self, prompt: &PromptKeys, request: &KeptFor) -> Vec<CheckpointId> {
+        let mut kept = Vec::new();
+        for e in self.entries.iter_mut().filter(|e| prompt.matches(e.tokens, e.key)) {
+            e.kept_for.add(request);
+            kept.push(e.id);
+        }
+        kept
+    }
+
+    fn slot_victim_among(
+        &self,
+        claimed: &[CheckpointId],
+        candidate: impl Fn(&CheckpointEntry) -> bool,
+    ) -> Option<CheckpointEntry> {
         self.entries
             .iter()
-            .filter(|e| e.tier == ReuseSource::Device && !claimed.contains(&e.id))
+            .filter(|e| e.tier == ReuseSource::Device && !claimed.contains(&e.id) && candidate(e))
             .min_by_key(|e| (e.class.eviction_rank(), e.use_tick, e.id))
             .cloned()
     }

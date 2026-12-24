@@ -545,6 +545,120 @@ async fn the_questions_of_one_request_keep_their_own_prompts_at_any_lanes_and_sl
     }
 }
 
+/// The 27B's load over the mock, its eight lanes and `slots` retained slots.
+fn the_27bs_server(slots: u32) -> Server {
+    let scheduler = ConcreteScheduler::with_config(
+        SchedulerConfig {
+            model: "test-model".into(),
+            max_in_flight: 8,
+            retained_slots: slots,
+            kv_capacity_pages: 1_000_000,
+            ..SchedulerConfig::default()
+        },
+        the_27b() as Arc<dyn ignis_core::Compute>,
+    );
+    Server::new(Engine::new(Box::new(scheduler)), Box::new(OpenerTemplate)).with_family(ModelFamily::Qwen38_27b).with_metrics()
+}
+
+/// `n` finished interactive conversations, each leaving its system block
+/// retained: tokens no other prompt has. How many found no slot for it.
+async fn interactive_prompts(server: &Server, n: u32) -> usize {
+    let mut skipped = 0;
+    let engine = server.active().text_engine().clone();
+    for prompt in 0..n {
+        let input = ignis_core::types::RequestInput {
+            decision: None,
+            constrained: None,
+            forced_literal: None,
+            grammar: None,
+            warm_up: false,
+            multimodal: None,
+            opener_tokens: None,
+            user_turn_tokens: None,
+            system_block_tokens: Some(48),
+            reuse_boundaries: Vec::new(),
+            model: "test-model".into(),
+            tokens: (0..64).map(|t| 1_000_000 + prompt * 64 + t).collect(),
+            params: ignis_core::types::DecodeParams { max_tokens: Some(1), ..Default::default() },
+        };
+        let (_, mut events) = engine.submit(input, ignis_core::types::RequestClass::Interactive).await.expect("admitted");
+        while let Some(event) = events.recv().await {
+            skipped += usize::from(matches!(event, ignis_core::types::SchedEvent::RetainedSlotSkipped { .. }));
+        }
+    }
+    skipped
+}
+
+/// GitHub #1030 (ADR 0023): earlier interactive prompts hold every retained
+/// slot, and a decision, of the `agent` class by default, still finds every
+/// prompt it kept: what it keeps is not given up before it ends, whatever the
+/// class of what was there. Asked again it loses none either.
+#[tokio::test]
+async fn a_decision_keeps_its_prompts_over_the_interactive_ones_that_fill_the_slots() {
+    let server = the_27bs_server(16);
+    assert_eq!(interactive_prompts(&server, 16).await, 0);
+    let app = server.app();
+    for (what, found) in [("the first try", [40, 0, 0]), ("a retry", [80, 0, 0])] {
+        let (status, response) = decide(&app, &twenty_logs("")).await;
+        assert_eq!(status, 200, "{what}: {response}");
+        assert_eq!(follower_steps(&server)[1], found, "{what}: claimed, lost, unkept, so far");
+        for n in 0..20 {
+            assert_eq!(response["answers"][format!("q{n}")]["type"], "locate", "{what}: q{n}: {response}");
+        }
+    }
+}
+
+/// GitHub #1030: what a decision kept is given up like any other prompt once
+/// it ended, here answered, or its client gone with its questions half asked.
+#[tokio::test]
+async fn a_decision_that_ended_gives_its_slots_up_to_interactive_prompts() {
+    let server = the_27bs_server(2);
+    let (status, response) = decide(&server.app(), &twenty_logs("")).await;
+    assert_eq!((status, follower_steps(&server)[1]), (200, [40, 0, 0]), "{response}");
+    assert_eq!(interactive_prompts(&server, 2).await, 0, "after an answer");
+
+    let server = the_27bs_server(2);
+    let app = server.app();
+    let begun = async {
+        while follower_steps(&server)[1][0] == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = begun => {}
+        (status, response) = async { decide(&app, &twenty_logs("")).await } => panic!("ended before its client left: {status} {response}"),
+    }
+    assert_eq!(interactive_prompts(&server, 2).await, 0, "after its client left");
+}
+
+/// GitHub #1030: two decisions at once, each wider than the slots, neither
+/// wait for one another nor hang: a question whose prompt found no slot is
+/// refused for a retry, as one that lost it, and the next request finds all
+/// it needs.
+#[tokio::test]
+async fn decisions_that_fill_the_slots_between_them_answer_or_refuse_and_never_wait() {
+    let server = the_27bs_server(2);
+    let app = server.app();
+    let asked = twenty_logs("");
+    let other = asked.replace("which one failed", "which one was evicted").replace("on node", "at host");
+    let (one, two) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(decide(&app, &asked), decide(&app, &other))
+    })
+    .await
+    .expect("both end");
+    for (status, response) in [one, two] {
+        assert_eq!(status, 200, "{response}");
+        for n in 0..20 {
+            let answer = &response["answers"][format!("q{n}")];
+            assert!(answer["type"] == "locate" || answer["code"] == "locate_prefix_lost", "q{n}: {answer}");
+        }
+    }
+    let [claimed, lost, unkept] = follower_steps(&server)[1];
+    let (_, response) = decide(&app, &other).await;
+    assert_eq!(follower_steps(&server)[1], [claimed + 40, lost, unkept], "{response}");
+}
+
 /// GitHub #1025: a records array whose evidence is under one KV page has
 /// nothing a slot can keep: its reading reads its whole prompt every time, as
 /// its baseline did, so it is answered, each time it is asked, and counted as a prompt never kept rather than as one lost. Every file that

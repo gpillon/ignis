@@ -220,6 +220,9 @@ pub struct Request {
     /// a single point in its prompt, and a second capture would be a second
     /// image of state that has since moved on.
     pub checkpoint_captured: bool,
+    /// The request of the server's this one is asked for (GitHub #1030), which
+    /// the retained state its prompt begins with is kept for until it ends.
+    pub kept_for: Option<crate::kept::KeptFor>,
     /// The tiers this request's look found nothing retained in, by kind: the
     /// checkpoint lookup's (GitHub #190) and the prefix walk's (#222),
     /// reported together when its first chunk lands. A request waiting for
@@ -376,6 +379,7 @@ impl Request {
             checkpoint_tokens: 0,
             reuse_source: None,
             checkpoint_captured: false,
+            kept_for: None,
             pending_misses: crate::checkpoint::TiersByKind::default(),
             reuse_key_cache: crate::identity::KeyCache::default(),
             kv_ram_claim: None,

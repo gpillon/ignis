@@ -17,6 +17,18 @@ redone, a retained entry only a bet. On the device it never refuses or delays an
 only: it holds no resident slot, so a need short of one frees a slot first and gives retained state up only for the
 pages still short after that (ADR 0045). A retained entry carries the class of the request that produced it.
 
+**What a decision in flight has kept stays until it ends**, whatever its class and that of what is retained already.
+The retained state the prompts of a `/v1/decide` request leave, or find there, is not given up for a retained slot
+while that request is answered. By class alone an `agent` decision, the default, gave up its own prompts before older
+`Interactive` ones, its `found` steps were refused, and a retry lost more. Ended in any way, it ranks by class again.
+
+- With every slot kept so, a new prompt is not retained; nothing waits and no slot is added. A decision that keeps
+  more than the slots hold gives up its own oldest first, never another's.
+- A live request short of pages still takes it, after all other retained state: retained state never delays an
+  admission, and a decision's own next prompt could otherwise wait on its last.
+- In KV-RAM and on KV-disk it goes after all other retained state, so only live work displaces it, and it asks its
+  room in KV-RAM as an `Interactive` entry just used. A fan-out's head never goes there (ADR 0029).
+
 **What leaves the device.**
 
 - Retained state, prompt checkpoints before retained prefixes (ADR 0029). It spills to KV-RAM, displacing only
@@ -44,6 +56,9 @@ live blob for a newer victim, which re-prefills.
 
 - The asymmetry between the device and the tiers below is deliberate and tested as such: an `Interactive`
   snapshot in probation outlives an `Agent` snapshot in protected.
+- A decision costs interactive use the retained prompts it displaces: up to every slot, for as long as it is
+  answered, where by class it would have taken few. Those go to KV-RAM where it has room. Prompts that end meanwhile
+  may leave nothing, and a second decision may be refused its `found` steps until the first ends.
 - The class has to arrive from the workload. Where no request states one, every request is `Interactive` and the
   orderings collapse to what they were before class: a safe default.
 - A third request class would change two orderings, not one.

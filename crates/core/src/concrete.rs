@@ -192,6 +192,7 @@ use crate::host::{
 use crate::identity::{MatchKey, MediaKey, PromptContent, PromptKeys};
 use crate::prefix::{PrefixCache, PrefixId, Retention, SpilledPrefixId};
 use crate::request::{CaptureLink, Request};
+use crate::kept::{Keepers, KeptFor};
 use crate::retained_slot::{RetainedHolder, RetainedSkip, RetainedSlotLedger};
 use crate::scheduler::{
     CheckpointClaim, Compute, DecodeJob, DecodeOutcome, DiskBlob, DiskBlobMeta, DiskEvent, DiskOp, DiskOutcome,
@@ -816,11 +817,20 @@ struct MovedSequence {
 /// What a pass of the first-victim path may give up for room (GitHub #445).
 #[derive(Debug, Clone, Copy)]
 enum GiveUp {
+    /// Retained state no request in flight keeps (GitHub #1030), and nothing
+    /// else: the room is for retained state itself.
+    UnkeptState,
     /// Retained state, and nothing else.
     RetainedState,
     /// Retained state, then the claims of the requests waiting below an
     /// entry of this rank (ADR 0045).
     ClaimsBelow(Rank),
+}
+
+/// Retained state chosen to go, for a retained slot or for pages.
+enum RetainedVictim {
+    Checkpoint(Box<CheckpointEntry>),
+    Prefix(PrefixId),
 }
 
 /// The room held on the device for entries that have not come in yet (ADR
@@ -1592,11 +1602,27 @@ impl ConcreteScheduler {
         self.pages_let_go(&self.waiting_claims_below(rank), moved)
     }
 
-    /// The KV pages that come back once retained state alone is given up
-    /// (GitHub #765): no claim yields and nothing moves, as for a spilled
-    /// prefix's return ([`Self::return_prefix`]).
-    fn pages_retained_state_gives_up(&self) -> u32 {
-        self.pages_let_go(&[], &[])
+    /// The KV pages that come back once the retained state no request in
+    /// flight keeps is given up (GitHub #765, #1030): no claim yields and
+    /// nothing moves, as for a spilled prefix's return
+    /// ([`Self::return_prefix`]).
+    fn pages_unkept_state_gives_up(&self) -> u32 {
+        let mut staying = self.claimed_device_checkpoints();
+        staying.extend(self.checkpoints.entries().iter().filter(|e| e.kept_for.any()).map(|e| e.id));
+        let links = self.prefix.links_let_go(|p| self.retained_holders_of(p) - self.kept_holders_of(p));
+        self.tail_pages_that_go(&staying) + links.into_iter().map(|p| self.prefix.pages_of(p)).sum::<u32>()
+    }
+
+    /// The holders [`Self::retained_holders_of`] counts on `prefix` that a
+    /// request in flight keeps (GitHub #1030).
+    fn kept_holders_of(&self, prefix: PrefixId) -> u32 {
+        let checkpoints = self
+            .checkpoints
+            .entries()
+            .iter()
+            .filter(|e| e.tier == ReuseSource::Device && e.prefix == prefix && e.kept_for.any())
+            .count() as u32;
+        checkpoints + u32::from(self.prefix.is_kept(prefix))
     }
 
     /// The KV pages that come back once retained state, the waiting `claims`
@@ -1710,18 +1736,20 @@ impl ConcreteScheduler {
         }
     }
 
-    /// A retained slot for `holder`, giving retained state up for one when
-    /// none is free (GitHub #215, ADR 0030), or `None` when nothing can.
+    /// A retained slot for `holder`, which request `idx` needs, giving
+    /// retained state up for one when none is free (GitHub #215, ADR 0030), or
+    /// `None` when nothing can.
     fn take_retained_slot(
         &mut self,
         holder: RetainedHolder,
+        idx: usize,
         events: &mut Vec<SchedEvent>,
     ) -> Option<u32> {
         loop {
             if let Some(slot) = self.retained.take(holder) {
                 return Some(slot);
             }
-            if self.retained.capacity() == 0 || !self.give_up_retained_for_slot(events) {
+            if self.retained.capacity() == 0 || !self.give_up_retained_for_slot(idx, events) {
                 return None;
             }
         }
@@ -1743,27 +1771,83 @@ impl ConcreteScheduler {
     ///
     /// Unlike the page path, a checkpoint on a prefix a live request holds is
     /// a candidate: its own slot comes back whatever the prefix does.
-    fn give_up_retained_for_slot(&mut self, events: &mut Vec<SchedEvent>) -> bool {
+    ///
+    /// GitHub #1030: nor is what a request of the server's still in flight
+    /// keeps, whatever its class, but for what that request keeps next: once
+    /// nothing else can go, it gives up its own, in the same order.
+    fn give_up_retained_for_slot(&mut self, idx: usize, events: &mut Vec<SchedEvent>) -> bool {
+        self.slot_victim(idx).is_some_and(|victim| self.give_up(victim, events))
+    }
+
+    /// What [`Self::give_up_retained_for_slot`] gives up for request `idx`.
+    fn slot_victim(&self, idx: usize) -> Option<RetainedVictim> {
+        let checkpoint = |e: CheckpointEntry| RetainedVictim::Checkpoint(Box::new(e));
         let claimed = self.claimed_device_checkpoints();
-        if let Some(victim) = self.checkpoints.retained_slot_victim(&claimed) {
-            if !self.spill_checkpoint(&victim, events) {
-                let victim = self
-                    .checkpoints
-                    .discard(victim.id)
-                    .expect("the chosen device victim is still retained");
-                self.discard_checkpoint(victim, events);
+        self.checkpoints
+            .retained_slot_victim(&claimed)
+            .map(checkpoint)
+            .or_else(|| self.prefix.retained_slot_victim().map(RetainedVictim::Prefix))
+            .or_else(|| {
+                let own = self.requests[idx].kept_for.as_ref()?;
+                self.checkpoints
+                    .own_slot_victim(&claimed, own)
+                    .map(checkpoint)
+                    .or_else(|| self.prefix.own_slot_victim(own).map(RetainedVictim::Prefix))
+            })
+    }
+
+    /// Give up `victim`: to KV-RAM first, while its pages are still there
+    /// (GitHub #190), else for good. `false` for a prefix no longer retained.
+    fn give_up(&mut self, victim: RetainedVictim, events: &mut Vec<SchedEvent>) -> bool {
+        match victim {
+            RetainedVictim::Checkpoint(victim) => {
+                if !self.spill_checkpoint(&victim, events) {
+                    let victim = self
+                        .checkpoints
+                        .discard(victim.id)
+                        .expect("the chosen device victim is still retained");
+                    self.discard_checkpoint(victim, events);
+                }
             }
-            return true;
+            RetainedVictim::Prefix(prefix) => {
+                self.spill_prefix(prefix, events);
+                if !self.prefix.unretain(prefix) {
+                    return false;
+                }
+                self.release_prefix_claim(Some(prefix));
+            }
         }
-        let Some(prefix) = self.prefix.retained_slot_victim() else {
-            return false;
-        };
-        self.spill_prefix(prefix, events);
-        if !self.prefix.unretain(prefix) {
-            return false;
-        }
-        self.release_prefix_claim(Some(prefix));
         true
+    }
+
+    /// Request `idx`'s prompt is prefilled: where one of the server's requests
+    /// asked it, the retained state it begins with, which it left or found
+    /// there, is kept for that request until it ends (GitHub #1030, ADR 0023).
+    /// Until here the request stands on that state itself.
+    fn keep_for_its_request(&mut self, idx: usize) {
+        let r = &self.requests[idx];
+        let Some(kept_for) = r.kept_for.clone() else {
+            return;
+        };
+        let media = media_keys(&r.input);
+        let lengths = self.checkpoints.match_lengths().chain(self.prefix.match_lengths());
+        let keys = PromptContent::new(&r.input.tokens, &media).keys_for(lengths);
+        let checkpoints = self.checkpoints.keep_for(&keys, &kept_for).into_iter().map(RetainedBlob::Checkpoint);
+        let prefixes = self.prefix.keep_for(&keys, &kept_for).into_iter().map(RetainedBlob::Prefix);
+        for blob in checkpoints.chain(prefixes) {
+            self.host.keep_for(blob, &kept_for);
+            if let Some(disk) = self.disk.as_mut() {
+                disk.held_mut().keep_for(blob, &kept_for);
+            }
+        }
+    }
+
+    /// What retained state asks its room in KV-RAM as: its own class and last
+    /// use, or, kept for a request in flight, an `Interactive` one's in use now
+    /// (GitHub #1030), so what earlier conversations left there does not turn
+    /// it away.
+    fn rank_for_room(&self, class: RequestClass, used_at: Instant, kept_for: &Keepers) -> (RequestClass, Instant) {
+        if kept_for.any() { (RequestClass::Interactive, self.now()) } else { (class, used_at) }
     }
 
     /// Tell `request` its publish or capture was not taken (GitHub #215), with
@@ -2106,10 +2190,10 @@ impl ConcreteScheduler {
     /// that already has a blob there (it was brought back from one) copies
     /// nothing: the blob just ranks by the prefix's latest use.
     fn spill_prefix(&mut self, entry: PrefixId, events: &mut Vec<SchedEvent>) {
-        let Some((publisher, tokens, retention)) = self
+        let Some((publisher, tokens, retention, kept_for)) = self
             .prefix
             .entry(entry)
-            .and_then(|e| e.retained.map(|r| (e.publisher, e.length_tokens, r)))
+            .and_then(|e| e.retained.map(|r| (e.publisher, e.length_tokens, r, e.kept_for.clone())))
         else {
             return;
         };
@@ -2130,7 +2214,7 @@ impl ConcreteScheduler {
             return;
         }
         let spilled = self.prefix_tiers().contains(ReuseSource::KvRam)
-            && self.write_prefix_blob(entry, publisher, tokens, retention, events);
+            && self.write_prefix_blob(entry, publisher, tokens, retention, kept_for, events);
         if !spilled {
             events.push(SchedEvent::RetainedState {
                 operation: RetainedStateOperation::Discard,
@@ -2146,12 +2230,14 @@ impl ConcreteScheduler {
         publisher: RequestId,
         tokens: u32,
         retention: Retention,
+        kept_for: Keepers,
         events: &mut Vec<SchedEvent>,
     ) -> bool {
         let Ok(bytes) = self.compute.prefix_snapshot_size(publisher, tokens) else {
             return false;
         };
-        if !self.make_kv_ram_room_for_retained(bytes, retention.class, retention.used_at, events) {
+        let (class, used_at) = self.rank_for_room(retention.class, retention.used_at, &kept_for);
+        if !self.make_kv_ram_room_for_retained(bytes, class, used_at, events) {
             return false;
         }
         let Ok(bytes) = self.compute.spill_prefix(publisher, tokens) else {
@@ -2161,8 +2247,9 @@ impl ConcreteScheduler {
             self.compute.discard_spilled_prefix(publisher, tokens);
             return false;
         };
-        let blob =
+        let mut blob =
             RetainedKvRamEntry::new(RetainedBlob::Prefix(id), publisher, retention.class, bytes, retention.used_at);
+        blob.kept_for = kept_for;
         if self.host.capture_retained(blob).is_err() {
             self.prefix.forget_spilled(id);
             self.compute.discard_spilled_prefix(publisher, tokens);
@@ -2222,7 +2309,11 @@ impl ConcreteScheduler {
     /// pages and all retained state could hold it together, read before
     /// anything goes. A return that could not happen gives nothing up, on
     /// every advance its request looks again.
-    fn return_prefix(&mut self, id: SpilledPrefixId, events: &mut Vec<SchedEvent>) -> bool {
+    ///
+    /// GitHub #1030: a return is retained state too, so what a request in
+    /// flight keeps goes for it only as it does for any retained slot request
+    /// `idx`, which matched it, asks, and never for its pages.
+    fn return_prefix(&mut self, idx: usize, id: SpilledPrefixId, events: &mut Vec<SchedEvent>) -> bool {
         let Some(spilled) = self.prefix.spilled(id).cloned() else {
             return false;
         };
@@ -2230,7 +2321,10 @@ impl ConcreteScheduler {
             return false;
         }
         let pages = spilled.length_tokens / self.config.kv_page_tokens;
-        if self.kv_used_pages + pages > self.capacity.kv_pages + self.pages_retained_state_gives_up() {
+        if self.kv_used_pages + pages > self.capacity.kv_pages + self.pages_unkept_state_gives_up() {
+            return false;
+        }
+        if self.retained.in_use() == self.retained.capacity() && self.slot_victim(idx).is_none() {
             return false;
         }
         let blob = RetainedBlob::Prefix(id);
@@ -2246,8 +2340,8 @@ impl ConcreteScheduler {
         // Pages first: a slot is taken — and retained state given up for
         // one — only once the prefix is known to fit.
         let fits = self
-            .reclaim_retained_until(|s| s.kv_used_pages + pages <= s.capacity.kv_pages, GiveUp::RetainedState, events)
-            && self.take_retained_slot(holder, events).is_some_and(|slot| {
+            .reclaim_retained_until(|s| s.kv_used_pages + pages <= s.capacity.kv_pages, GiveUp::UnkeptState, events)
+            && self.take_retained_slot(holder, idx, events).is_some_and(|slot| {
                 self.compute
                     .restore_prefix(spilled.publisher, spilled.length_tokens, slot)
                     .is_ok()
@@ -2309,7 +2403,8 @@ impl ConcreteScheduler {
         let Ok(bytes) = self.compute.checkpoint_snapshot_size(entry.publisher) else {
             return false;
         };
-        if !self.make_kv_ram_room_for_retained(bytes, entry.class, entry.used_at, events) {
+        let (class, used_at) = self.rank_for_room(entry.class, entry.used_at, &entry.kept_for);
+        if !self.make_kv_ram_room_for_retained(bytes, class, used_at, events) {
             return false;
         }
         let Ok(bytes) = self.compute.spill_checkpoint(entry.publisher) else {
@@ -2320,13 +2415,14 @@ impl ConcreteScheduler {
         // failure below the caller's discard forgets them again, which is a
         // no-op — nothing is held twice.
         self.forget_checkpoint_image(entry.publisher);
-        let blob = RetainedKvRamEntry::new(
+        let mut blob = RetainedKvRamEntry::new(
             RetainedBlob::Checkpoint(entry.id),
             entry.publisher,
             entry.class,
             bytes,
             entry.used_at,
         );
+        blob.kept_for = entry.kept_for.clone();
         if self.host.capture_retained(blob).is_err()
             || self
                 .checkpoints
@@ -2571,20 +2667,18 @@ impl ConcreteScheduler {
             // the checkpoint's alone, so giving the checkpoint up returns it
             // even while a live request stands on the prefix below — unless a
             // request is about to be built from that checkpoint.
+            //
+            // GitHub #1030: what a request in flight keeps goes last, once no
+            // other retained state gives a page back, and still before a live
+            // request is moved or made to wait.
             let reclaimable = self.reclaimable_prefixes();
             let claimed = self.claimed_device_checkpoints();
-            if let Some(victim) = self.checkpoints.victim_where(ReuseSource::Device, |e| {
-                reclaimable.contains(&e.prefix) || self.tail_page_goes(e, &claimed)
-            }) {
-                if !self.spill_checkpoint(&victim, events) {
-                    let victim = self
-                        .checkpoints
-                        .discard(victim.id)
-                        .expect("the peeked device victim is still retained");
-                    self.discard_checkpoint(victim, events);
-                }
-                continue;
-            }
+            let gives_pages = |e: &CheckpointEntry| reclaimable.contains(&e.prefix) || self.tail_page_goes(e, &claimed);
+            let unkept = |e: &CheckpointEntry| {
+                !e.kept_for.any()
+                    && (self.tail_page_goes(e, &claimed)
+                        || reclaimable.contains(&e.prefix) && self.kept_holders_of(e.prefix) == 0)
+            };
             // GitHub #188: then the retained prefixes. Checkpoints go first,
             // and not by accident. A checkpoint is the narrow bet — one
             // conversation's next turn — while a retained prefix is the wide
@@ -2596,7 +2690,20 @@ impl ConcreteScheduler {
             // carries both, this ordering is what makes the loop able to give
             // up the checkpoints standing on it *and then* the retention,
             // which is the only sequence that returns those pages at all.
-            let Some(prefix) = self.prefix.lru_retained() else {
+            let checkpoint = |e: CheckpointEntry| RetainedVictim::Checkpoint(Box::new(e));
+            let prefix = self.prefix.lru_retained();
+            let unkept = self
+                .checkpoints
+                .victim_where(ReuseSource::Device, unkept)
+                .map(checkpoint)
+                .or_else(|| prefix.filter(|&p| !self.prefix.is_kept(p)).map(RetainedVictim::Prefix));
+            let victim = match give_up {
+                GiveUp::UnkeptState => unkept,
+                GiveUp::RetainedState | GiveUp::ClaimsBelow(_) => unkept
+                    .or_else(|| self.checkpoints.victim_where(ReuseSource::Device, gives_pages).map(checkpoint))
+                    .or_else(|| prefix.map(RetainedVictim::Prefix)),
+            };
+            let Some(victim) = victim else {
                 let GiveUp::ClaimsBelow(rank) = give_up else {
                     return false;
                 };
@@ -2613,12 +2720,9 @@ impl ConcreteScheduler {
                 }
                 return false;
             };
-            // GitHub #190: to KV-RAM first, while its pages are still there.
-            self.spill_prefix(prefix, events);
-            if !self.prefix.unretain(prefix) {
+            if !self.give_up(victim, events) {
                 return false;
             }
-            self.release_prefix_claim(Some(prefix));
         }
     }
 
@@ -5504,6 +5608,12 @@ impl ConcreteScheduler {
 }
 
 impl Scheduler for ConcreteScheduler {
+    fn keep_for(&mut self, request: RequestId, kept_for: KeptFor) {
+        if let Some(r) = self.requests.iter_mut().find(|r| r.id == request) {
+            r.kept_for = Some(kept_for);
+        }
+    }
+
     fn share_request_ids(&mut self, ids: RequestIds) {
         self.request_ids = ids;
     }
@@ -5974,7 +6084,7 @@ impl Scheduler for ConcreteScheduler {
                     publisher: request,
                     tokens: publish_at,
                 };
-                match self.take_retained_slot(holder, &mut events) {
+                match self.take_retained_slot(holder, i, &mut events) {
                     Some(slot) => places[n].0 = Some(RetainedAt { tokens: publish_at, slot }),
                     None => {
                         publish_points[n] = 0;
@@ -5993,7 +6103,7 @@ impl Scheduler for ConcreteScheduler {
                 let skip = if self.kv_used_pages + tail_pages_asked + tail > self.capacity.kv_pages {
                     Some(RetainedSkip::CaptureNoPage)
                 } else {
-                    match self.take_retained_slot(RetainedHolder::Checkpoint { publisher: request }, &mut events) {
+                    match self.take_retained_slot(RetainedHolder::Checkpoint { publisher: request }, i, &mut events) {
                         Some(slot) => {
                             places[n].1 = Some(RetainedAt { tokens: capture_at, slot });
                             tail_pages_asked += tail;
@@ -6496,6 +6606,9 @@ impl Scheduler for ConcreteScheduler {
                         }
                         if job.checkpoint.is_some() {
                             self.release_kv_ram_claim(i, true);
+                        }
+                        if self.requests[i].prefill_progress as usize == self.requests[i].input.tokens.len() {
+                            self.keep_for_its_request(i);
                         }
                         // Each lookup's misses under its own kind (GitHub
                         // #216, #222): the checkpoint pool's, then the prefix

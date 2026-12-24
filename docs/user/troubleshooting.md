@@ -1025,14 +1025,17 @@ question is not answered from it. The message says which request it was:
 - **the step `found` is read from**, on any model, over the candidates the
   labelled `choice` kept.
 
-Retry the question. The questions of one request are asked so as not to take
-each other's slots, so this comes from other traffic: a server under heavy
-reuse load keeps more with `--reuse-retained-host`
-([a locate on Qwen4-35B-A3B](api/decide.md#a-locate-on-qwen4-35b-a3b)). If
-every retry of a request of several questions is refused, the prompts of
-earlier interactive requests fill the slots, and an `agent` request, which a
-decision is by default, gives up its own first: ask with `@interactive` after
-the model's name, or fewer questions a request.
+Retry the question. A request keeps its prompts until it is answered, whatever
+its class and whatever earlier requests left in the slots, and its questions
+are asked so as not to take each other's, so two causes are left:
+
+- **other decisions at the same time** hold the slots: each keeps what it has
+  kept until it ends, so a long one can have a shorter one refused until then.
+  Retry once it is answered, ask fewer questions a request, or keep more slots
+  with `--reuse-retained-host`
+  ([a locate on Qwen4-35B-A3B](api/decide.md#a-locate-on-qwen4-35b-a3b));
+- **the KV pool is short of pages**: a request that needs them to run takes
+  them from kept prompts once nothing else gives any.
 
 `ignis_decide_follower_steps_total{step="found",prefix="lost"}` counts the
 second kind. The other `prefix="lost"` series are not all refusals:

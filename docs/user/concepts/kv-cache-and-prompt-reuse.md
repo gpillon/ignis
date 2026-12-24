@@ -102,6 +102,10 @@ eight-agent run 51 of 52 checkpoint hits came back from host slots
 ([retained slots on the host](../../findings/2026-09-28-retained-slots-on-the-host.md)).
 When no slot is free, the lowest-ranked retained state gives one up; when none
 can, the capture is skipped and the request runs without leaving reuse behind.
+From 0.12.2, what a [`/v1/decide`](../api/decide.md) request has kept is not
+given up for a slot until that request is answered, so a decision of many
+questions can take the slots of earlier conversations' prompts, which go to
+KV-RAM where it has room.
 
 ## Where it lives: three tiers
 
