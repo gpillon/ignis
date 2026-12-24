@@ -840,6 +840,14 @@ struct ignis_model_load_options {
    * verify calls follow their rows, and every other load read none. Appended at the end: the struct
    * grew by one uint32 and its tail padding. */
   uint32_t verify_launch_from;
+  /* GitHub #1024: beside prefill_graph_bytes, what one node of a prompt chunk graph's exec is planned to
+   * take of that line, in bytes: the execs kept at once take all their nodes times it and the margin
+   * below, once, in whole 2 MiB pages (kernel/src/flash_next/graph_budget.h). Read by a Flash-Next program alone, with a line. */
+  uint32_t prefill_graph_node_bytes;
+  /* GitHub #1024: what the execs kept at once are planned to take of that line past their nodes, together, in
+   * bytes; 0, nothing.
+   * Appended at the end: the struct grew by one uint32 and its tail padding. */
+  uint32_t prefill_graph_margin_bytes;
 };
 
 #ifdef __cplusplus
@@ -847,7 +855,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 296,
+static_assert(sizeof(struct ignis_model_load_options) == 304,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -897,7 +905,9 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_wide_cost) == 276 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_wide_row_cost) == 280 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_rows) == 284 &&
-                  offsetof(struct ignis_model_load_options, verify_launch_from) == 288,
+                  offsetof(struct ignis_model_load_options, verify_launch_from) == 288 &&
+                  offsetof(struct ignis_model_load_options, prefill_graph_node_bytes) == 292 &&
+                  offsetof(struct ignis_model_load_options, prefill_graph_margin_bytes) == 296,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

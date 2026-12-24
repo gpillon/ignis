@@ -133,14 +133,37 @@ include:
   (`ignis_prefill_chunks_total` counts the
   chunks run each way, `ignis_prefill_graph_ahead_total` the graphs readied
   ahead, `ignis_prefill_graph_host_seconds_total` the host's time taking them,
-  and `ignis_prefill_graph_exec_bytes` their memory,
+  and `ignis_prefill_graph_exec_bytes` their planned memory,
   [Metrics](../reference/metrics.md)). The load keeps at most two graphs,
   the running one, which the next chunk of its shape finds updated for it,
-  and one other, planned at 12 MiB each, 24 MiB, where the RTX 5090 measured
-  at most 8 MiB each at the 2,048-token chunk; the graphs alive at once stay
-  within the 24 MiB, so a chunk whose graph would not fit beside the running
+  and one other, planned at 12 MiB each, 24 MiB, where on the RTX 5090
+  Qwen4-35B-A3B's two took 10 to 16 MiB at the 2,048-token chunk; the graphs
+  alive at once stay within the 24 MiB, so a chunk whose graph would not fit beside the running
   one runs kernel by kernel, and the chunk after it finds its graph ready.
-  Both are fields: `vram.prefill_graph_slots`
+  From 0.12.2 what the graphs take of the 24 MiB is all their kernels times
+  `vram.prefill_graph_node_bytes` (`--vram-prefill-graph-node-bytes`, 2,400
+  bytes by default) and one margin, `vram.prefill_graph_margin_bytes`
+  (`--vram-prefill-graph-margin-bytes`, 9 MiB by default), in whole 2 MiB
+  pages, so the
+  same load runs the same chunks as graphs at every start; by default two
+  graphs fit at 6,553 kernels in all. A graph's kernels grow with its chunk
+  and, in steps, with the context. Of Qwen4-35B-A3B's, two at 2,048-token
+  chunks fit, and so do two at 4,096 (on the NVFP4 file up to about 450,000
+  tokens of context), one at 4,096 beside one at 12,288 early in a prompt, and
+  two at 8,192 up to about 139,000 tokens of context on the trellis file and
+  65,000 on the NVFP4 file. Two at 12,288 or more do not, nor one at 8,192
+  beside a wider one, nor one at 16,384 beside one at 4,096 or, on
+  the NVFP4 file or once it ends at 32,768 tokens or later, beside one at 2,048: there
+  the first chunk of a new shape runs kernel by kernel. Chunks that wide come
+  from the [solo width](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)
+  where experts are in host memory, as under `rtx-16gb`. Flash-Next's two at
+  8,192, its chunk under `rtx5090` and `rtxpro6000`, do not fit either,
+  by a count from the code, not a run. 0.12.1
+  counts what the card's free memory loses while a graph is made, which other
+  programs move, and may run one more chunk of every prompt kernel by kernel
+  from one start to the next. A card without the free memory for a second graph
+  runs that chunk kernel by kernel.
+  The line's two factors are fields: `vram.prefill_graph_slots`
   (`--vram-prefill-graph-slots`, 1 or 2, 2 by default) the graphs kept and
   `vram.prefill_graph_exec_bytes` (`--vram-prefill-graph-exec-bytes`, 12 MiB
   by default) each one's planned bytes, the line their product in whole

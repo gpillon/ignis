@@ -1317,8 +1317,10 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->draft_row_budget = options->draft_row_budget;
     fn->expert_format = options->expert_format;
     fn->mtp_expert_format = options->mtp_expert_format;
-    // GitHub #951: the VRAM plan's line for the prompt chunk graphs' execs.
-    fn->prefill_graphs.set_budget(options->prefill_graph_bytes);
+    // GitHub #951: the VRAM plan's line for the prompt chunk graphs' execs; GitHub #1024: and
+    // what the execs kept at once are planned to take of it, a node and once past their nodes.
+    fn->prefill_graphs.set_budget(options->prefill_graph_bytes, options->prefill_graph_node_bytes,
+                                  options->prefill_graph_margin_bytes);
     // GitHub #949: whether the prompt calls attend their rows in pairs, read by finish_load.
     if (options->prefill_attention_pairs > IGNIS_PREFILL_ATTENTION_PAIRS_ON) {
       *error = "prefill_attention_pairs " + std::to_string(options->prefill_attention_pairs) +

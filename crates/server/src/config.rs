@@ -395,10 +395,20 @@ pub const DEFAULT_CONTEXT_PRIORITY: u32 = 100;
 /// one the leaf keeps.
 pub const DEFAULT_PREFILL_GRAPH_SLOTS: u32 = ignis_core::vram::PREFILL_GRAPH_SLOTS_MAX;
 
-/// `vram.prefill_graph_exec_bytes`' default (GitHub #878): the measured
-/// bytes of an exec and half as much again
+/// `vram.prefill_graph_exec_bytes`' default (GitHub #878): an exec's planned
+/// bytes on the line
 /// (`ignis_core::vram::DEFAULT_PREFILL_GRAPH_EXEC_BYTES`).
 pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = ignis_core::vram::DEFAULT_PREFILL_GRAPH_EXEC_BYTES;
+
+/// `vram.prefill_graph_node_bytes`' default (GitHub #1024): what a node of
+/// an exec is planned to take of the line
+/// (`ignis_core::vram::DEFAULT_PREFILL_GRAPH_NODE_BYTES`).
+pub const DEFAULT_PREFILL_GRAPH_NODE_BYTES: u64 = ignis_core::vram::DEFAULT_PREFILL_GRAPH_NODE_BYTES;
+
+/// `vram.prefill_graph_margin_bytes`' default (GitHub #1024): what the
+/// execs kept at once are planned to take of the line past their nodes
+/// (`ignis_core::vram::DEFAULT_PREFILL_GRAPH_MARGIN_BYTES`).
+pub const DEFAULT_PREFILL_GRAPH_MARGIN_BYTES: u64 = ignis_core::vram::DEFAULT_PREFILL_GRAPH_MARGIN_BYTES;
 
 /// `--model-prefill-chunk-solo-wait`'s default (GitHub #935), a field no
 /// load reads since GitHub #954's review of #946: it was the width ratio of a

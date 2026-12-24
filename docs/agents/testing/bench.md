@@ -1200,7 +1200,10 @@ records a baseline.
   chunk in flight; from a server that readies the next chunk's exec while the
   card runs the one before it (`ignis_prefill_graph_ahead_total`,
   `part="ahead"`, `ignis_prefill_graph_exec_bytes`), the chunks launched so,
-  the host's time readying them and the most memory the kept execs took; the
+  the host's time readying them and the peak the server reports for the kept
+  execs' memory (planned from their node counts since GitHub #1024; a build
+  before it reports the drops in the card's free memory, which other programs
+  move, so the two do not compare); the
   long prompts sent alone and the agent requests at
   temperature 0, a build's starts together, then each cold prompt read alone
   under the profiler, which its stage table also gives under the idle rows.

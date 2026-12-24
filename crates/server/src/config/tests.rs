@@ -1099,19 +1099,23 @@ fn the_prefill_attention_pairs_are_qwen4s_speed_option() {
 
 /// GitHub #951 (the review of spec #954): the prompt chunk graphs' line is
 /// two config fields, the graphs kept (1 or 2, every one the leaf keeps by
-/// default) and an exec's planned bytes (12 MiB by default), which reach
-/// the load's shape and so its plan's line and the leaf's bound.
+/// default) and an exec's planned bytes (12 MiB by default), and GitHub #1024
+/// what the execs take of it two more, a node's bytes and a margin past their
+/// nodes (none allowed), by which the leaf fits the execs it keeps in the
+/// line: all four reach the load's shape and so its plan's line and the
+/// leaf's bound.
 #[test]
-fn the_prefill_graphs_line_is_two_fields_with_the_measured_defaults() {
+fn the_prefill_graphs_line_and_its_execs_are_four_fields_with_the_measured_defaults() {
     let budget = |config: &Config| crate::runtime::EngineShape::from(&config.for_family(ModelFamily::Qwen4_35bA3b).unwrap()).prefill_graphs;
-    assert_eq!(budget(&config(&[])), ignis_core::vram::PrefillGraphBudget { slots: 2, exec_bytes: 12 << 20 });
+    assert_eq!(budget(&config(&[])), ignis_core::vram::PrefillGraphBudget { slots: 2, exec_bytes: 12 << 20, node_bytes: 2_400, margin_bytes: 9 << 20 });
     assert_eq!(budget(&config(&[])).bytes(), 24 << 20);
-    let named = config(&["--vram-prefill-graph-slots", "1", "--vram-prefill-graph-exec-bytes", "16M"]);
-    assert_eq!(budget(&named), ignis_core::vram::PrefillGraphBudget { slots: 1, exec_bytes: 16 << 20 });
+    let named = config(&["--vram-prefill-graph-slots", "1", "--vram-prefill-graph-exec-bytes", "16M", "--vram-prefill-graph-node-bytes", "6K", "--vram-prefill-graph-margin-bytes", "4M"]);
+    assert_eq!(budget(&named), ignis_core::vram::PrefillGraphBudget { slots: 1, exec_bytes: 16 << 20, node_bytes: 6 << 10, margin_bytes: 4 << 20 });
     let env = env_map(&[("IGNIS_VRAM_PREFILL_GRAPH_EXEC_BYTES", "8M")]);
     let from_env = expect_config(resolve(&[], env).expect("resolve"));
     assert_eq!(budget(&from_env).exec_bytes, 8 << 20);
-    for (flag, value) in [("--vram-prefill-graph-slots", "3"), ("--vram-prefill-graph-slots", "0"), ("--vram-prefill-graph-exec-bytes", "0")] {
+    assert_eq!(budget(&config(&["--vram-prefill-graph-margin-bytes", "0"])).margin_bytes, 0, "no margin is a choice");
+    for (flag, value) in [("--vram-prefill-graph-slots", "3"), ("--vram-prefill-graph-slots", "0"), ("--vram-prefill-graph-exec-bytes", "0"), ("--vram-prefill-graph-node-bytes", "0"), ("--vram-prefill-graph-margin-bytes", "4G")] {
         let err = refused(&[flag, value]);
         assert!(err.contains(flag), "{flag} {value}: {err}");
     }

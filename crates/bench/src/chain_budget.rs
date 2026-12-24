@@ -496,6 +496,9 @@ pub struct PromptGraphs {
     pub ahead: u64,
     #[serde(default)]
     pub ahead_ms: f64,
+    /// The peak the server reports (`ignis_prefill_graph_exec_bytes`): what
+    /// its execs were planned to take, or, from a server before GitHub #1024,
+    /// what the card's free memory lost around their instantiations.
     #[serde(default)]
     pub peak_exec_bytes: u64,
 }
@@ -524,13 +527,13 @@ impl PromptGraphs {
     /// As a table's cell: `4 graphed, 1 eager; 23 ms (18 + 4 + 1)`, the
     /// failures where there were any; from a server that readies execs
     /// ahead, `4 graphed (3 readied ahead), 1 eager; 8 ms (6 + 2 + 0), 40 ms
-    /// ahead; execs at most 20 MiB`.
+    /// ahead; execs' reported peak 20 MiB`.
     pub fn say(&self) -> String {
         let failed = if self.failed > 0 { format!(", {} failed", self.failed) } else { String::new() };
         let readied = self.ahead > 0 || self.ahead_ms > 0.0;
         let graphed = if readied { format!("{} graphed ({} readied ahead)", self.graphed, self.ahead) } else { format!("{} graphed", self.graphed) };
         let ahead = if readied { format!(", {:.0} ms ahead", self.ahead_ms) } else { String::new() };
-        let execs = if self.peak_exec_bytes > 0 { format!("; execs at most {:.0} MiB", self.peak_exec_bytes as f64 / (1u64 << 20) as f64) } else { String::new() };
+        let execs = if self.peak_exec_bytes > 0 { format!("; execs' reported peak {:.0} MiB", self.peak_exec_bytes as f64 / (1u64 << 20) as f64) } else { String::new() };
         format!(
             "{graphed}, {} eager{failed}; {:.0} ms ({:.0} + {:.0} + {:.0}){ahead}{execs}",
             self.eager,

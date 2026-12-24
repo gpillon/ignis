@@ -393,6 +393,8 @@ impl From<&crate::config::Config> for EngineShape {
             prefill_graphs: ignis_core::vram::PrefillGraphBudget {
                 slots: config.settings().vram.prefill_graph_slots,
                 exec_bytes: config.settings().vram.prefill_graph_exec_bytes,
+                node_bytes: config.settings().vram.prefill_graph_node_bytes,
+                margin_bytes: config.settings().vram.prefill_graph_margin_bytes,
             },
             ngram_hot_bytes: config.ngram_hot_bytes.unwrap_or_default(),
             ngram_read_timeout: std::time::Duration::from_secs(u64::from(config.ngram_read_timeout_secs)),

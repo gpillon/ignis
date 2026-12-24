@@ -46,26 +46,19 @@ PrefillGraphs::~PrefillGraphs() {
   if (upload_stream_ != nullptr) cudaStreamDestroy(upload_stream_);
 }
 
-uint64_t PrefillGraphs::estimate(std::size_t nodes) const {
-  // In the driver's 2 MiB pages.
-  constexpr uint64_t kPage = 2ull << 20;
-  const auto bytes = static_cast<uint64_t>(node_bytes_ * static_cast<double>(nodes));
-  return (bytes + kPage - 1) / kPage * kPage;
-}
-
-uint64_t PrefillGraphs::kept_bytes(const Slot *except) const {
-  uint64_t bytes = 0;
+std::size_t PrefillGraphs::kept_nodes(const Slot *except) const {
+  std::size_t nodes = 0;
   for (const Slot &slot : slots_) {
-    if (slot.exec != nullptr && &slot != except) bytes += estimate(slot.nodes);
+    if (slot.exec != nullptr && &slot != except) nodes += slot.nodes;
   }
-  return bytes;
+  return nodes;
 }
 
 void PrefillGraphs::retire(Slot &slot) {
   if (slot.exec != nullptr) cudaGraphExecDestroy(slot.exec);
   if (&slot - slots_ == ahead_.slot) drop_ahead();
   slot = Slot{};
-  counted_.exec_bytes = kept_bytes(nullptr);
+  counted_.exec_bytes = budget_.planned_bytes(kept_nodes(nullptr));
 }
 
 PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep, bool may_destroy) {
@@ -80,7 +73,7 @@ PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep
     }
   }
   if (slot != nullptr && slot->exec != nullptr && !may_destroy) return nullptr;
-  if (slot == nullptr || budget_ == 0) return slot;
+  if (slot == nullptr || budget_.line == 0) return slot;
   const auto fits = [&] { return fits_beside(nodes, slot); };
   if (!may_destroy) return fits() ? slot : nullptr;
   // The others but `keep`'s destroyed, the least recently used first, until it fits.
@@ -98,12 +91,12 @@ PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep
 }
 
 bool PrefillGraphs::fits_beside(std::size_t nodes, const Slot *replaced) const {
-  // An exec alone fits whatever its estimate: the line is the most there is, and the driver's memory
-  // the execs before it gave up holds it. Beside others, the kept execs and it within the budget, and
-  // the driver's memory within it too were none of what it holds free taken again (an instantiation
-  // beside others that grew it past the line in run 4 and 5: 26 and 28 MiB).
-  const uint64_t others = kept_bytes(replaced);
-  return others == 0 || (others + estimate(nodes) <= budget_ && taken_ + estimate(nodes) <= budget_);
+  // GitHub #1024: by the execs' node counts (graph_budget.h). The card's free memory, which every
+  // process moves, says only whether the card holds what the driver does not yet; unread, none.
+  std::size_t free = 0;
+  std::size_t total = 0;
+  if (cudaMemGetInfo(&free, &total) != cudaSuccess) (void)cudaGetLastError();
+  return budget_.fits(kept_nodes(replaced), nodes, driver_holds_, free);
 }
 
 void PrefillGraphs::make_room(const Slot *keep, bool readies_next) {
@@ -116,7 +109,7 @@ void PrefillGraphs::make_room(const Slot *keep, bool readies_next) {
     return victim != nullptr;
   };
   // The room a readiness found missing, for its exec beside the ones kept.
-  if (wanted_ != 0 && budget_ != 0) {
+  if (wanted_ != 0 && budget_.line != 0) {
     while (!fits_beside(wanted_, nullptr) && retire_oldest()) {
     }
   }
@@ -195,10 +188,6 @@ bool PrefillGraphs::capture(cudaStream_t stream, ignis_residency *residency,
 bool PrefillGraphs::instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes, cudaStream_t upload,
                                 std::string *why) {
   retire(slot);
-  std::size_t free_before = 0;
-  std::size_t free_after = 0;
-  std::size_t total = 0;
-  const bool measured = cudaMemGetInfo(&free_before, &total) == cudaSuccess;
   const cudaError_t made = cudaGraphInstantiate(&slot.exec, graph, 0);
   if (made != cudaSuccess) {
     slot = Slot{};
@@ -207,18 +196,10 @@ bool PrefillGraphs::instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes
     return false;
   }
   slot.nodes = nodes;
-  // GitHub #951: what the card gave the driver for it, which the driver keeps: an exec it has room
-  // for already takes nothing, so the most a node took is the estimate.
-  if (measured && cudaMemGetInfo(&free_after, &total) == cudaSuccess && free_after < free_before) {
-    // The driver's memory did not hold the execs alive: they take at least all of it.
-    taken_ += free_before - free_after;
-    std::size_t alive = 0;
-    for (const Slot &s : slots_) alive += s.exec != nullptr ? s.nodes : 0;
-    node_bytes_ = std::max(node_bytes_, static_cast<double>(taken_) / static_cast<double>(std::max<std::size_t>(alive, 1)));
-  }
   counted_.instantiated += 1;
-  counted_.exec_bytes = kept_bytes(nullptr);
-  counted_.peak_exec_bytes = std::max({counted_.peak_exec_bytes, counted_.exec_bytes, taken_});
+  counted_.exec_bytes = budget_.planned_bytes(kept_nodes(nullptr));
+  driver_holds_ = std::max(driver_holds_, counted_.exec_bytes);
+  counted_.peak_exec_bytes = driver_holds_;
   // GitHub #951: uploaded before its launch, which then is a warm one and takes its rows after it:
   // a fresh exec's first launch maps its memory (the CUDA Programming Guide, 4.2.5.4.1), 50-60 ms of
   // the host's at about 7,100 nodes against 11-19 ms for the upload (bench_prefill_graph_launch.cu).
