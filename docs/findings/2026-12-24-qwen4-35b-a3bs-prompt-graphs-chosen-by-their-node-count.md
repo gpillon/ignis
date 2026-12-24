@@ -11,7 +11,7 @@
   https://github.com/gpillon/ignis/issues/979,
   [the chunk as one captured graph](2026-12-07-qwen4-35b-a3bs-prompt-chunk-as-one-captured-graph.md)
 - Superseded by: none
-- Summary: The prompt graphs' budget summed device-wide free memory, which other programs move: the slow pattern at most starts. Planned by an exec's node count, 12 of 12 trellis starts and 6 of 6 NVFP4 ones run the fast one.
+- Summary: RTX 5090, 8,192-token prompts: a budget summing the card's free memory, which other programs move, ran one more chunk eagerly on most starts; planned by an exec's node count, 18 of 18 starts (trellis, NVFP4) run the fast pattern.
 
 ## Question
 
@@ -24,6 +24,14 @@ slower. What decides the pattern, and can the budget decide it the same way
 at every start?
 
 ## Evidence
+
+The raw logs of every start below are in the build worktree's
+`.scratch/1024/` (`diag*/` before the change, on a build that printed each
+reading, `judged-trellis/`, `judged-nvfp4/`; `server.err` and `server.log` a
+start, `rows.json` a leg). A leg is `leg.py <server> <artifact> <out> <starts>
+5`, which starts the server on the `rtx5090` profile (262,144 tokens of
+context, `hq-e8-2b`, chunks of 2,048 tokens alone and not, 8 lanes, MTP at 7
+drafts), sends the prompts and reads the counters and the process's memory.
 
 ### The rule the judged runs are held to, written before them
 
@@ -54,6 +62,18 @@ judged runs.
 | trellis 4 | 4.0, -50.3 | 4, 6 | +56.3, at the fourth prompt | 19 / 6 |
 | trellis 5 | 4.0, 57.3 | 4, 6 | +46.1, +13.6 | 16 / 9 |
 
+What the budget made of them, by the same logs, from the prompt that first
+found no room: its sum of the drops, its estimate of the second chunk's exec
+and the first chunk's beside it, against the line of 24 MiB:
+
+| Start | Sum | Estimate | Beside |
+|---|---|---|---|
+| trellis 1 | 10.0 MiB, found room every time | | |
+| trellis 2 | 66.3 MiB | 34 MiB | 34 MiB |
+| trellis 3 | 17.6 | 20 | 18 |
+| trellis 4 | 60.3 | 32 | 30 |
+| trellis 5 | 61.2 | 32 | 32 |
+
 The process's own bytes, the first exec's and then the second's beside it, one
 start each at the solo widths a wider profile takes; every exec after them
 took nothing, the driver's memory holding it:
@@ -69,9 +89,19 @@ took nothing, the driver's memory holding it:
 | NVFP4, 16,384 | 5,367 alone | 14 | 14 |
 
 An exec is planned at its nodes times 2,000 bytes
-(`vram.prefill_graph_node_bytes`), in whole 2 MiB pages, and one page more: no
-row above is planned at less than it took, and every pair measured stays within
-the 24 MiB line. The pair at 16,384 tokens (5,107 and 5,337 nodes) is planned
+(`vram.prefill_graph_node_bytes`) and a margin of one 2 MiB page
+(`vram.prefill_graph_margin_bytes`), in whole pages: no row above is planned at
+less than it took, and every pair measured stays within the 24 MiB line. How
+much more it is planned at than it took:
+
+- 2 MiB for the pair at 2,048 and 4,096 tokens, on both files, and at 8,192;
+- **nothing** for the first exec at 8,192 tokens (8 and 8), for the pair at
+  12,288 (20 and 20) and for the one at 16,384 (12 and 12 on the trellis file,
+  14 and 14 on the NVFP4 file).
+
+From 1,217 nodes to 5,367 the readings rise by about 2,500 bytes a node, more
+than the 2,000 planned, so if they go on so, an exec of more nodes than these
+is planned at less than it takes. The pair at 16,384 tokens (5,107 and 5,337 nodes) is planned
 at 12 and 14 MiB, past the line: one is kept at a time, as before the change
 (six chunks of ten graphed on two 65,536-token prompts, before and after, the
 process 12 MiB up over its load both times).
@@ -89,11 +119,13 @@ once; the counters over the five.
 - Pattern: met, 12 of 12 and 6 of 6, the faster one each time.
 - Memory, as the bar was written: not met. The trellis starts ended at 28,341
   to 28,445 MiB, the ones before the change at 27,611 to 27,635. The bar left
-  out that the plan sizes the KV pool by the memory free at the start: the card
-  had about 0.8 GB more free hours later, and the pool took it. The graphs' own
-  share did not grow: 10 MiB over the load at every judged start, and 10 at
-  four of the five starts before the change (4 at the one that never held two
-  execs).
+  out that the plan sizes the KV pool by the memory free at the start. The plan
+  logs explain the difference: from the first start before the change to the
+  first after it the budget is 827 MiB larger and the KV pool as much, the
+  graphs' line 24 MiB in both. The end of a start was not read beside the old
+  build's on the same free memory. The graphs' own share did not grow: 10
+  MiB over the load at every judged start, and 10 at four of the five starts
+  before the change (4 at the one that never held two execs).
 - First token: 0.363 s and 0.373 s were read with the whole n-gram table in
   RAM; host RAM was short here, and every start held a tenth of it (1.2 GB) and
   read the rest from disk. The five starts before the change, under the same
@@ -102,7 +134,15 @@ once; the counters over the five.
 
 The captured chunks' bits against the eager ones
 (`flash_next_prefill_graphs_gpu.rs`, both Qwen4-35B-A3B tests) passed on the
-changed build, once.
+changed build, once, and again with the margin a field.
+
+The second run read what the test's process took for its execs, by Windows'
+counter, beside their plan. The DFlash2 load, the process's first, took 10 MiB
+for execs planned at 12 at most (chunks of 2,048 tokens). The load after it, whose
+spans reach 16,384 tokens and whose execs were planned at 24 MiB, the whole
+line, grew the process by 0: the driver made them out of what the first load
+gave back, so that reading says nothing of their size. The test now makes that
+load the process's first and holds the reading to the line; it has not run so.
 
 ## Finding
 
@@ -112,10 +152,24 @@ Observed:
   start. What moved the budget's sum was the rest of the machine: the card's
   free memory jumped by 13.6 and by about 56 MiB, up and down, while the
   server's process took nothing.
-- The sum only grew, so one such jump during an instantiation filled the
-  24 MiB line, or raised a node's estimate past it, for the rest of the load:
-  from then on the exec of a prompt's second chunk found no room beside the
-  first chunk's, and the chunk ran eagerly.
+- The sum only grew, so one such jump during an instantiation stayed for the
+  rest of the load: on four of the five starts it passed the 24 MiB line or
+  raised the estimates until the exec of a prompt's second chunk found no room
+  beside the first chunk's, and the chunk ran eagerly.
+- Planned by node counts, every judged start made the same choices.
+
+Inferred:
+
+- The rest of the machine was other programs: the readings say the memory was
+  not the server's, not whose it was.
+- An exec that takes more than it is planned at is no fault. While the card
+  has the memory it runs, on memory the plan left free (the headroom, none
+  under a budget set by hand). When the card has not, its instantiation fails:
+  one readied ahead leaves its chunk to its call (`PrefillGraphs::ready_ahead`,
+  `prefill_graph.cu`), and one at the call runs the chunk eagerly
+  (`PrefillGraphs::run` returns -1; `program.cu` runs the chunk's eager
+  forward, then `PrefillGraphs::fail`), the load's later chunks eagerly too.
+  Read in the code; no start here met it.
 
 ## Implications
 
@@ -123,15 +177,27 @@ Observed:
   the work: a difference of the card's free memory is every process's on the
   card, over milliseconds too.
 - `ignis_prefill_graph_exec_bytes` reports what the execs are planned to take,
-  no longer a device-wide sum: peaks of up to 194 MiB in served compares
-  before the change were the machine's.
+  no longer a device-wide sum: the peaks of 0 to 182 MiB GitHub #1024 reports
+  over the 32 starts it was opened on hold what the rest of the machine took.
+  A build's figure from before the change compares with none from after.
 
 ## Limits and unknowns
 
 - The bytes a node takes were read on the RTX 5090 under one driver, on
   Windows. Another card or driver may take more; the figure is a field.
-- Flash-Next runs the same program; its execs' bytes were not read here, nor
-  was it loaded.
+- The plan has no slack on the widest readings above, and a graph of more
+  nodes than 5,367 is unread: its plan may be less than it takes.
+- Two execs planned at the whole line, a 12,288-token span's and a 16,384-token
+  one's at once, were not read by the process's own memory.
+- The same choices at every start hold for the same requests in the same order,
+  on a card with room for the second exec: with less free memory than it needs
+  (6 MiB at 2,048 tokens), the chunk runs eagerly.
+- Flash-Next runs the same program under the same rule, and was not loaded: the
+  node counts of its graphs are unrecorded, so whether two of them fit the line
+  (two alike do up to 5,242 nodes each) and its speed under the new rule are
+  unverified.
+- The first token was not read beside the old build's under the same
+  conditions, so the 10 ms are the diagnosis's figure, not a gain measured here.
 - The process's own usage counts everything the process allocated in the
   interval; no other thread of the server allocated then.
 
