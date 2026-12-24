@@ -72,9 +72,9 @@ An exec is planned at its nodes times 2,000 bytes
 (`vram.prefill_graph_node_bytes`), in whole 2 MiB pages, and one page more: no
 row above is planned at less than it took, and every pair measured stays within
 the 24 MiB line. The pair at 16,384 tokens (5,107 and 5,337 nodes) is planned
-at 24 MiB and was never alive before the change; it is read before the judged
-runs, and the default is raised, so that the pair no longer fits, if it took
-more than the line.
+at 12 and 14 MiB, past the line: one is kept at a time, as before the change
+(six chunks of ten graphed on two 65,536-token prompts, before and after, the
+process 12 MiB up over its load both times).
 
 ### The judged runs
 
