@@ -137,14 +137,15 @@ include:
   [Metrics](../reference/metrics.md)). The load keeps at most two graphs,
   the running one, which the next chunk of its shape finds updated for it,
   and one other, planned at 12 MiB each, 24 MiB, where on the RTX 5090
-  Qwen4-35B-A3B's took 4 and 6 MiB at the 2,048-token chunk; the graphs alive at once stay
-  within the 24 MiB, so a chunk whose graph would not fit beside the running
+  Qwen4-35B-A3B's two took 10 to 16 MiB at the 2,048-token chunk; the graphs
+  alive at once stay within the 24 MiB, so a chunk whose graph would not fit beside the running
   one runs kernel by kernel, and the chunk after it finds its graph ready.
-  From 0.12.2 what a graph takes of the 24 MiB is its kernels times
-  `vram.prefill_graph_node_bytes` (`--vram-prefill-graph-node-bytes`, 2,000
-  bytes by default) and a margin, `vram.prefill_graph_margin_bytes`
-  (`--vram-prefill-graph-margin-bytes`, 2 MiB by default), in whole 2 MiB
-  pages, so the same load runs the same chunks as graphs at every start; 0.12.1
+  From 0.12.2 what the graphs take of the 24 MiB is all their kernels times
+  `vram.prefill_graph_node_bytes` (`--vram-prefill-graph-node-bytes`, 2,400
+  bytes by default) and one margin, `vram.prefill_graph_margin_bytes`
+  (`--vram-prefill-graph-margin-bytes`, 9 MiB by default), in whole 2 MiB
+  pages: two graphs of chunks of up to 8,192 tokens, one from 12,288. So the
+  same load runs the same chunks as graphs at every start; 0.12.1
   counts what the card's free memory loses while a graph is made, which other
   programs move, and may run one more chunk of every prompt kernel by kernel
   from one start to the next. A card without the free memory for a second graph

@@ -46,19 +46,19 @@ PrefillGraphs::~PrefillGraphs() {
   if (upload_stream_ != nullptr) cudaStreamDestroy(upload_stream_);
 }
 
-uint64_t PrefillGraphs::kept_bytes(const Slot *except) const {
-  uint64_t bytes = 0;
+std::size_t PrefillGraphs::kept_nodes(const Slot *except) const {
+  std::size_t nodes = 0;
   for (const Slot &slot : slots_) {
-    if (slot.exec != nullptr && &slot != except) bytes += budget_.exec_bytes(slot.nodes);
+    if (slot.exec != nullptr && &slot != except) nodes += slot.nodes;
   }
-  return bytes;
+  return nodes;
 }
 
 void PrefillGraphs::retire(Slot &slot) {
   if (slot.exec != nullptr) cudaGraphExecDestroy(slot.exec);
   if (&slot - slots_ == ahead_.slot) drop_ahead();
   slot = Slot{};
-  counted_.exec_bytes = kept_bytes(nullptr);
+  counted_.exec_bytes = budget_.exec_bytes(kept_nodes(nullptr));
 }
 
 PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep, bool may_destroy) {
@@ -96,7 +96,7 @@ bool PrefillGraphs::fits_beside(std::size_t nodes, const Slot *replaced) const {
   std::size_t free = 0;
   std::size_t total = 0;
   if (cudaMemGetInfo(&free, &total) != cudaSuccess) (void)cudaGetLastError();
-  return budget_.fits(kept_bytes(replaced), nodes, driver_holds_, free);
+  return budget_.fits(kept_nodes(replaced), nodes, driver_holds_, free);
 }
 
 void PrefillGraphs::make_room(const Slot *keep, bool readies_next) {
@@ -197,7 +197,7 @@ bool PrefillGraphs::instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes
   }
   slot.nodes = nodes;
   counted_.instantiated += 1;
-  counted_.exec_bytes = kept_bytes(nullptr);
+  counted_.exec_bytes = budget_.exec_bytes(kept_nodes(nullptr));
   driver_holds_ = std::max(driver_holds_, counted_.exec_bytes);
   counted_.peak_exec_bytes = driver_holds_;
   // GitHub #951: uploaded before its launch, which then is a warm one and takes its rows after it:

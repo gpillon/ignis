@@ -146,22 +146,22 @@ impl VramMode {
 pub const PREFILL_GRAPH_SLOTS_MAX: u32 = 2;
 /// `vram.prefill_graph_exec_bytes`' default, the device memory one exec of a
 /// chunk's graph is planned to take on the plan's line: on the RTX 5090
-/// Qwen4-35B-A3B's took 4 to 10 MiB each at chunks of 2,048 to 12,288 tokens
-/// (GitHub #1024, by the process's own usage), two of which the line of two
-/// holds; of two at 16,384 tokens, 12 and 14 MiB by
-/// [`DEFAULT_PREFILL_GRAPH_NODE_BYTES`], it holds one.
+/// Qwen4-35B-A3B's took 4 to 12 MiB each at chunks of 2,048 to 12,288 tokens
+/// and 12 to 16 at 16,384 (GitHub #1024, by the process's own usage): the
+/// line of two holds two up to 8,192 tokens, and one from 12,288, by
+/// [`DEFAULT_PREFILL_GRAPH_NODE_BYTES`].
 pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = 12 << 20;
 /// `vram.prefill_graph_node_bytes`' default, what one node of such an exec is
-/// planned to take of the line (GitHub #1024), an exec its nodes times it and
-/// [`DEFAULT_PREFILL_GRAPH_MARGIN_BYTES`], in whole pages: every reading of
-/// the RTX 5090, from 1,217 nodes (4 MiB) to 5,367 (14 MiB), alone and in
-/// pairs, is planned at no less than the server's process took for it, and
-/// from 8,192 tokens some at exactly that.
-pub const DEFAULT_PREFILL_GRAPH_NODE_BYTES: u64 = 2_000;
-/// `vram.prefill_graph_margin_bytes`' default, what an exec is planned to
-/// take past its nodes (GitHub #1024): one page, the most the RTX 5090's
-/// readings took past the whole pages their nodes fill at the rate above.
-pub const DEFAULT_PREFILL_GRAPH_MARGIN_BYTES: u64 = PREFILL_GRAPHS_PAGE_BYTES;
+/// planned to take of the line (GitHub #1024), the execs kept at once all
+/// their nodes times it and [`DEFAULT_PREFILL_GRAPH_MARGIN_BYTES`], in whole
+/// pages: every reading of the RTX 5090, one exec of 1,217 to 6,091 nodes or
+/// two at once, is planned at no less than the process took for it.
+pub const DEFAULT_PREFILL_GRAPH_NODE_BYTES: u64 = 2_400;
+/// `vram.prefill_graph_margin_bytes`' default, what the execs kept at once
+/// are planned to take past their nodes, together (GitHub #1024): two of
+/// 1,217 and 1,247 nodes took 16 MiB, which asks for 8.4 MiB at least at the
+/// rate above, and two at 8,192 tokens fit the line up to 9.2.
+pub const DEFAULT_PREFILL_GRAPH_MARGIN_BYTES: u64 = 9 << 20;
 /// The driver's pages the line is counted in, and the leaf counts an exec in
 /// (`kGraphPageBytes`, `kernel/src/flash_next/graph_budget.h`).
 pub const PREFILL_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
@@ -170,9 +170,9 @@ pub const PREFILL_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
 /// them (GitHub #951, the review of spec #954: config fields, since the leaf
 /// holds its execs to the line): the shapes it keeps an exec of
 /// (`vram.prefill_graph_slots`, at most [`PREFILL_GRAPH_SLOTS_MAX`]) at an
-/// exec's planned bytes (`vram.prefill_graph_exec_bytes`), and what an exec
-/// takes of that line, a node of it (`vram.prefill_graph_node_bytes`, GitHub
-/// #1024) and past its nodes (`vram.prefill_graph_margin_bytes`), by which
+/// exec's planned bytes (`vram.prefill_graph_exec_bytes`), and what the execs
+/// take of that line, a node of them (`vram.prefill_graph_node_bytes`, GitHub
+/// #1024) and past their nodes (`vram.prefill_graph_margin_bytes`), by which
 /// the leaf chooses the execs that fit it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillGraphBudget {

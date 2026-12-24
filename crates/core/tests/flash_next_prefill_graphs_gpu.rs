@@ -30,8 +30,8 @@
 //!   (`ignis_core::vram::prefill_graph_bytes`), read two ways (GitHub #1024):
 //!   what the leaf plans them at by their node counts, on every load, and what
 //!   the process's own device memory grew by while the process's first load,
-//!   Qwen4-35B-A3B's solo read of the widest spans, made its own ([`the_execs_took_no_more_than_the_line`]), so execs that
-//!   outgrow their plan past the line fail here.
+//!   Qwen4-35B-A3B's solo read of the widest spans, made its own ([`the_execs_took_no_more_than_planned`]), so execs that
+//!   outgrow their plan fail here.
 //! - **A load with a DFlash2 drafter** (GitHub #974) runs as graphs the chunks
 //!   its drafter's window keeps nothing of, by the floor each span carries, and
 //!   the tapped ones eagerly, with the eager read's state and window.
@@ -96,9 +96,10 @@ fn median(mut times: Vec<Duration>) -> Duration {
 /// move. It counts whatever else the process took meanwhile, so it errs above
 /// the execs' own; and it holds for the process's first load alone, since the
 /// driver makes a later one's execs out of what the loads before it gave back
-/// (0 bytes read for execs planned at 24 MiB, after another load). Nothing is
-/// held where the system tells no figure for the process.
-fn the_execs_took_no_more_than_the_line(before: Option<u64>, planned: u64, what: &str) {
+/// (0 bytes read for execs planned at 24 MiB, after another load). Held to the
+/// plan's own figure, `planned`, and to the line. Nothing is held where the
+/// system tells no figure for the process.
+fn the_execs_took_no_more_than_planned(before: Option<u64>, planned: u64, what: &str) {
     let (Some(before), Some(after)) = (before, process_vram_bytes()) else {
         println!("{what}: the execs planned at {planned} bytes at most; the process's own memory is not told here, nothing measured");
         return;
@@ -107,6 +108,7 @@ fn the_execs_took_no_more_than_the_line(before: Option<u64>, planned: u64, what:
     let line = ignis_core::vram::prefill_graph_bytes();
     println!("{what}: the process took {took} bytes making its execs, planned at {planned} at most (the line {line})");
     assert!(took > 0, "{what}: the process took {took} bytes for its execs: the reading measured nothing");
+    assert!(took as u64 <= planned, "{what}: the process took {took} bytes for its execs, planned at {planned} at most");
     assert!(took as u64 <= line, "{what}: the process took {took} bytes for its execs, past the plan's line of {line}");
 }
 
@@ -711,7 +713,7 @@ fn a_solo_read_s_spans_launch_the_execs_readied_within_the_line(path: &Path) {
         after.peak_exec_bytes,
         ignis_core::vram::prefill_graph_bytes()
     );
-    the_execs_took_no_more_than_the_line(own, after.peak_exec_bytes, &what);
+    the_execs_took_no_more_than_planned(own, after.peak_exec_bytes, &what);
     println!(
         "{what}: spans {cut:?}: {} on execs readied ahead, {} instantiated ({:?} at calls), {} updated, readying {:?}; \
          execs' planned bytes {} now, {} at most (the line {}); spans eager {:?}, graphed {:?}",

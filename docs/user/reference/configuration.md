@@ -1369,7 +1369,7 @@ The prompt chunk graphs' line of the VRAM plan (GitHub #951): the shapes of a pr
 | Per model | `--qwen38flashnext-vram-prefill-graph-exec-bytes`, `--qwen435ba3b-vram-prefill-graph-exec-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The device memory one exec of a prompt chunk's graph is planned to take on the VRAM plan's line (GitHub #951): 12 MiB. On the RTX 5090 one of Qwen4-35B-A3B's took 4 to 10 MiB at chunks of 2,048 to 12,288 tokens, two of which the line of two holds; of two at 16,384 tokens, 12 and 14 MiB, it holds one (GitHub #1024). Counted in whole 2 MiB pages.
+The device memory one exec of a prompt chunk's graph is planned to take on the VRAM plan's line (GitHub #951): 12 MiB. On the RTX 5090 one of Qwen4-35B-A3B's took 4 to 12 MiB at chunks of 2,048 to 12,288 tokens and 12 to 16 at 16,384 (GitHub #1024): the line of two holds two up to 8,192 tokens, and one from 12,288. Counted in whole 2 MiB pages.
 
 ### `vram.prefill_graph_node_bytes`
 
@@ -1378,13 +1378,13 @@ The device memory one exec of a prompt chunk's graph is planned to take on the V
 | Flag | `--vram-prefill-graph-node-bytes` |
 | Env var | `IGNIS_VRAM_PREFILL_GRAPH_NODE_BYTES` |
 | Kind | `bytes` |
-| Default | `2000` |
+| Default | `2400` |
 | Rule | 1..=4294967295 |
 | Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | Per model | `--qwen38flashnext-vram-prefill-graph-node-bytes`, `--qwen435ba3b-vram-prefill-graph-node-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-What one node (one kernel launch) of a prompt chunk's graph is planned to take of that line, in bytes (GitHub #1024): the load keeps two graphs at once where they fit the line, each at its nodes times this and `prefill_graph_margin_bytes`, in whole 2 MiB pages, so it runs the same chunks as graphs at every start. 2,000 bytes, at which, with the margin's default, every reading of the RTX 5090 is planned at no less than it took.
+What one node (one kernel launch) of a prompt chunk's graph is planned to take of that line, in bytes (GitHub #1024): the load keeps two graphs at once where they fit the line, planned at all their nodes times this and `prefill_graph_margin_bytes`, once, in whole 2 MiB pages, so it runs the same chunks as graphs at every start. 2,400 bytes, at which, with the margin's default, every reading of the RTX 5090 is planned at no less than it took.
 
 ### `vram.prefill_graph_margin_bytes`
 
@@ -1393,13 +1393,13 @@ What one node (one kernel launch) of a prompt chunk's graph is planned to take o
 | Flag | `--vram-prefill-graph-margin-bytes` |
 | Env var | `IGNIS_VRAM_PREFILL_GRAPH_MARGIN_BYTES` |
 | Kind | `bytes` |
-| Default | `2M` |
+| Default | `9M` |
 | Rule | 0..=4294967295 |
 | Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | Per model | `--qwen38flashnext-vram-prefill-graph-margin-bytes`, `--qwen435ba3b-vram-prefill-graph-margin-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-What a prompt chunk's graph is planned to take of that line past its nodes, in bytes (GitHub #1024): 2 MiB, one of the driver's pages. 0 plans a graph at its nodes alone.
+What the prompt chunk graphs kept at once are planned to take of that line past their nodes, together, in bytes (GitHub #1024): 9 MiB. What the first graph takes depends on what the driver's memory had left: the same one took 4 MiB at some starts and 10 at others on the RTX 5090. 0 plans the graphs at their nodes alone.
 
 ## reuse
 

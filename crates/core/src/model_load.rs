@@ -235,8 +235,8 @@ pub(crate) mod ffi {
         /// ([`crate::vram::PrefillGraphBudget::node_bytes`]); 0 on every
         /// other load, which reads none.
         pub prefill_graph_node_bytes: u32,
-        /// GitHub #1024: and what an exec is planned to take of it past its
-        /// nodes ([`crate::vram::PrefillGraphBudget::margin_bytes`]).
+        /// GitHub #1024: and what the execs kept at once are planned to take
+        /// of it past their nodes, together ([`crate::vram::PrefillGraphBudget::margin_bytes`]).
         /// Appended at the end: the struct grew by one uint32 and its tail
         /// padding.
         pub prefill_graph_margin_bytes: u32,
@@ -1585,8 +1585,8 @@ fn prefill_graph_line(budget: crate::vram::PrefillGraphBudget) -> Result<u32, St
     u32::try_from(line).map_err(|_| format!("the prompt chunk graphs' line of {line} bytes does not fit the leaf's uint32"))
 }
 
-/// GitHub #1024: what an exec takes of that line at `budget`, a node of it
-/// ([`crate::vram::PrefillGraphBudget::node_bytes`]) and past its nodes
+/// GitHub #1024: what the execs take of that line at `budget`, a node of them
+/// ([`crate::vram::PrefillGraphBudget::node_bytes`]) and past their nodes
 /// ([`crate::vram::PrefillGraphBudget::margin_bytes`]).
 fn prefill_graph_exec(budget: crate::vram::PrefillGraphBudget) -> Result<(u32, u32), String> {
     let field = |what: &str, bytes: u64| {

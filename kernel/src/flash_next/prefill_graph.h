@@ -41,8 +41,8 @@
 // launches a readied exec at each; and the execs take no more of the card than the VRAM plan's
 // line (set_budget). The driver keeps what an instantiation takes for later execs of their kind and
 // gives none of it back at a destroy (kernel/tests/bench_prefill_graph_launch.cu, `memory`), growing
-// it only when the execs alive need more, so the line holds the execs alive at once: an exec is
-// planned at its node count times a node's planned bytes and a margin (GitHub #1024, graph_budget.h:
+// it only when the execs alive need more, so the line holds the execs alive at once: they are
+// planned at their node counts times a node's planned bytes and one margin (GitHub #1024, graph_budget.h:
 // the same choice at every start; one exec alone is always instantiated), and a readiness whose exec
 // would pass the line beside the kept ones leaves its chunk to run eagerly at its call -- cheaper for the card than an
 // instantiation there -- before which, the card idle, the execs the room needs are destroyed
@@ -151,8 +151,8 @@ class PrefillGraphs {
 
   // GitHub #951: the VRAM plan's line for the load's execs, in bytes (ignis_model_load_options's
   // prefill_graph_bytes); 0, none. An exec alone is instantiated whatever its size. GitHub #1024: and
-  // what an exec is planned to take of it, a node (prefill_graph_node_bytes) and past its nodes
-  // (prefill_graph_margin_bytes).
+  // what the execs kept are planned to take of it, a node (prefill_graph_node_bytes) and past their
+  // nodes, together (prefill_graph_margin_bytes).
   void set_budget(uint64_t bytes, uint64_t node_bytes, uint64_t margin_bytes) {
     budget_ = GraphBudget{bytes, node_bytes, margin_bytes};
   }
@@ -242,9 +242,9 @@ class PrefillGraphs {
   // `slot` launched on `stream`, after its upload.
   cudaError_t launch(Slot &slot, cudaStream_t stream, const std::function<void()> &before_fresh_launch);
   void remember(Slot &slot, const Key &key);
-  // GitHub #951: what the kept execs but `except`'s are planned to take of the card; `slot`'s exec
+  // GitHub #951: the nodes of the kept execs but `except`'s, by which they are planned; `slot`'s exec
   // destroyed.
-  uint64_t kept_bytes(const Slot *except) const;
+  std::size_t kept_nodes(const Slot *except) const;
   void retire(Slot &slot);
   // The slot an exec of `nodes` is instantiated in within the budget, never `keep`'s: with
   // `may_destroy` (the card idle), the kept execs but `keep`'s destroyed as the room needs, the

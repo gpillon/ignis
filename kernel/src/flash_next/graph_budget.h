@@ -8,10 +8,12 @@
 // those drops filled up at some starts and not at others, and a load ran one more chunk of every
 // prompt eagerly for good.
 //
-// So an exec is planned by its node count: the nodes times a node's planned bytes
-// (`vram.prefill_graph_node_bytes`) and a margin (`vram.prefill_graph_margin_bytes`), in
-// the driver's 2 MiB pages: some took one page more than their nodes fill. The same graphs take the same bytes of
-// the line at every start. The card's free memory answers one question only, whether the
+// So the execs alive at once are planned by their node counts: all their nodes times a node's planned
+// bytes (`vram.prefill_graph_node_bytes`), and one margin for them together
+// (`vram.prefill_graph_margin_bytes`), in the driver's 2 MiB pages. One margin, not one an exec: the
+// driver takes execs' memory in blocks, and what the first of them adds depends on what its blocks had
+// left -- the same 1,217 nodes took 4 MiB at some starts and 10 at others. The same graphs take the same
+// bytes of the line at every start. The card's free memory answers one question only, whether the
 // card holds what the driver would have to ask it for: a destroyed exec's memory stays the
 // driver's, so only what passes the most the execs were planned at before.
 //
@@ -32,21 +34,21 @@ struct GraphBudget {
   uint64_t line = 0;
   // What a node of an exec is planned to take.
   uint64_t node_bytes = 0;
-  // What an exec is planned to take past its nodes.
+  // What the execs alive at once are planned to take past their nodes, together.
   uint64_t margin_bytes = 0;
 
-  // What an exec of `nodes` nodes takes of the line, in the driver's pages.
+  // What execs of `nodes` nodes in all take of the line, in the driver's pages.
   constexpr uint64_t exec_bytes(std::size_t nodes) const {
     if (nodes == 0) return 0;
     return (node_bytes * nodes + margin_bytes + kGraphPageBytes - 1) / kGraphPageBytes * kGraphPageBytes;
   }
 
-  // Whether an exec of `nodes` nodes may be instantiated beside execs planned at `kept` bytes, where
+  // Whether an exec of `nodes` nodes may be instantiated beside execs of `kept` nodes in all, where
   // the driver holds `held` for the most that were alive at once before and the card has `free`
   // bytes free. One alone may whatever its size: the line is the most there is.
-  constexpr bool fits(uint64_t kept, std::size_t nodes, uint64_t held, uint64_t free) const {
+  constexpr bool fits(std::size_t kept, std::size_t nodes, uint64_t held, uint64_t free) const {
     if (line == 0 || kept == 0) return true;
-    const uint64_t bytes = kept + exec_bytes(nodes);
+    const uint64_t bytes = exec_bytes(kept + nodes);
     return bytes <= line && (bytes <= held || bytes - held <= free);
   }
 };

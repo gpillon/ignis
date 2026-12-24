@@ -405,8 +405,8 @@ pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = ignis_core::vram::DEFAULT_PREF
 /// (`ignis_core::vram::DEFAULT_PREFILL_GRAPH_NODE_BYTES`).
 pub const DEFAULT_PREFILL_GRAPH_NODE_BYTES: u64 = ignis_core::vram::DEFAULT_PREFILL_GRAPH_NODE_BYTES;
 
-/// `vram.prefill_graph_margin_bytes`' default (GitHub #1024): what an exec
-/// is planned to take of the line past its nodes
+/// `vram.prefill_graph_margin_bytes`' default (GitHub #1024): what the
+/// execs kept at once are planned to take of the line past their nodes
 /// (`ignis_core::vram::DEFAULT_PREFILL_GRAPH_MARGIN_BYTES`).
 pub const DEFAULT_PREFILL_GRAPH_MARGIN_BYTES: u64 = ignis_core::vram::DEFAULT_PREFILL_GRAPH_MARGIN_BYTES;
 

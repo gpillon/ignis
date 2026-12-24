@@ -841,10 +841,11 @@ struct ignis_model_load_options {
    * grew by one uint32 and its tail padding. */
   uint32_t verify_launch_from;
   /* GitHub #1024: beside prefill_graph_bytes, what one node of a prompt chunk graph's exec is planned to
-   * take of that line, in bytes: an exec takes its nodes times it and the margin below, in whole 2 MiB
-   * pages (kernel/src/flash_next/graph_budget.h). Read by a Flash-Next program alone, with a line. */
+   * take of that line, in bytes: the execs kept at once take all their nodes times it and the margin
+   * below, once, in whole 2 MiB pages (kernel/src/flash_next/graph_budget.h). Read by a Flash-Next program alone, with a line. */
   uint32_t prefill_graph_node_bytes;
-  /* GitHub #1024: what an exec is planned to take of that line past its nodes, in bytes; 0, nothing.
+  /* GitHub #1024: what the execs kept at once are planned to take of that line past their nodes, together, in
+   * bytes; 0, nothing.
    * Appended at the end: the struct grew by one uint32 and its tail padding. */
   uint32_t prefill_graph_margin_bytes;
 };
