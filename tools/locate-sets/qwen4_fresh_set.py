@@ -33,6 +33,18 @@ GitHub #1019's records sets or more:
 GitHub #1022's sizes with seeds of its own (short 20261250, arrays 20261251);
 read once, for that ticket's verdict, a miss.
 
+`--kinds trellis-records-found` makes GitHub #1028's second set, the trellis
+file's records under the bars written for that file
+(`crates/server/tests/fixtures/locate/qwen4-trellis-records-found.json.gz`), and
+`--kinds nvfp4-records-margin` GitHub #1033's, the NVFP4 file's records at the
+same sizes (`qwen4-nvfp4-records-margin.json.gz`): 600 short records states
+(seeds 20261252 and 20261254) and four rounds of arrays (20261253 and
+20261255), a round being an array of 1,000 and of 3,300 records of each kind,
+four targets and two absent values each, so 48 present and 24 absent
+questions. A round's arrays are seeded `<seed>/<round>` and its questions'
+ids start with it (`r00-`), so that the first rounds are a smaller set of the
+same mix.
+
 `--kinds logs` makes GitHub #1029's set, logs alone
 (`crates/server/tests/fixtures/locate/qwen4-logs-fresh.json.gz`): 80 short log
 states (seed 20261248) and thirteen logs of 3,000 lines, thirteen of 10,500 and
@@ -74,6 +86,9 @@ class FreshSet:
     authored: int = 0
     # The present targets of each records array; no array where 0.
     targets: int = 0
+    # Rounds of the six arrays, each seeded and named by its number; where 0,
+    # the one unnamed round of the sets made before there were rounds.
+    rounds: int = 0
 
 
 # Every seed one no study and no other set of the GPU test used.
@@ -86,6 +101,12 @@ SETS = {
     # The trellis file's records, `found` read apart, at #1022's sizes.
     "trellis-records": FreshSet(f"{TOOL} --kinds trellis-records (GitHub #1028)", {"short": 20261250, "records": 20261251},
                                 {"records": 160}, targets=8),
+    # The trellis file's records again, under bars of its own (GitHub #1028).
+    "trellis-records-found": FreshSet(f"{TOOL} --kinds trellis-records-found (GitHub #1028)",
+                                      {"short": 20261252, "records": 20261253}, {"records": 600}, targets=4, rounds=4),
+    # The NVFP4 file's, large enough to hold its floors by a margin.
+    "nvfp4-records-margin": FreshSet(f"{TOOL} --kinds nvfp4-records-margin (GitHub #1033)",
+                                     {"short": 20261254, "records": 20261255}, {"records": 600}, targets=4, rounds=4),
     # Logs, at GitHub #1019's long-set size or more.
     "logs": FreshSet(f"{TOOL} --kinds logs (GitHub #1029)", {"short": 20261248, "logs": 20261249},
                      {"logs": 80}, {3000: 13, 10500: 13, 30000: 4}, 2),
@@ -124,6 +145,15 @@ class Fixture:
                                "instruction": q["instruction"], "targets": q["targets"]})
 
 
+def array_rounds(fresh, seeds):
+    """The records arrays' rounds, in order: each one's id prefix and its seed."""
+    if not fresh.targets:
+        return []
+    if not fresh.rounds:
+        return [("", seeds["records"])]
+    return [(f"r{n:02d}-", f"{seeds['records']}/{n}") for n in range(fresh.rounds)]
+
+
 def build(fresh, seeds, tokenizer):
     """The questions of `fresh` (a `FreshSet`) made with `seeds`, by part:
     its short states, its long logs, its records arrays (`tokenizer` counts
@@ -142,13 +172,13 @@ def build(fresh, seeds, tokenizer):
     if fresh.hosts:
         for q in locate_found.log_hosts(seeds["logs"], sorted(fresh.hosts), fresh.hosts, 6, fresh.authored):
             fixture.add(q, "logs", q["variant"])
-    if fresh.targets:
+    for prefix, seed in array_rounds(fresh, seeds):
         with tempfile.TemporaryDirectory() as work:
-            zd_records.build(types.SimpleNamespace(out=work, seed=seeds["records"], lengths=[1000, 3300],
+            zd_records.build(types.SimpleNamespace(out=work, seed=seed, lengths=[1000, 3300],
                                                    targets=fresh.targets, absent=2, tokenizer=tokenizer))
             with open(os.path.join(work, "manifest.json"), encoding="utf-8") as f:
                 for q in json.load(f)["questions"]:
-                    fixture.add(q, "records", "absent" if q["absent"] else "present")
+                    fixture.add({**q, "id": prefix + q["id"]}, "records", "absent" if q["absent"] else "present")
     return fixture
 
 
@@ -156,7 +186,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
     ap.add_argument("--kinds", choices=tuple(SETS), default="all",
-                    help="GitHub #1012's set; records alone, GitHub #1022's or #1028's; logs alone, GitHub #1029's")
+                    help="GitHub #1012's set; records alone, GitHub #1022's, #1028's two or #1033's; logs alone, GitHub #1029's")
     ap.add_argument("--seeds", type=int, nargs="+", metavar="SEED",
                     help="; ".join(f"{kinds}: {' '.join(fresh.seeds).upper()} (default {' '.join(map(str, fresh.seeds.values()))})"
                                    for kinds, fresh in SETS.items()))

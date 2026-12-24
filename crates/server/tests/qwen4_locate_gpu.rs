@@ -58,7 +58,9 @@
 //! **The NVFP4 file's records** are GitHub #1022's arm: the shortlist's last
 //! step picked by the plain labelled `choice`, `found` read apart from it by
 //! the same `choice` under `hidden` ([`FoundRule::UndeterminedApart`]), at
-//! the cut chosen on GitHub #1019's calibration. Their first arm, `found` and
+//! the cut chosen on GitHub #1019's calibration. GitHub #1033 holds them on a
+//! larger set (`fixtures/locate/qwen4-nvfp4-records-margin.json.gz`,
+//! `qwen4_fresh_set.py --kinds nvfp4-records-margin`). Their first arm, `found` and
 //! the pick both by the `choice` under `hidden`, missed on GitHub
 //! #1012's set, which is not read again for them: they are held on their own fresh
 //! questions (`fixtures/locate/qwen4-records-fresh.json.gz`,
@@ -66,9 +68,12 @@
 //! 20261246; arrays of 1,000 and 3,300 records of each kind, eight targets
 //! and two absent values each, 20261247), at the same floors.
 //!
-//! **The trellis file's records**, served with no `found`, are held on GitHub
-//! #1012's set (`fixtures/locate/qwen4-fresh.json.gz`, seeds 20261243 to
-//! 20261245). GitHub #1028 read the NVFP4 records' arm on this file once, on
+//! **The trellis file's records**, served with no `found`, are asked here by
+//! that arm at the cut chosen on this file, for this test's load alone
+//! ([`registered`]), under the bars GitHub #1028's second registration wrote
+//! for this file ([`TRELLIS_RECORDS`]), on fresh questions
+//! (`fixtures/locate/qwen4-trellis-records-found.json.gz`,
+//! `qwen4_fresh_set.py --kinds trellis-records-found`). GitHub #1028 first read the NVFP4 records' arm on this file once, on
 //! fresh questions of its own
 //! (`fixtures/locate/qwen4-trellis-records-fresh.json.gz`), and it missed two
 //! floors: they stay as they were, and that set is not read again
@@ -92,7 +97,10 @@
 //! every one must: a floor is held on the readings its study made. `IGNIS_QWEN4_LOCATE_KINDS` (a comma list of `log` and
 //! `records`) asks those kinds alone; unset, every kind the file serves. So
 //! GitHub #1022 checked the uncensored NVFP4 file, loaded under the standard
-//! file's name, on its records alone. Machine-local: CI has neither the
+//! file's name, on its records alone. `IGNIS_QWEN4_LOCATE_RECORDS` (`all`, or
+//! `2,200`: the first two rounds of arrays and the first 200 short states)
+//! says how much of the records set is asked. Each kept answer carries the
+//! seconds its state's request took. Machine-local: CI has neither the
 //! model's files nor a card.
 //! The served files are read from `IGNIS_QWEN4_NVFP4_DIR`, which holds both
 //! `.ignis` containers whose content hashes the calibrations are keyed to.
@@ -111,15 +119,15 @@ use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
-use ignis_core::locate::{Compression, FoundRule, Kind, Narrowing, Route};
+use ignis_core::locate::{Compression, FoundRule, Kind, LocateCalibration, Narrowing, Route, Routes};
 use serde_json::{Value as JsonValue, json};
 use tower::ServiceExt;
 
 #[path = "support/locate_floors.rs"]
 mod locate_floors;
 use locate_floors::{
-    FLAGGED_AUTHORED, FLAGGED_RECORDS, FLAGGED_REMOVED, KEPT, REGRESSION_LOGS, RIGHT_LOGS, RIGHT_RECORDS, SHORT_LOGS, SHORT_RECORDS,
-    Tally, first_logs, log_of,
+    FLAGGED_AUTHORED, FLAGGED_REMOVED, KEPT, NVFP4_RECORDS, REGRESSION_LOGS, RIGHT_LOGS, RecordsBars, RecordsRead, SHORT_LOGS,
+    TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of, records_floors, round_of,
 };
 
 #[path = "support/follower_steps.rs"]
@@ -131,11 +139,21 @@ const TRELLIS_FILE: &str = "qwen4_35b_a3b.ignis";
 
 /// GitHub #1029's fresh questions: both files' logs, read whole and folded.
 const LOGS_FRESH: &str = "qwen4-logs-fresh.json.gz";
-/// GitHub #1022's: the NVFP4 file's records alone, a second arm's.
-const RECORDS_FRESH: &str = "qwen4-records-fresh.json.gz";
 
-/// GitHub #1012's: the trellis file's records, among its other kinds.
-const TRELLIS_RECORDS_FRESH: &str = "qwen4-fresh.json.gz";
+/// A file's records: the fresh questions they are held on, the route
+/// registered for them and what it is held to.
+struct Records {
+    fixture: &'static str,
+    route: Route,
+    bars: RecordsBars,
+}
+
+/// GitHub #1033's: the NVFP4 file's records on a set large enough to hold its
+/// floors by a margin.
+const NVFP4: Records = Records { fixture: "qwen4-nvfp4-records-margin.json.gz", route: RECORDS_APART, bars: NVFP4_RECORDS };
+/// GitHub #1028's second set and arm for the trellis file's records.
+const TRELLIS: Records =
+    Records { fixture: "qwen4-trellis-records-found.json.gz", route: TRELLIS_RECORDS_APART, bars: TRELLIS_RECORDS };
 
 /// GitHub #1022's arm for the NVFP4 file's records, as registered before its
 /// run (`docs/findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md`):
@@ -150,6 +168,22 @@ const RECORDS_APART: Route = Route {
     narrowing: Narrowing::EndPlusSum,
     whole_prompt: None,
 };
+
+/// GitHub #1028's arm for the trellis file's records, as registered before its
+/// second run (`docs/findings/2026-12-24-qwen4-35b-a3b-trellis-records-found-under-its-own-bars.md`):
+/// [`RECORDS_APART`] at the cut the same tool chose on this file's
+/// calibration.
+const TRELLIS_RECORDS_APART: Route = Route { cut: 0.003027506314926154, ..RECORDS_APART };
+
+/// `served` with `records` in place of its records route, where it has one:
+/// an arm the file does not serve yet, for the test's load alone.
+/// `IGNIS_QWEN4_LOCATE_AS_SERVED=1` leaves the route as it is.
+fn registered(records: Route, served: LocateCalibration) -> LocateCalibration {
+    if std::env::var_os("IGNIS_QWEN4_LOCATE_AS_SERVED").is_some() {
+        return served;
+    }
+    LocateCalibration { routes: Routes { records: served.routes.records.map(|_| records), ..served.routes }, ..served }
+}
 
 /// The model loaded; dropping it shuts the model down, which releases the
 /// card before the next load.
@@ -265,6 +299,8 @@ struct Said {
     pick: Option<u64>,
     found: Option<f64>,
     named: bool,
+    /// The seconds its state's request took, all its questions in it.
+    seconds: f64,
 }
 
 /// Ask every question of `questions` over its state by `fields`, one request
@@ -281,7 +317,9 @@ async fn ask(app: &axum::Router, states: &[JsonValue], questions: &[&Question], 
             entries.push(format!(r#""q{n}":{{"type":"locate","instructions":{}{fields}}}"#, json!(q.instruction)));
         }
         let body = format!(r#"{{"state":{},"questions":{{{}}}}}"#, states[state], entries.join(","));
+        let started = Instant::now();
         let (status, response) = decide(app, body).await;
+        let seconds = started.elapsed().as_secs_f64();
         assert_eq!(status, 200, "state {state}: {response}");
         for (n, q) in asked.iter().enumerate() {
             let answer = &response["answers"][format!("q{n}")];
@@ -292,6 +330,7 @@ async fn ask(app: &axum::Router, states: &[JsonValue], questions: &[&Question], 
                     pick: answer["ranking"][0]["segment"].as_u64(),
                     found: answer["found"].as_f64(),
                     named: answer["segment"].as_u64().is_some(),
+                    seconds,
                 },
             );
         }
@@ -309,8 +348,8 @@ fn keep_answers(file: &str, (kind, compression): (Kind, Compression), questions:
     for q in questions {
         let answer = &said[&q.id];
         let line = json!({"file": file, "kind": kind.label(), "compression": compression.label(), "set": q.set, "id": q.id,
-            "variant": q.variant, "segments": q.segments, "targets": q.targets, "pick": answer.pick, "found": answer.found,
-            "named": answer.named});
+            "variant": q.variant, "segments": q.segments, "state": q.state, "targets": q.targets, "pick": answer.pick,
+            "found": answer.found, "named": answer.named, "request_seconds": answer.seconds});
         writeln!(out, "{line}").expect("an answer is written");
     }
 }
@@ -324,6 +363,7 @@ async fn judge(
     states: &[JsonValue],
     questions: &[Question],
     (kind, compression, route): (Kind, Compression, Route),
+    bars: RecordsBars,
 ) -> bool {
     let family = match kind {
         Kind::Log => "logs",
@@ -343,8 +383,9 @@ async fn judge(
     keep_answers(file, (kind, compression), &short, &said_short);
     let finds = route.found != FoundRule::Unmeasured;
     let picks = |q: &Question, said: &Said| said.pick.is_some_and(|pick| q.targets.contains(&pick));
-    let (mut right, mut short_right, mut kept, mut removed, mut authored, mut absent) =
-        (Tally::default(), Tally::default(), Tally::default(), Tally::default(), Tally::default(), Tally::default());
+    let (mut right, mut short_right, mut kept, mut removed, mut authored) =
+        (Tally::default(), Tally::default(), Tally::default(), Tally::default(), Tally::default());
+    let (mut absent_named, mut absent, mut reads) = (0, 0, Vec::new());
     for q in &long {
         let said = &said_long[&q.id];
         match q.variant.as_str() {
@@ -356,32 +397,34 @@ async fn judge(
             }
             "removed" => removed.add(!said.named),
             "authored" => authored.add(!said.named),
-            "absent" => absent.add(!said.named),
+            "absent" => {
+                absent += 1;
+                absent_named += usize::from(said.named);
+            }
             other => panic!("{}: variant {other}", q.id),
         }
         if !finds {
             assert!(said.named, "{}: a route with no found always names a segment", q.id);
         }
+        reads.push(RecordsRead { short: false, absent: q.variant == "absent", picked: picks(q, said), named: said.named });
     }
     for q in &short {
         let said = &said_short[&q.id];
         short_right.add(picks(q, said) && said.named);
+        reads.push(RecordsRead { short: true, absent: false, picked: picks(q, said), named: said.named });
     }
-    let (right_rate, short_rate) = match kind {
-        Kind::Log => (RIGHT_LOGS, SHORT_LOGS),
-        _ => (RIGHT_RECORDS, SHORT_RECORDS),
-    };
-    let mut floors = vec![("right", &right, right_rate), ("short states right", &short_right, short_rate)];
-    if finds {
-        floors.push(("found kept", &kept, KEPT));
-        match kind {
-            Kind::Log => {
-                floors.push(("removed flagged", &removed, FLAGGED_REMOVED));
-                floors.push(("authored flagged", &authored, FLAGGED_AUTHORED));
+    let floors = match kind {
+        Kind::Log => {
+            let mut floors = vec![("right", right, RIGHT_LOGS), ("short states right", short_right, SHORT_LOGS)];
+            if finds {
+                floors.push(("found kept", kept, KEPT));
+                floors.push(("removed flagged", removed, FLAGGED_REMOVED));
+                floors.push(("authored flagged", authored, FLAGGED_AUTHORED));
             }
-            _ => floors.push(("absent flagged", &absent, FLAGGED_RECORDS)),
+            floors
         }
-    }
+        _ => records_floors(bars, finds, &reads),
+    };
     let mut holds = true;
     let mut line = format!(
         "{file} {} {} ({}, cut {}, to {most}):",
@@ -402,7 +445,14 @@ async fn judge(
         ));
     }
     if !finds {
-        line.push_str(&format!(" absent named {}/{} (no floor);", absent.n - absent.hits, absent.n));
+        line.push_str(&format!(" absent named {absent_named}/{absent} (no floor);"));
+    }
+    if kind == Kind::Records {
+        let picked = |short: bool| {
+            let present = reads.iter().filter(|read| read.short == short && !read.absent);
+            format!("{}/{}", present.clone().filter(|read| read.picked).count(), present.count())
+        };
+        line.push_str(&format!(" the picks alone, no floor: long {}, short {};", picked(false), picked(true)));
     }
     println!("{line} {seconds:.0} s");
     let followed = FollowerSteps::of(server).since(before);
@@ -427,11 +477,36 @@ fn logs_asked() -> (Vec<JsonValue>, Vec<Question>) {
     (states, questions)
 }
 
+/// `records`' states and the questions asked: every one, or the first rounds
+/// of arrays and short states `IGNIS_QWEN4_LOCATE_RECORDS` names.
+fn records_asked(records: &Records) -> (Vec<JsonValue>, Vec<Question>) {
+    let (states, mut questions) = fixture(records.fixture);
+    let part = match std::env::var("IGNIS_QWEN4_LOCATE_RECORDS").as_deref() {
+        Err(_) | Ok("all") => return (states, questions),
+        Ok(part) => part
+            .split_once(',')
+            .and_then(|(rounds, shorts)| Some((rounds.parse::<usize>().ok()?, shorts.parse::<usize>().ok()?)))
+            .unwrap_or_else(|| panic!("IGNIS_QWEN4_LOCATE_RECORDS: {part:?} is neither all nor <rounds>,<short states>")),
+    };
+    questions.retain(|q| q.variant != "absent" || q.set != "short");
+    let ids: Vec<String> = questions.iter().filter(|q| q.set == "records").map(|q| q.id.clone()).collect();
+    let first = first_rounds(ids.iter().map(String::as_str), part.0);
+    let mut shorts = 0;
+    questions.retain(|q| match q.set.as_str() {
+        "short" => {
+            shorts += 1;
+            shorts <= part.1
+        }
+        _ => first.contains(&round_of(&q.id)),
+    });
+    (states, questions)
+}
+
 /// Load `path`, ask every kind its calibration serves (or those
 /// `IGNIS_QWEN4_LOCATE_KINDS` names), and hold each to the floors: its logs
-/// on [`logs_asked`]'s questions, its records on the fixture `records_fresh`,
-/// served by `records_arm` where one is registered for them.
-async fn file(name: &str, path: PathBuf, records_fresh: &str, records_arm: Option<Route>) {
+/// on [`logs_asked`]'s questions, its records, by the route registered for
+/// them, on [`records_asked`]'s.
+async fn file(name: &str, path: PathBuf, file_records: Records) {
     let started = Instant::now();
     let Some(loaded) = load(&path) else {
         return;
@@ -440,7 +515,9 @@ async fn file(name: &str, path: PathBuf, records_fresh: &str, records_arm: Optio
     let model = loaded.model.as_ref().unwrap();
     let hash: String = model.text_engine().artifact().as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
     println!("{name}: content hash {hash}");
-    let calibration = model.locate.expect("the served file is calibrated for locate");
+    let server = loaded.server.as_ref().unwrap();
+    server.update_active(|model| model.locate = model.locate.map(|served| registered(file_records.route, served)));
+    let calibration = server.active().locate.expect("the served file is calibrated for locate");
     let kinds = std::env::var("IGNIS_QWEN4_LOCATE_KINDS").ok();
     if let Some(kinds) = &kinds {
         for kind in kinds.split(',') {
@@ -450,7 +527,7 @@ async fn file(name: &str, path: PathBuf, records_fresh: &str, records_arm: Optio
     }
     let asked = |kind: Kind| kinds.as_deref().is_none_or(|kinds| kinds.split(',').any(|named| named == kind.label()));
     let logs = logs_asked();
-    let records = fixture(records_fresh);
+    let records = records_asked(&file_records);
     let app = loaded.app.as_ref().unwrap();
     let mut holds = true;
     let routes: Vec<_> = calibration.routes.served().filter(|&(kind, ..)| asked(kind)).collect();
@@ -458,14 +535,14 @@ async fn file(name: &str, path: PathBuf, records_fresh: &str, records_arm: Optio
     for route in routes {
         let (states, questions) = match route {
             (Kind::Records, _, served) => {
-                if let Some(arm) = records_arm {
-                    assert_eq!(served, arm, "{name}: its records' arm as registered");
+                if std::env::var_os("IGNIS_QWEN4_LOCATE_AS_SERVED").is_none() {
+                    assert_eq!(served, file_records.route, "{name}: its records' route as registered");
                 }
                 &records
             }
             _ => &logs,
         };
-        holds &= judge(app, loaded.server.as_ref().unwrap(), name, states, questions, route).await;
+        holds &= judge(app, server, name, states, questions, route, file_records.bars).await;
     }
     println!("{name}: {:.0} s in all", started.elapsed().as_secs_f64());
     assert!(holds, "{name}: a floor missed on fresh questions (above)");
@@ -509,12 +586,12 @@ async fn a_records_array_under_one_page_is_answered_and_names_its_record() {
 #[tokio::test]
 #[ignore = "GPU: Qwen4-35B-A3B's served trellis file (machine-local)"]
 async fn the_trellis_files_locate_holds_its_studys_floors_on_fresh_questions() {
-    file("trellis", ignis_core::flash_next::qwen4_nvfp4_dir().join(TRELLIS_FILE), TRELLIS_RECORDS_FRESH, None).await;
+    file("trellis", ignis_core::flash_next::qwen4_nvfp4_dir().join(TRELLIS_FILE), TRELLIS).await;
 }
 
 #[tokio::test]
 #[ignore = "GPU: Qwen4-35B-A3B's served NVFP4 file (machine-local)"]
 async fn the_nvfp4_files_locate_holds_its_studys_floors_on_fresh_questions() {
     let path = ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME);
-    file("nvfp4", path, RECORDS_FRESH, Some(RECORDS_APART)).await;
+    file("nvfp4", path, NVFP4).await;
 }

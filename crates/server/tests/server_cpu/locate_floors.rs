@@ -5,8 +5,53 @@
 use std::io::Read;
 
 use crate::locate_floors_support::{
-    FLAGGED_AUTHORED, FLAGGED_RECORDS, FLAGGED_REMOVED, KEPT, REGRESSION_LOGS, RIGHT_RECORDS, SHORT_RECORDS, Tally, first_logs, log_of,
+    FLAGGED_AUTHORED, FLAGGED_RECORDS, FLAGGED_REMOVED, KEPT, NVFP4_RECORDS, REGRESSION_LOGS, RIGHT_RECORDS, RecordsRead, SHORT_RECORDS,
+    TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of, records_floors,
 };
+
+/// GitHub #1028: the trellis file's bars judge what `found` adds, 72 of 96
+/// absent questions flagged and 95% of the right picks kept over short and
+/// long arrays together, and leave the short states' picks out; the NVFP4
+/// file's are GitHub #1022's; a route with no `found` is held to its picks.
+#[test]
+fn a_records_route_is_held_to_its_files_bars() {
+    let mut reads = Vec::new();
+    let mut add = |n: usize, short: bool, absent: bool, picked: bool, named: bool| {
+        reads.extend((0..n).map(|_| RecordsRead { short, absent, picked, named }));
+    };
+    // 20 long arrays, one wrong pick and one right one not named.
+    add(18, false, false, true, true);
+    add(1, false, false, false, true);
+    add(1, false, false, true, false);
+    // 80 short ones: four wrong picks, four right ones not named.
+    add(72, true, false, true, true);
+    add(4, true, false, false, true);
+    add(4, true, false, true, false);
+    // 96 absent, 72 flagged.
+    add(72, false, true, false, false);
+    add(24, false, true, false, true);
+    let floors = |bars, finds| -> Vec<(&str, usize, usize, i64)> {
+        records_floors(bars, finds, &reads).into_iter().map(|(name, tally, rate)| (name, tally.hits, tally.n, tally.held_by(rate))).collect()
+    };
+    assert_eq!(
+        floors(TRELLIS_RECORDS, true),
+        [("right", 18, 20, 0), ("found kept, long and short", 90, 95, -1), ("absent flagged", 72, 96, 0)]
+    );
+    assert_eq!(
+        floors(NVFP4_RECORDS, true),
+        [("right", 18, 20, 0), ("short states right", 72, 80, -5), ("found kept", 18, 19, -1), ("absent flagged", 72, 96, -15)]
+    );
+    assert_eq!(floors(TRELLIS_RECORDS, false), [("right", 18, 20, 0), ("short states right", 72, 80, -5)]);
+}
+
+/// A long records question's round begins its id, and a first part of a set
+/// is its first rounds.
+#[test]
+fn the_first_rounds_are_the_files_first() {
+    let ids = ["r00-j01000-tickets-03", "r00-j03300-products-00", "r01-j01000-tickets-00", "r02-j01000-tickets-00"];
+    assert_eq!(first_rounds(ids.into_iter(), 2), ["r00", "r01"]);
+    assert_eq!(first_rounds(ids.into_iter(), usize::MAX).len(), 3);
+}
 
 /// GitHub #1029's regression check: the GPU test asks the first logs of the
 /// fresh set in the file's order, whole logs with their removed twins and

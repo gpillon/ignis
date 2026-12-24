@@ -1,5 +1,5 @@
 //! The floors a served `locate` on Qwen4-35B-A3B is held to on fresh
-//! questions (GitHub #1012, #1022, #1029), the study's as proportions
+//! questions (GitHub #1012, #1022, #1028, #1029), the study's as proportions
 //! (`tools/locate-sets/found_rules.py`), and the rule each is held by: its
 //! rate of the questions it is judged on, rounded up, and not judged under
 //! [`LEAST`] questions.
@@ -25,6 +25,9 @@ pub const KEPT: f64 = 0.95;
 pub const FLAGGED_REMOVED: f64 = 0.80;
 pub const FLAGGED_AUTHORED: f64 = 0.75;
 pub const FLAGGED_RECORDS: f64 = 0.90;
+/// The trellis file's absent records flagged, by the bars GitHub #1028's
+/// second registration wrote for that file ([`TRELLIS_RECORDS`]).
+pub const FLAGGED_TRELLIS_RECORDS: f64 = 0.75;
 /// A floor is judged on at least this many questions.
 pub const LEAST: usize = 10;
 
@@ -54,8 +57,83 @@ pub fn first_logs<'a>(ids: impl Iterator<Item = &'a str>, n: usize) -> Vec<&'a s
     logs
 }
 
+/// The round of arrays a long records question is in: `r00` of
+/// `r00-j01000-tickets-03` (`qwen4_fresh_set.py`'s sets with rounds).
+pub fn round_of(id: &str) -> &str {
+    id.split('-').next().unwrap_or(id)
+}
+
+/// The first `n` rounds `ids` ask over, in their order.
+pub fn first_rounds<'a>(ids: impl Iterator<Item = &'a str>, n: usize) -> Vec<&'a str> {
+    let mut rounds = Vec::new();
+    for round in ids.map(round_of) {
+        if !rounds.contains(&round) {
+            rounds.push(round);
+        }
+    }
+    rounds.truncate(n);
+    rounds
+}
+
+/// What a file's records are held to beside [`RIGHT_RECORDS`], where their
+/// route reads `found`.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordsBars {
+    /// Right on the short states, judged where set.
+    pub short_right: Option<f64>,
+    /// Whether [`KEPT`] is read over the short states' right picks with the
+    /// long arrays', and not over the long arrays' alone.
+    pub kept_with_short: bool,
+    /// Absent questions flagged.
+    pub flagged: f64,
+}
+
+/// GitHub #1012's floors, as GitHub #1022 held the NVFP4 file's records to.
+pub const NVFP4_RECORDS: RecordsBars =
+    RecordsBars { short_right: Some(SHORT_RECORDS), kept_with_short: false, flagged: FLAGGED_RECORDS };
+/// GitHub #1028's second registration, for the trellis file: what `found`
+/// adds to picks already served, the short states' picks being no part of it.
+pub const TRELLIS_RECORDS: RecordsBars =
+    RecordsBars { short_right: None, kept_with_short: true, flagged: FLAGGED_TRELLIS_RECORDS };
+
+/// What one records answer is counted by.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordsRead {
+    /// Over a short state, not a long array.
+    pub short: bool,
+    /// Its target is not in the array.
+    pub absent: bool,
+    /// The pick names a target.
+    pub picked: bool,
+    /// A segment is named.
+    pub named: bool,
+}
+
+/// The records' floors on `reads`, each its name, tally and rate, by `bars`
+/// where the route reads `found`; one with none is held to its picks: right,
+/// and right on the short states.
+pub fn records_floors(bars: RecordsBars, finds: bool, reads: &[RecordsRead]) -> Vec<(&'static str, Tally, f64)> {
+    let tally = |counted: &dyn Fn(&RecordsRead) -> bool, hit: &dyn Fn(&RecordsRead) -> bool| {
+        let mut tally = Tally::default();
+        reads.iter().filter(|read| counted(read)).for_each(|read| tally.add(hit(read)));
+        tally
+    };
+    let right = |read: &RecordsRead| read.picked && read.named;
+    let mut floors = vec![("right", tally(&|read| !read.short && !read.absent, &right), RIGHT_RECORDS)];
+    let short_right = if finds { bars.short_right } else { Some(SHORT_RECORDS) };
+    if let Some(rate) = short_right {
+        floors.push(("short states right", tally(&|read| read.short && !read.absent, &right), rate));
+    }
+    if finds {
+        let (name, with_short) = if bars.kept_with_short { ("found kept, long and short", true) } else { ("found kept", false) };
+        floors.push((name, tally(&|read| !read.absent && read.picked && (with_short || !read.short), &|read| read.named), KEPT));
+        floors.push(("absent flagged", tally(&|read| !read.short && read.absent, &|read| !read.named), bars.flagged));
+    }
+    floors
+}
+
 /// One floor's tally.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Tally {
     pub hits: usize,
     pub n: usize,
