@@ -813,8 +813,7 @@ What a `locate` over records answers on the trellis files, read the same way on
 
 So of the questions an array does not answer, one in 24 still gets a record
 named on the trellis file, and one in five on the uncensored one: check the
-record before acting on it. Before this check these files' records carried no
-`found` and always named one.
+record before acting on it.
 
 What the study read, on its own fresh sets, against the 27B's floors as
 proportions: records 94 of 96 right on the trellis file, and on the NVFP4

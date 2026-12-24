@@ -1049,7 +1049,7 @@ The same for a folded log (`template_fold`): on Qwen4-35B-A3B 0.3924 on the trel
 | Per model | `--qwen38-model-locate-records-cut`, `--qwen38flashnext-model-locate-records-cut`, `--qwen435ba3b-model-locate-records-cut` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The same for a records array, where the loaded file's study chose one: on Qwen4-35B-A3B 0.003028 on the trellis file and 0.1101 on the NVFP4 file, each its uncensored twin's too, read on the undetermined option asked apart from the pick (GitHub #1022, #1028). 0 names every pick, as the trellis files did before they read a `found`.
+The same for a records array, where the loaded file's study chose one: on Qwen4-35B-A3B 0.003028 on the trellis file and 0.1101 on the NVFP4 file, each its uncensored twin's too, read on the undetermined option asked apart from the pick (GitHub #1022, #1028). 0 names every pick.
 
 ### `model.locate_log_lines`
 

@@ -532,10 +532,10 @@ impl LocateFound {
 
 /// Every `ignis_locates_total` series that can move (GitHub #278, spec 22):
 /// the routes the endpoint serves — a fold of prose and a fold under the
-/// vote are refused — each with the `found` values it can report, on any
-/// model: Qwen4-35B-A3B's logs read whole report one where the 27B's do not,
-/// and its trellis file's records none.
-const LOCATE_SERIES: [(Kind, Method, Compression, LocateFound); 14] = {
+/// vote are refused — each with the `found` values it can report on some
+/// calibrated file: Qwen4-35B-A3B's logs read whole report one where the
+/// 27B's do not, and every file's records read whole report one.
+const LOCATE_SERIES: [(Kind, Method, Compression, LocateFound); 13] = {
     use Compression::{None as Whole, TemplateFold as Fold};
     use Kind::{Log, Prose, Records};
     use LocateFound::{False, True, Unmeasured};
@@ -550,7 +550,6 @@ const LOCATE_SERIES: [(Kind, Method, Compression, LocateFound); 14] = {
         (Prose, Shortlist, Whole, False),
         (Records, Shortlist, Whole, True),
         (Records, Shortlist, Whole, False),
-        (Records, Shortlist, Whole, Unmeasured),
         (Records, Shortlist, Fold, Unmeasured),
         (Log, Vote, Whole, Unmeasured),
         (Prose, Vote, Whole, Unmeasured),
@@ -2843,6 +2842,30 @@ mod tests {
         ));
         assert!(text.contains("ignis_locates_total{kind=\"records\",method=\"vote\",compression=\"none\",found=\"unmeasured\"} 1"));
         assert!(text.contains("ignis_locates_total{kind=\"prose\",method=\"shortlist\",compression=\"none\",found=\"false\"} 0"));
+    }
+
+    /// `ignis_locates_total` has the series the calibrated files can move and
+    /// no other: each route's by whether it reads `found`, and the head
+    /// vote's, over a text read whole.
+    #[test]
+    fn the_locate_series_are_the_ones_the_calibrated_files_can_move() {
+        let mut moved = Vec::new();
+        for artifact in ignis_core::locate::calibrated_artifacts() {
+            let file = ignis_core::locate::calibration(artifact).unwrap();
+            for (kind, compression, route) in file.routes.served() {
+                let found: &[LocateFound] = if route.finds() { &[LocateFound::True, LocateFound::False] } else { &[LocateFound::Unmeasured] };
+                moved.extend(found.iter().map(|&found| (kind, Method::Shortlist, compression, found)));
+                if file.vote && compression == Compression::None {
+                    moved.push((kind, Method::Vote, compression, LocateFound::Unmeasured));
+                }
+            }
+        }
+        for series in LOCATE_SERIES {
+            assert!(moved.contains(&series), "{series:?} can never move");
+        }
+        for series in moved {
+            assert!(LOCATE_SERIES.contains(&series), "{series:?} has no series");
+        }
     }
 
     /// GitHub #307: the speculative family is absent until a request that

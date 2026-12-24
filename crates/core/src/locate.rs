@@ -161,7 +161,8 @@ pub fn picked_question(label: &str, instruction: &str) -> String {
 pub enum FoundRule {
     /// No `found`: the answer always names a segment — the 27B's log read
     /// whole and folded records, and a route served by its picks alone
-    /// where every measured rule missed (the **fallback**).
+    /// where every measured rule missed (the **fallback**, which no
+    /// calibrated file takes).
     Unmeasured,
     /// Spec 22's: the last `choice` asked again with a "none" option
     /// ([`found_by_none`]), and over a folded log averaged with the yes/no

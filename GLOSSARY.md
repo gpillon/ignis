@@ -2184,8 +2184,8 @@ _Avoid_: threshold, confidence cut
 A kind of evidence a **locate** serves by its picks alone, with no **found**,
 where every found rule missed its floor and the picks held theirs (GitHub
 #1019, an arm registered before the study's runs): its answer always names a
-segment, as the 27B's head vote does. Qwen4-35B-A3B's trellis file serves
-its records so.
+segment, as the 27B's head vote does. No served file takes it since
+Qwen4-35B-A3B's trellis records read a **found** apart (GitHub #1028).
 _Avoid_: unmeasured route
 
 **Segment**:
