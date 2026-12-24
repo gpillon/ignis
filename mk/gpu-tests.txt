@@ -297,6 +297,7 @@ measured crates/server/tests/openai_http_gpu.rs                  63s
 measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
 measured crates/server/tests/qwen4_decide_gpu.rs                 135s
 measured crates/server/tests/qwen4_decide_heads_gpu.rs           2011s
+measured crates/server/tests/qwen4_decide_enlarged_gpu.rs        2480s
 measured crates/server/tests/qwen4_held_tools_gpu.rs             93s
 measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
 measured crates/server/tests/qwen4_locate_gpu.rs                 624s

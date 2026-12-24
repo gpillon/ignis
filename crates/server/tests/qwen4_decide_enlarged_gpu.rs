@@ -70,7 +70,9 @@ struct Leg {
 /// Written before the first run. Seeds no study and no test read: #993's
 /// were 2026122201 to 2026122214, #1018's 202612231801 to 202612231842,
 /// #1011's 202612231101 to 06, #1021's 202612231201 to 04, #1023's
-/// 202612232301 to 10.
+/// 202612232301 to 10. The NVFP4 file was read at 1,024 px square too
+/// (N1024, seeds 202612242705 and 06), and missed the buttons' floor by two:
+/// its floor is the larger size, and that set is read no more.
 const TRELLIS_LEGS: [Leg; 2] = [
     Leg {
         file: TRELLIS,

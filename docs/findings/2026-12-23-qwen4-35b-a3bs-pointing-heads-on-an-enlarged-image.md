@@ -341,7 +341,11 @@ What a miss left that is worth another look:
 
 ## Follow-ups
 
-Both tracked on [GitHub #1023](https://github.com/gpillon/ignis/issues/1023),
+The first is done: [GitHub #1027](https://github.com/gpillon/ignis/issues/1027)
+serves it, measured through the route
+([the route test](2026-12-24-qwen4-35b-a3bs-heads-answer-a-point-on-an-image-the-server-enlarges.md)),
+from 1,536 px square on the trellis file; the NVFP4 file's 1,024 px missed
+there by two buttons, and it is served from 1,920 by 1,080 px. Both tracked on [GitHub #1023](https://github.com/gpillon/ignis/issues/1023),
 where the owner decides on serving:
 
 - The owner decides whether, and from which native size, a `point` below

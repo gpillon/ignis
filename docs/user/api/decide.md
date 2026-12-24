@@ -222,7 +222,7 @@ cost, and only for that question:
 
 - **Time and context.** The question's prompt holds the enlarged image's
   tokens, at least 6,400 (4,096 on the NVFP4 file), whatever the image you
-  sent.
+  sent, and takes 1.5 to 3 times the chain's time.
 - **What it shares.** The enlarged image is the `point`'s own. The other
   questions of the request, a `box` and a `point` asked with
   `"method": "chain"` included, read the image as you sent it, so they do not
@@ -235,7 +235,27 @@ cost, and only for that question:
 
 Name `"method": "chain"` for the faster answer. To turn the enlargement off
 for every request, set `model.point_enlarge_cells` to the file's head size:
-a smaller image is then the chain's, as in the table's first column.
+a smaller image is then the chain's.
+
+The floors were measured through this route, on 240 fresh button scenes and
+240 rectangle scenes a size, against the same floors and the chain on the
+same scenes
+([the route test](../../findings/2026-12-24-qwen4-35b-a3bs-heads-answer-a-point-on-an-image-the-server-enlarges.md)).
+Inside, heads against the chain, and the median time of a whole question on
+an RTX 5090 in a release build, the host shared with other work:
+
+| File, image sent | Buttons | Rectangles | Time, heads / chain |
+|---|---|---|---|
+| Trellis, 2,560 by 1,440 px | 233 / 203 | 240 / 234 | 1.30 / 0.63 s |
+| Trellis, 1,536 px square | 231 / 213 | 238 / 234 | 1.26 / 0.43 s |
+| NVFP4, 1,920 by 1,080 px | 231 / 220 | 240 / 234 | 0.77 / 0.51 s |
+| NVFP4, 1,024 px square | 228 / 213, under the floor of 230 | 240 / 236 | 0.77 / 0.28 s |
+| Uncensored trellis, 1,536 px square | 236 / 221 | 240 / 236 | 1.23 / 0.42 s |
+| Uncensored NVFP4, 1,920 by 1,080 px | 234 / 202 | 240 / 238 | 1.31 / 0.50 s |
+
+The standard files' floors pass by one button each, within what another set
+of scenes could move. The scenes are drawn, not
+screenshots.
 
 ## When the evidence does not settle the question
 
