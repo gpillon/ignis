@@ -214,6 +214,10 @@ them, twice the short states, which are quick, and a card another run shared
   only its time, the pick being the first request's; nothing refuses such a
   question as `locate_prefix_lost` refuses a heads reading, and the run did
   not record how many second requests claimed.
+  Counted 2026-12-24
+  ([GitHub #1025's finding](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md)):
+  under the same defaults, on the same set and with the same figures, 145 of
+  the 253 second requests claimed and 108 read their whole prompt.
 
 ## Follow-ups
 
