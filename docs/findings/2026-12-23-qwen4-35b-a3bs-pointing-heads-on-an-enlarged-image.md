@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's pointing heads on an enlarged image
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-23
 - Last verified: 2026-12-23
 - Scope: serving / `/v1/decide` `point` on Qwen4-35B-A3B read from its attention heads over a small image enlarged to its file's head size, its trellis and NVFP4 files on the RTX 5090, hq-e8-2b KV
@@ -11,7 +11,8 @@
   [Qwen4-35B-A3B's pointing heads by image size](2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md),
   [ADR 0117](../adr/0117-a-files-heads-answer-a-point-from-the-image-size-they-were-measured-to-pass-at.md)
 - Superseded by: none
-- Summary: RTX 5090, fresh sets of 240: enlarged to the head size, Qwen4-35B-A3B's heads hold #1018's floors and beat the chain from 1,536 px (trellis) and 1,024 px (NVFP4), at most 1.4-4x its time; 1,536 px held by 1-2 buttons, within seed noise.
+- Corrected by: [the route test](2026-12-24-qwen4-35b-a3bs-heads-answer-a-point-on-an-image-the-server-enlarges.md)
+- Summary: RTX 5090, sets of 240: enlarged to the head size, Qwen4-35B-A3B's heads hold the floors and beat the chain from 1,536 px (trellis); the NVFP4 file's pass at 1,024 px was a miss through the route (228, floor 230), which passes at 1,920x1080.
 
 ## Question
 
@@ -255,6 +256,10 @@ Observed, against the bars written before the run:
   own size, by 11 to 23 buttons and 0 to 5 rectangles. Both 1,536 px passes
   clear the buttons' floor by little, 2 scenes on the trellis file and 1 on
   the NVFP4 file, within what another seed could move (Limits).
+  (Corrected 2026-12-24, [the route test](2026-12-24-qwen4-35b-a3bs-heads-answer-a-point-on-an-image-the-server-enlarges.md): on fresh
+  scenes the server enlarged, the NVFP4 file at 1,024 px missed the buttons'
+  floor, 228 of 240 against 230, and held it at 1,920 by 1,080 px; the
+  trellis file held it at 1,536 px, 231.)
 - **On the trellis file at 1,024 px they miss**, on the buttons' floor by
   one scene (229 of 240 against 230), still over the chain (213) by 16. Not a
   clear miss.
@@ -295,6 +300,9 @@ Inferred, not measured:
   of the native image's. Nothing a caller sees changed: below the head size
   the chain answers a `point`, and `"method": "head"` there is refused
   (`image_outside_head_size`).
+  (Corrected 2026-12-24, [the route test](2026-12-24-qwen4-35b-a3bs-heads-answer-a-point-on-an-image-the-server-enlarges.md): the owner
+  decided to serve it, from 1,536 px square on the trellis file and from 1,920
+  by 1,080 px, not 1,024 px, on the NVFP4 file.)
 - **What serving would need**: the processor enlarging a `point`'s image
   below the head size to the head size for the heads' prefill alone (its
   `smart_resize` upscale to a lower pixel bound already uses this filter),
@@ -341,15 +349,11 @@ What a miss left that is worth another look:
 
 ## Follow-ups
 
-The first is done: [GitHub #1027](https://github.com/gpillon/ignis/issues/1027)
-serves it, measured through the route
-([the route test](2026-12-24-qwen4-35b-a3bs-heads-answer-a-point-on-an-image-the-server-enlarges.md)),
-from 1,536 px square on the trellis file; the NVFP4 file's 1,024 px missed
-there by two buttons, and it is served from 1,920 by 1,080 px. Both tracked on [GitHub #1023](https://github.com/gpillon/ignis/issues/1023),
-where the owner decides on serving:
-
-- The owner decides whether, and from which native size, a `point` below
-  the head size is enlarged for the heads; if so, a ticket serves it behind
-  the configuration field above, with its route test on fresh seeds.
-- The head set's extent refit (#1018's follow-up), which may close the near
+- Done: a `point` below the head size enlarged for the heads, served by
+  [GitHub #1027](https://github.com/gpillon/ignis/issues/1027) behind a
+  configuration field, from the sizes
+  [its route test](2026-12-24-qwen4-35b-a3bs-heads-answer-a-point-on-an-image-the-server-enlarges.md)
+  passed at.
+- Open, tracked on [GitHub #1023](https://github.com/gpillon/ignis/issues/1023):
+  the head set's extent refit (#1018's follow-up), which may close the near
   misses under thin buttons.

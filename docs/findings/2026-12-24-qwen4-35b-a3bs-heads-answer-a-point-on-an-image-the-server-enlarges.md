@@ -114,8 +114,9 @@ first size whole. It had printed one count, the 2,560 by 1,440 px buttons, 233
 of 240 for the heads and 203 for the chain, and gave no verdict. The leg was
 then run again whole, on the same registered sets: that set is therefore
 read twice, which the registration ruled out, and the second read is the one
-judged; its counts were the first's. The second run is of the commit after,
-63a778d71, whose one change to the served code is the NVFP4 files' floor.
+judged; its counts were the first's. The second run, and the uncensored
+files' legs after it, are of the commit after, 63a778d71, whose one change to
+the served code is the NVFP4 files' floor.
 
 ### The verdicts
 
@@ -139,6 +140,19 @@ by the content hash it loaded, on record in the leg's log.
 The NVFP4 file's 1,024 px misses the buttons' floor by two scenes, where the
 study's scenes of that size passed it by four. By the registered rule its
 floor moves up to the size that passed, 2,040 cells.
+
+### One size between, read without a floor
+
+The served heads test (`crates/server/tests/qwen4_decide_heads_gpu.rs`), run
+once more on the branch, asks 60 button scenes under each standard file's
+head size, which the server now enlarges. On the trellis file at 2,048 px
+square 60 of 60 points are inside; **on the NVFP4 file at 1,536 px square
+(2,304 cells), between its floor and its head size, 57 of 60**, where the
+buttons' floor pro rata is 58 (57.5). It was not registered here, its scenes
+were read before by the chain, and 60 scenes are not a floored run, so it
+gives no verdict. The [study](2026-12-23-qwen4-35b-a3bs-pointing-heads-on-an-enlarged-image.md)
+read that size on 240 scenes enlarged in the client: 231 buttons, one over
+the floor.
 
 ### Where the heads miss
 
@@ -171,16 +185,19 @@ Observed, against the bars written before the run:
 - **Each uncensored file passes at its standard file's floor** with its
   standard file's heads, by 6 and by 4 buttons, enlarged to its own head size,
   6,400 cells: served from 2,304 and from 2,040 cells.
-- **Both standard files' floors are held by one button** (231 of 240 against 230), within
-  what another seed could move.
+- **Both standard files' floors are held by one button** (231 of 240 against 230).
 - Images that are not square pass as square ones do, the enlarged grid
   (45 by 80 to 60 by 107 image cells, 34 by 60 to 48 by 86) being one no
   calibration measured fallback cells on.
 
 Inferred, not measured:
 
+- A pass by one button is within what another seed could move.
 - Between two sizes read, a size takes the smaller one's rule, as the head
-  size does (ADR 0117): the shapes and sizes between are not read.
+  size does (ADR 0117): the shapes and sizes between have no floored read by
+  this route. The NVFP4 file's 1,536 px square is one: it is served on the
+  registered rule, with the 57 of 60 above and no floored route run of its
+  own.
 - The 1,024 px verdict turned from a pass by four in the study to a miss by
   two here, on scenes of the same makers, so a set of 240 does not settle a
   size this close to the floor.
@@ -202,7 +219,7 @@ Inferred, not measured:
   share the enlarged one, in a request or across two.
 - **Room**: the prompt holds at least the head size's tokens, and an image the
   load's vision budget, context or the request's other images leave no room to
-  enlarge is read as sent, by the chain.
+  enlarge is read as sent, by the chain, unless the heads were asked by name.
 
 ## Limits and unknowns
 
@@ -211,6 +228,8 @@ Inferred, not measured:
   controls at fixed pixel sizes, and none is floored.
 - One set of 240 a kind and size: a verdict by one or two scenes is within
   what another seed could move.
+- The NVFP4 file from 2,304 to 4,095 cells: no floored read by this route,
+  and the one unfloored read, 57 of 60, is just under the floor's share.
 - Times in process, with no HTTP, the host's CPU shared with other work.
 - The uncensored files are read at their floor's one size, square on one and
   not on the other.
