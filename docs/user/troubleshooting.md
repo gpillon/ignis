@@ -1016,11 +1016,21 @@ question is not answered from it. The message says which request it was:
 - **the step `found` is read from**, on any model, over the candidates the
   labelled `choice` kept.
 
-Retry the question. The questions of one request do not take each other's
-slots, so this comes from other traffic: a server under heavy reuse load keeps
-more with `--reuse-retained-host`
-([a locate on Qwen4-35B-A3B](api/decide.md#a-locate-on-qwen4-35b-a3b)).
-`ignis_decide_follower_steps_total{prefix="lost"}` says how often it happens.
+Retry the question. The questions of one request are asked so as not to take
+each other's slots, so this comes from other traffic: a server under heavy
+reuse load keeps more with `--reuse-retained-host`
+([a locate on Qwen4-35B-A3B](api/decide.md#a-locate-on-qwen4-35b-a3b)). If
+every retry of a request of several questions is refused, the prompts of
+earlier interactive requests fill the slots, and an `agent` request, which a
+decision is by default, gives up its own first: ask with `@interactive` after
+the model's name, or fewer questions a request.
+
+`ignis_decide_follower_steps_total{step="found",prefix="lost"}` counts the
+second kind. The other `prefix="lost"` series are not all refusals:
+`step="reasoned"` counts reasoned questions, and `step="reading"` heads
+readings other than those records, that found their prompt gone and were
+**answered from the whole prompt**, which can answer differently
+([which reads are refused](api/decide.md#finding-a-line-or-an-item)).
 
 ### WARN `ignis.structured.vocabulary_unreadable`
 

@@ -32,6 +32,12 @@ impl FollowerSteps {
         self.0[..2].iter().all(|&[_, lost, unkept]| lost == 0 && unkept == 0)
     }
 
+    /// Whether no step found the prompt kept for it gone.
+    #[allow(dead_code)] // Not every test that mounts this file asks.
+    pub fn none_lost(&self) -> bool {
+        self.0.iter().all(|&[_, lost, _]| lost == 0)
+    }
+
     /// Each step that was asked, "claimed/lost/unkept".
     pub fn line(&self) -> String {
         let named = ["readings", "found steps", "reasoned reads"];

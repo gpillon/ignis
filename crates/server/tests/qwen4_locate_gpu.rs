@@ -397,6 +397,41 @@ async fn file(name: &str, path: PathBuf) {
     assert!(holds, "{name}: a floor missed on fresh questions (above)");
 }
 
+/// GitHub #1025: three small records, their evidence under one KV page, so
+/// that no slot keeps any of it: every reading reads its whole prompt, and
+/// the array is answered, the same when asked again, where it was refused
+/// `locate_prefix_lost` each time. Machine-local as the file's other tests
+/// are; the CPU suite's `qwen4_locate_http.rs` holds the rule over the mock.
+#[tokio::test]
+#[ignore = "GPU: Qwen4-35B-A3B's served NVFP4 file (machine-local)"]
+async fn a_records_array_under_one_page_is_answered_and_names_its_record() {
+    let path = ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME);
+    let Some(loaded) = load(&path) else {
+        return;
+    };
+    let (app, server) = (loaded.app.as_ref().unwrap(), loaded.server.as_ref().unwrap());
+    let body = json!({
+        "state": [{"id": 1, "name": "Ana"}, {"id": 2, "name": "Bo"}, {"id": 3, "name": "Cy"}],
+        "questions": {
+            "bo": {"type": "locate", "instructions": "Which employee is named Bo?"},
+            "three": {"type": "locate", "instructions": "Which employee has the id 3?"},
+            "absent": {"type": "locate", "instructions": "Which employee is named Dmitri?"},
+        },
+    })
+    .to_string();
+    for ask in ["first", "again"] {
+        let (status, response) = decide(app, body.clone()).await;
+        assert_eq!(status, 200, "{response}");
+        println!("{ask}: {}", response["answers"]);
+        assert_eq!((&response["answers"]["bo"]["segment"], &response["answers"]["three"]["segment"]), (&json!(1), &json!(2)), "{ask}: {response}");
+        assert_eq!(response["answers"]["absent"]["type"], "locate", "{ask}: {response}");
+    }
+    let followed = FollowerSteps::of(server);
+    println!("an array under one page: {}", followed.line());
+    assert!(followed.line().starts_with("readings 0 claimed, 0 lost, 6 unkept"), "{}", followed.line());
+    assert!(followed.none_lost(), "{}", followed.line());
+}
+
 #[tokio::test]
 #[ignore = "GPU: Qwen4-35B-A3B's served trellis file (machine-local)"]
 async fn the_trellis_files_locate_holds_its_studys_floors_on_fresh_questions() {

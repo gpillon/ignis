@@ -199,6 +199,29 @@ impl TemplateProvider for OpenerTemplate {
         Ok(rendered)
     }
 
+    fn apply_chat_template_with_text(
+        &self,
+        messages: &[ChatMessage],
+        options: &ThinkingOptions,
+        tools: &[JsonValue],
+    ) -> Result<RenderedPrompt, TemplateRejection> {
+        let mut rendered = ReasoningTemplate.apply_chat_template_with_text(messages, options, tools)?;
+        rendered.opener_tokens = Some((rendered.tokens.len() - tail(options).len()) as u32);
+        Ok(rendered)
+    }
+
+    fn prepare_multimodal(
+        &self,
+        messages: &[ChatMessage],
+        options: &ThinkingOptions,
+        tools: &[JsonValue],
+        media: Vec<ignis_artifact::vision::PreparedMedia>,
+    ) -> Result<(RenderedPrompt, ignis_core::vision::Multimodal), ContentRejection> {
+        let (mut rendered, multimodal) = ReasoningTemplate.prepare_multimodal(messages, options, tools, media)?;
+        rendered.opener_tokens = Some((rendered.tokens.len() - tail(options).len()) as u32);
+        Ok((rendered, multimodal))
+    }
+
     fn answer_alphabet(&self) -> AnswerAlphabet {
         ReasoningTemplate.answer_alphabet()
     }

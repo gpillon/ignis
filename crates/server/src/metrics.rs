@@ -588,7 +588,8 @@ impl FollowerStep {
 pub enum FollowerPrefix {
     /// It claimed it, and read only what follows.
     Claimed,
-    /// It was gone, or never found room: the step read its whole prompt.
+    /// It was gone, or never found room, in whole or in part: the step read
+    /// its whole prompt, or more of it than what follows.
     Lost,
     /// Nothing is ever kept for it: a load with no retained prefix, or a
     /// prompt under one KV page.
@@ -596,6 +597,17 @@ pub enum FollowerPrefix {
 }
 
 impl FollowerPrefix {
+    /// What a step that claimed `reused` tokens found of a prompt kept to
+    /// `kept`, 0 where none is ever kept for it: the one rule for a lost
+    /// prefix, whether the step is then refused or only counted.
+    pub fn of(kept: u32, reused: u32) -> Self {
+        match kept {
+            0 => Self::Unkept,
+            kept if reused < kept => Self::Lost,
+            _ => Self::Claimed,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Claimed => "claimed",

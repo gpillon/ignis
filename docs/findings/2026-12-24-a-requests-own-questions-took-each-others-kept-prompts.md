@@ -62,6 +62,11 @@ flagged; trellis folded logs 30/30 right, 67/67 short, 30/30 kept, 22/30
 removed and 14/15 authored flagged. The 27B named all twenty records. The logs
 are the worktree's `.scratch/1025/before-*.log`.
 
+On the CPU, over the mock (`qwen4_locate_http.rs`'s
+`twenty_questions_of_one_request_do_not_lose_each_others_prefixes`, run on the
+code before the change), twenty questions over eight slots claimed 0 of the 20
+prompts kept for them (`.scratch/1025-t2.log`).
+
 **After the change** (commit a3b84e794: a few questions' `choice`s, then the
 requests their `found` is read from, then the next questions'; a step that
 still finds its prompt gone refused), the same tests once each, asserting
@@ -81,6 +86,20 @@ The floors are in the test's order: right, short states right, `found` kept,
 then absent flagged (records) or removed and written absent flagged (logs).
 Every heads reading claimed again. The logs are `.scratch/1025/after-*.log`.
 
+**The two NVFP4 runs did not load the same context**: 917,504 tokens before,
+1,048,576 after (`before-nvfp4.log`, `after-nvfp4.log`). No option differs:
+the load fits its context to the KV pages the card has room for, 15,231 before
+and 17,118 after, by what else held the card's memory. The trellis file's two
+runs loaded 1,048,576 each, the 27B's 262,144.
+
+**The NVFP4 file's folded logs over its runs on this set**, removed and
+authored absent flagged: 24/30 and 13/15 in GitHub #1012's run 2 (its
+finding) and at contexts of 851,968 and 917,504
+(`.scratch/1022/leg3-final-nvfp4.log`, `.scratch/1022/review-leg2-nvfp4.log`,
+`.scratch/1025/before-nvfp4.log`); 24/30 and **12/15** at 917,504 on code
+without this change (`.scratch/1017-final/locate.log`); 23/30 and 12/15 after
+it.
+
 ## Finding
 
 Observed:
@@ -92,12 +111,14 @@ Observed:
   fourteen asked.
 - **With two questions a request none was lost.**
 - **After the change none was, on any route, and every floor holds.** The
-  NVFP4 file's records gain two right questions, both picks whose `found` had
-  been under the cut; the trellis file's figures do not move.
-- **The NVFP4 file's folded logs flag one absent question fewer in each
-  class**, and read 170 texts against 171, on a route that asks no later
-  request. Its four earlier runs on this set had agreed. Why it moved is not
-  established.
+  trellis file's figures do not move.
+- **The NVFP4 file's records name two more right segments, and its folded logs
+  flag one absent question fewer in each class.** Neither is credited to the
+  change or blamed on it: the two runs loaded different contexts, and each
+  difference is within what one run gives against another. The folded logs
+  ask no later request, their heads readings, which run before the changed
+  code, already differ (170 against 171), and one of the two classes had
+  moved by the same question on code without this change.
 
 Inferred, from the code and a CPU test over the mock:
 
@@ -108,6 +129,11 @@ Inferred, from the code and a CPU test over the mock:
   `choice`s' are gone when their second requests come, and each of those keeps
   its own prompt in turn, taking the next one's. On the mock, twenty
   questions over eight slots claimed none of the twenty.
+- **The fix holds at any lanes and slots**, on the mock: as many questions are
+  asked together as the slots hold what each keeps (its candidates and, where
+  it reasons, each step's reasoning prompt) beside what the running requests
+  take, one at a time at the least
+  (`the_questions_of_one_request_keep_their_own_prompts_at_any_lanes_and_slots`).
 - So the losses are the arrays' (20 questions a request), not the short
   states': the run counts the route whole and does not separate them.
 
@@ -118,20 +144,47 @@ Inferred, from the code and a CPU test over the mock:
   traffic takes that prompt the question answers `locate_prefix_lost`.
 - GitHub #1022's records figures were read with 108 whole prompts among them;
   the served figures are now the ones above.
-- A reasoned question's read that finds its reasoning's prompt gone is counted
-  and still answered: Qwen4-35B-A3B's was measured reading whole prompts (the
-  reasoned entailment test keeps no slot).
+- **Not done, of the ticket's "no silent whole-prompt read"**: a reasoned
+  question's read whose reasoning's prompt is gone, and a heads reading on the
+  27B or over a Qwen4-35B-A3B log whose baseline's prefix is gone, still read
+  their whole prompt and answer, and the answer does not say so. On purpose:
+  refusing a reasoned read discards a reasoning the caller paid for, those
+  readings held their floors over whole prompts or were never held to a
+  claim, and none was lost in the runs above. The metric counts them and the
+  guide says which they are.
+- **A records array whose evidence is under one 64-token page** (Qwen4-35B-A3B,
+  its four files, two or three small records) has nothing a slot can keep. It
+  was refused `locate_prefix_lost` on every retry, before this change too; it
+  is now answered and counted `unkept`. Its reading reads its whole prompt
+  every time, as its baseline does, and with sixteen records or fewer all of
+  them go to the labelled `choice`, so the reading decides nothing.
 
 ## Limits and unknowns
 
 - One request at a time: what other traffic takes is not measured.
+- **Slots filled by earlier interactive requests still make a request's own
+  questions take each other's prompts.** A decision is of the `agent` class,
+  whose retained prompts are given up before any interactive one's however
+  old. On the mock, sixteen slots each left holding an interactive request's
+  prompt, twenty folded logs on the 27B's route lost 8 of their 40 `found`
+  steps, and 16 of 40 asked again; asked as `@interactive` they lost none
+  (`.scratch/1025/fix-t3.log`, its probe
+  `.scratch/1025/fix-probe-interactive-leftovers.rs`).
+- **The before and after runs are one each, the NVFP4 file's on different
+  contexts**: they show the claims and that the floors hold, not what claiming
+  is worth on any figure.
+- **The uncensored NVFP4 file was neither counted nor read again** after the
+  change, though its records are read by the same route: its figures (90/96,
+  130/133, 22/24, GitHub #1022) are from before it, an unknown share of its
+  second requests on whole prompts.
+- No study's set holds a records array under one page: the smallest it read is
+  about 2,500 characters.
 - How often a lost prompt moves `found` is not measured alone: only whole
   routes were held to their floors, once before and once after.
 - A vote's count has its baseline alone, not the votes that follow the first.
 
 ## Follow-ups
 
+- Keeping an `agent` request's questions from taking each other's prompts
+  where interactive ones fill the slots (above).
 - Whether a reasoned read whose prompt is gone should be refused too.
-- A records array whose evidence is under one 64-token page has nothing a
-  slot can keep, so by the code its reading answers `locate_prefix_lost` on
-  every retry (inferred, not run on the card).

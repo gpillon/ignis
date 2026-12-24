@@ -671,13 +671,29 @@ several sentences a two-part answer needs.
   labelled `choice` kept. From 0.12.2, on every model, one that finds them
   gone, their retained slot given up to other requests meanwhile or none free
   to keep them, answers its question with the error `locate_prefix_lost`:
-  read whole, the same prompt can give another `found`. Retry it
+  read whole, the same prompt can give another `found`. 0.12.1 reads the
+  whole prompt there and answers, saying nothing. Retry it
   ([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
-  The questions of one request do not do this to each other, however many
-  they are: each one's steps finish before the next ones' take the slots. On
-  a load that keeps no retained prefix (`--reuse-prompt off`, or no slot)
-  every step reads its whole prompt, and none is refused for it.
-  `ignis_decide_follower_steps_total` counts them
+  From 0.12.2 the questions of one request do not do this to each other,
+  however many they are: only as many are asked together as the load's slots
+  hold the prompts of, and each one's steps finish before the next ones' take
+  the slots. They still can where the prompts of earlier interactive requests
+  fill the slots, since a decision is of the `agent` class, whose prompts are
+  given up first: name the model with `@interactive` there. On a load that keeps no retained prefix (`--reuse-prompt off`,
+  or no slot) every one of these steps reads its whole prompt, and none is
+  refused for it.
+- **Which reads are refused, and which are answered from a whole prompt.**
+  Refused where the prompt kept for them is gone: the requests `found` is
+  read from, on every model, and the heads' reading of records on
+  Qwen4-35B-A3B. **Answered all the same, from the whole prompt**: the heads'
+  other readings, any on the 27B, the vote's among them, and a log's on
+  Qwen4-35B-A3B; and the read of any question that reasoned first, whose
+  reasoning you have paid for. Read whole, such an answer can differ from the
+  one the same question gets when its prompt is still kept, and nothing in it
+  says so. From 0.12.2 the metric `ignis_decide_follower_steps_total` counts
+  both: `prefix="lost"` with `step="found"` is a refusal, with
+  `step="reasoned"` an answer read whole, and with `step="reading"` a refusal
+  for records on Qwen4-35B-A3B and an answer read whole elsewhere
   ([metrics](../reference/metrics.md)).
 - **Every prefill is billed**: `usage.input_tokens` counts windows, their
   content-free baselines, a fold's levels and every `choice`; `output_tokens`
@@ -715,7 +731,8 @@ same check passed on it: the trellis one's records 94 of 96, the NVFP4 one's
 folded logs 154 of 156, 109 of 156 and 39 of 52, and its records, picked by
 the plain `choice` with `found` read apart, on the NVFP4 file's own fresh
 questions below, 90 of 96, 130 of 133 short arrays and 22 of 24 absent ones
-flagged. Prose missed on every file:
+flagged (read before a question's second request was held to the records its
+first one kept, and not read again since). Prose missed on every file:
 the right paragraph was picked, but the pointers named the second half of a
 two-part answer too rarely (paragraph F1 0.64 and 0.66 against 0.75). Asked
 again through this endpoint on fresh questions, logs held every floor on both
@@ -778,6 +795,10 @@ read its whole prompt, and answers with an error, `locate_prefix_lost`,
 rather than from that reading, as a yes/no on the pick or an undetermined
 option asked apart does that finds the `choice`'s candidates gone: retry it
 ([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
+An array of two or three small records, its evidence under 64 tokens, is too
+short for a slot to keep: it is read whole each time, the same way, and
+answered. Every one of its records goes to the labelled `choice`, so what the
+heads read cannot leave one out.
 
 Refused before any prefill, `422`, on this model:
 

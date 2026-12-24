@@ -542,8 +542,8 @@ async fn read_windows(
                 questions[*who].tokens = questions[*who].tokens.saturating_add(ready.prompt_tokens);
                 // GitHub #1012: a route measured only on its baseline's
                 // prefix is read on it, or not at all.
-                let must = !questions[*who].route.whole_prompt;
-                items.push((1 + i, ready, Collect::RowsOnPrefix { must }));
+                let must_claim = !questions[*who].route.whole_prompt;
+                items.push((1 + i, ready, Collect::RowsOnPrefix { must_claim }));
             }
         }
         for (slot, reply) in led(server, items, class).await {
@@ -1000,7 +1000,10 @@ pub(super) async fn answer_all(
     // variant and its yes/no, or its `choice` under `hidden`, which claim it
     // before the next questions' `choice`s take the retained slots.
     let asked: Vec<usize> = (0..count).filter(|&index| lasts[index].is_some()).collect();
-    for group in asked.chunks(group_width(server)) {
+    let steps = asked.iter().map(|&index| lasts[index].as_ref().expect("asked").steps.len() + usize::from(questions[index].route.found == FoundRule::Picked));
+    let reasoned = asked.iter().any(|&index| questions[index].reasoning.is_some());
+    let together = group_width(server, steps.max().unwrap_or(1), reasoned);
+    for group in asked.chunks(together) {
         let mut leaders = Vec::new();
         let mut followers = Vec::new();
         for &index in group {
@@ -1077,16 +1080,30 @@ pub(super) async fn answer_all(
 /// and the yes/no.
 const STEPS: usize = 3;
 
+/// How many questions' last requests are asked together on `server`, the
+/// longest of them `steps` requests ([`questions_together`]).
+fn group_width(server: &crate::Server, steps: usize, reasoned: bool) -> usize {
+    questions_together(super::fan_out_width(server), server.active().text_engine().retained_prefix_slots() as usize, steps, reasoned)
+}
+
 /// How many questions' last requests are asked together (GitHub #1025): a
-/// wave ([`super::fan_out_width`]), and no more than the load's retained
-/// slots hold. A step keeps its evidence in one slot and, while it runs, its
-/// prompt's last page in another, so two are counted for each.
-fn group_width(server: &crate::Server) -> usize {
-    let wave = super::fan_out_width(server);
-    match server.active().text_engine().retained_prefix_slots() as usize {
-        0 => wave,
-        slots => wave.min((slots / 2).max(1)),
+/// wave of `lanes`, and no more than `slots` retained slots hold at once, so
+/// that none gives up what another still comes to claim.
+///
+/// A question keeps its candidates' text for the `steps - 1` requests after
+/// its plain `choice` and, `reasoned`, each step's reasoning prompt for that
+/// step's read; and every request that runs, a wave of them at most, takes
+/// one slot more, for its prompt's last page or its checkpoint. What earlier
+/// questions kept is older, and goes first. One question alone is always
+/// safe, on one slot too: each of its requests holds the text it reads while
+/// it runs, and gives up nothing it cannot take a slot from.
+fn questions_together(lanes: usize, slots: usize, steps: usize, reasoned: bool) -> usize {
+    if slots == 0 {
+        return lanes.max(1);
     }
+    let kept = 1 + if reasoned { steps } else { 0 };
+    let later = steps.saturating_sub(1).max(1);
+    (1..=lanes).rev().find(|&questions| questions * kept + (questions * later).min(lanes) <= slots).unwrap_or(1)
 }
 
 /// What question `index`'s last request reasoned (GitHub #1003), taken out of
@@ -1452,6 +1469,30 @@ mod tests {
         assert!(answer.get("found").is_none(), "{answer}");
         assert_eq!(answer["segment"], 0, "a tie keeps the earlier candidate");
         assert_eq!(answer["pointers"].as_array().unwrap().len(), 1, "0.02 each: the pick alone");
+    }
+
+    /// GitHub #1025: the questions asked together are a wave where the slots
+    /// hold what a wave keeps, as at every model's defaults unreasoned, and
+    /// fewer where they do not, by how many requests a question asks after
+    /// its `choice` and whether each keeps a reasoning's prompt; one at a
+    /// time at the least, one slot and one lane included.
+    #[test]
+    fn as_many_questions_are_asked_together_as_the_slots_hold_the_prompts_of() {
+        for (lanes, slots, steps, reasoned, together) in [
+            (8, 16, 2, false, 8),
+            (8, 16, 3, false, 8),
+            (3, 8, 2, false, 3),
+            (3, 8, 1, false, 3),
+            (8, 12, 2, false, 6),
+            (8, 12, 3, false, 4),
+            (8, 1, 3, false, 1),
+            (1, 1, 3, true, 1),
+            (8, 16, 2, true, 4),
+            (8, 16, 3, true, 2),
+            (8, 0, 3, false, 8),
+        ] {
+            assert_eq!(questions_together(lanes, slots, steps, reasoned), together, "{lanes} lanes, {slots} slots, {steps} steps, reasoned {reasoned}");
+        }
     }
 
     /// A step that failed is the question's failure, never an answer.
