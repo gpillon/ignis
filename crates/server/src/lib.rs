@@ -563,12 +563,7 @@ impl Server {
         point: Option<u32>,
         boxed: Option<u32>,
     ) -> Result<Self, ignis_core::pointing::HeadCellsUnmeasured> {
-        let mut refused = None;
-        self.update_active(|model| match model.clone().with_head_cells(point, boxed) {
-            Ok(moved) => *model = moved,
-            Err(refusal) => refused = Some(refusal),
-        });
-        refused.map_or(Ok(self), Err)
+        self.with_active(|model| model.with_head_cells(point, boxed))
     }
 
     /// Enlarge a `point`'s image for the heads from this many image cells
@@ -578,9 +573,15 @@ impl Server {
         self,
         cells: Option<u32>,
     ) -> Result<Self, ignis_core::pointing::EnlargeCellsUnmeasured> {
+        self.with_active(|model| model.with_point_enlarge_cells(cells))
+    }
+
+    /// Serve the active model as `change` returns it, or its refusal, the
+    /// model then as it was.
+    fn with_active<E>(self, change: impl FnOnce(ActiveModel) -> Result<ActiveModel, E>) -> Result<Self, E> {
         let mut refused = None;
-        self.update_active(|model| match model.clone().with_point_enlarge_cells(cells) {
-            Ok(moved) => *model = moved,
+        self.update_active(|model| match change(model.clone()) {
+            Ok(changed) => *model = changed,
             Err(refusal) => refused = Some(refusal),
         });
         refused.map_or(Ok(self), Err)

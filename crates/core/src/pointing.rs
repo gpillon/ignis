@@ -535,7 +535,7 @@ impl Calibration {
         if cells < enlarged.from_cells {
             return Err(EnlargeCellsUnmeasured { cells, smallest_cells: enlarged.from_cells });
         }
-        let enlarged = Some(Enlarged { from_cells: cells, ..enlarged });
+        let enlarged = Some(CalibratedEnlargement { from_cells: cells, ..enlarged });
         Ok(Self { point_served: Some(Served { enlarged, ..served }), ..self })
     }
 }
@@ -587,7 +587,7 @@ pub struct Served {
     pub largest_cells: Option<u32>,
     /// The smaller images the reading answers on once the server has
     /// enlarged them (GitHub #1027), or `None` where it enlarges none.
-    pub enlarged: Option<Enlarged>,
+    pub enlarged: Option<CalibratedEnlargement>,
 }
 
 /// The images under a reading's size it answers on enlarged (GitHub #1027),
@@ -596,7 +596,7 @@ pub struct Served {
 /// and recorded beside the sizes (`enlarged_point` in
 /// `tools/pointing-scenes/pointing-heads-qwen4-*.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Enlarged {
+pub struct CalibratedEnlargement {
     /// The fewest image cells enlarged: the smallest size measured to pass.
     pub from_cells: u32,
     /// The size an image is enlarged to: the file's calibrated head size,
@@ -651,7 +651,7 @@ impl Served {
     /// head size the load serves is past the size an image is enlarged to,
     /// which the heads then do not answer.
     pub fn enlargement(&self, named: bool) -> Option<Enlargement> {
-        let Enlarged { from_cells, to_cells } = self.enlarged?;
+        let CalibratedEnlargement { from_cells, to_cells } = self.enlarged?;
         let below_cells = match named {
             true => self.named_cells,
             false => self.default_cells?,
@@ -755,7 +755,7 @@ const QWEN4_LARGEST_CELLS: u32 = 16_384;
 /// the attention did not read carrying no mass.
 const fn qwen4(head: PointingHead, set: &'static HeadSet, cells: u32, enlarged_from: Option<u32>) -> Calibration {
     let enlarged = match enlarged_from {
-        Some(from_cells) => Some(Enlarged { from_cells, to_cells: cells }),
+        Some(from_cells) => Some(CalibratedEnlargement { from_cells, to_cells: cells }),
         None => None,
     };
     Calibration {

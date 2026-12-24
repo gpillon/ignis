@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use ignis_core::ArtifactHash;
 use ignis_core::pointing::{
-    Calibration, EnlargeCellsUnmeasured, Enlarged, Enlargement, HeadCellsUnmeasured, PointingHead, Served, UnreadKeys, calibration, read_anchored,
+    Calibration, EnlargeCellsUnmeasured, CalibratedEnlargement, Enlargement, HeadCellsUnmeasured, PointingHead, Served, UnreadKeys, calibration, read_anchored,
     read_anchored_with, read_head_map, read_head_map_with,
 };
 use serde_json::Value;
@@ -36,7 +36,7 @@ fn head_of(pair: &Value) -> PointingHead {
 
 /// The sizes a record serves a reading from, `enlarged` the images under
 /// them it answers on enlarged (GitHub #1027).
-fn served_of(value: &Value, enlarged: Option<Enlarged>) -> Option<Served> {
+fn served_of(value: &Value, enlarged: Option<CalibratedEnlargement>) -> Option<Served> {
     if value.is_null() {
         return None;
     }
@@ -49,9 +49,9 @@ fn served_of(value: &Value, enlarged: Option<Enlarged>) -> Option<Served> {
     })
 }
 
-fn enlarged_of(value: &Value) -> Option<Enlarged> {
+fn enlarged_of(value: &Value) -> Option<CalibratedEnlargement> {
     let cells = |key: &str| value[key].as_u64().unwrap_or_else(|| panic!("{key} in {value}")) as u32;
-    (!value.is_null()).then(|| Enlarged { from_cells: cells("from_cells"), to_cells: cells("to_cells") })
+    (!value.is_null()).then(|| CalibratedEnlargement { from_cells: cells("from_cells"), to_cells: cells("to_cells") })
 }
 
 fn calibrated(name: &str) -> (Value, Calibration) {
@@ -99,7 +99,7 @@ fn the_served_sizes_are_the_studys() {
         default_cells: Some(cells),
         named_cells: cells,
         largest_cells: Some(16_384),
-        enlarged: Some(Enlarged { from_cells: enlarged_from, to_cells: cells }),
+        enlarged: Some(CalibratedEnlargement { from_cells: enlarged_from, to_cells: cells }),
     };
     assert_eq!(point("c6e64547"), from(6_400, 2_304), "trellis");
     assert_eq!(point("a090c014"), from(4_096, 2_040), "NVFP4");

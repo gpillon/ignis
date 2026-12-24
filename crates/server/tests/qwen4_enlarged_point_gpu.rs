@@ -92,14 +92,14 @@ struct Rung {
 
 /// One standard file, its head size in pixels and its native sizes, largest
 /// first.
-struct File {
+struct Ladder {
     file: point_scenes::File,
     head_side: u32,
     rungs: [Option<Rung>; 3],
 }
 
-const FILES: [File; 2] = [
-    File {
+const FILES: [Ladder; 2] = [
+    Ladder {
         file: TRELLIS,
         head_side: 2_560,
         rungs: [
@@ -108,7 +108,7 @@ const FILES: [File; 2] = [
             Some(Rung { buttons: set("T1024B", 1024, 202_612_232_305, Kind::Buttons), rectangles: set("T1024R", 1024, 202_612_232_306, Kind::Rectangles) }),
         ],
     },
-    File {
+    Ladder {
         file: NVFP4,
         head_side: 2_048,
         rungs: [
@@ -125,8 +125,8 @@ fn out_dir() -> Option<PathBuf> {
     std::env::var_os("IGNIS_ENLARGE_OUT").filter(|dir| !dir.is_empty()).map(PathBuf::from)
 }
 
-fn summary_path(out: &Path, file: &File, side: u32) -> PathBuf {
-    out.join(format!("1023-{}-{side}.json", file.file.name))
+fn summary_path(out: &Path, ladder: &Ladder, side: u32) -> PathBuf {
+    out.join(format!("1023-{}-{side}.json", ladder.file.name))
 }
 
 /// One `point` over `png`, the whole `state`, with `fields` beside its
@@ -147,14 +147,14 @@ struct Times {
 }
 
 /// One set read both ways: its tally, its times.
-async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out: &Path) -> (Tally, Times) {
+async fn read(app: &axum::Router, ladder: &Ladder, set: &Set, scenes: &[Scene], out: &Path) -> (Tally, Times) {
     let started = Instant::now();
     let mut tally = Tally { scenes: scenes.len(), kind: set.kind, heads: 0, chain: 0 };
     let mut times = Times::default();
     let mut rows = Vec::with_capacity(scenes.len());
     for scene in scenes {
         let native = set.png(scene);
-        let (enlarged, enlarging) = enlarge(&native, file.head_side);
+        let (enlarged, enlarging) = enlarge(&native, ladder.head_side);
         let (h_status, h, h_time) = point(app, &enlarged, &scene.instruction, HEADS).await;
         let (c_status, c, c_time) = point(app, &native, &scene.instruction, CHAIN).await;
         let (h, c) = (&h["answers"]["q"], &c["answers"]["q"]);
@@ -162,11 +162,11 @@ async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out:
             (h_status, h["method"].as_str(), c_status, c["method"].as_str()),
             (200, Some("head"), 200, Some("chain")),
             "{} {} {}: heads {h}, chain {c}",
-            file.file.name,
+            ladder.file.name,
             set.name,
             scene.id
         );
-        let mapped = pixels(h).map(|p| native_point(p, file.head_side, set.width));
+        let mapped = pixels(h).map(|p| native_point(p, ladder.head_side, set.width));
         let (h_in, c_in) = (inside(mapped, scene.blue_box), inside(pixels(c), scene.blue_box));
         tally.heads += usize::from(h_in);
         tally.chain += usize::from(c_in);
@@ -182,11 +182,11 @@ async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out:
     }
     println!(
         "{} {} ({} scenes, {} px enlarged to {} px, {:.0} s): enlarged heads {} inside (floor {}), chain {} on the native image; median ms: heads {:.0}, chain {:.0}, enlargement {:.0}",
-        file.file.name,
+        ladder.file.name,
         set.name,
         scenes.len(),
         set.width,
-        file.head_side,
+        ladder.head_side,
         started.elapsed().as_secs_f64(),
         tally.heads,
         tally.floor(),
@@ -200,46 +200,46 @@ async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out:
     (tally, times)
 }
 
-/// `file`'s rung `index` read once: refused before the larger size's
+/// `ladder`'s rung `index` read once: refused before the larger size's
 /// summary, and after a clear miss there.
-async fn read_rung(file: &File, index: usize) {
+async fn read_rung(ladder: &Ladder, index: usize) {
     let Some(out) = out_dir() else {
         gpu_profile::skip_or_fail("IGNIS_ENLARGE_OUT unset: no directory for the answers and the summary");
         return;
     };
-    let rung = file.rungs[index].as_ref().expect("a registered rung");
+    let rung = ladder.rungs[index].as_ref().expect("a registered rung");
     let side = rung.buttons.width;
-    if let Some(larger) = index.checked_sub(1).and_then(|i| file.rungs[i].as_ref()) {
-        let path = summary_path(&out, file, larger.buttons.width);
+    if let Some(larger) = index.checked_sub(1).and_then(|i| ladder.rungs[i].as_ref()) {
+        let path = summary_path(&out, ladder, larger.buttons.width);
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{}: {e}: the sizes are read largest first", path.display()));
         let summary: JsonValue = serde_json::from_str(&text).expect("a summary");
         if summary["clear_miss"].as_bool().expect("the summary says whether it was a clear miss") {
-            println!("{} {side} px: not read, the ladder ended at {} px on a clear miss", file.file.name, larger.buttons.width);
+            println!("{} {side} px: not read, the ladder ended at {} px on a clear miss", ladder.file.name, larger.buttons.width);
             return;
         }
     }
-    let summary = summary_path(&out, file, side);
+    let summary = summary_path(&out, ladder, side);
     assert!(!summary.exists(), "{}: this size was read already, and a set is read once", summary.display());
     let Some(buttons) = rung.buttons.scenes() else { return };
     let Some(rectangles) = rung.rectangles.scenes() else { return };
-    let Some((loaded, _)) = file.file.load() else { return };
+    let Some((loaded, _)) = ladder.file.load() else { return };
     let app = loaded.app();
     // One question each way on a flat image, untimed and unjudged, so the
     // first scene's times hold no first-use costs.
-    let (status, ..) = point(app, &media::shade(file.head_side, file.head_side, 200), "Where is the blue button?", HEADS).await;
-    assert_eq!(status, 200, "{}: the warm-up heads question", file.file.name);
+    let (status, ..) = point(app, &media::shade(ladder.head_side, ladder.head_side, 200), "Where is the blue button?", HEADS).await;
+    assert_eq!(status, 200, "{}: the warm-up heads question", ladder.file.name);
     let (status, ..) = point(app, &media::shade(side, side, 200), "Where is the blue button?", CHAIN).await;
-    assert_eq!(status, 200, "{}: the warm-up chain question", file.file.name);
-    let (b, b_times) = read(app, file, &rung.buttons, &buttons, &out).await;
-    let (r, r_times) = read(app, file, &rung.rectangles, &rectangles, &out).await;
+    assert_eq!(status, 200, "{}: the warm-up chain question", ladder.file.name);
+    let (b, b_times) = read(app, ladder, &rung.buttons, &buttons, &out).await;
+    let (r, r_times) = read(app, ladder, &rung.rectangles, &rectangles, &out).await;
     let v = verdict(&b, &r);
     let every = |pick: fn(&Times) -> &Vec<Duration>| [pick(&b_times).as_slice(), pick(&r_times).as_slice()].concat();
     let (heads_ms, chain_ms, enlarge_ms) =
         (median_ms(&every(|t| &t.heads)), median_ms(&every(|t| &t.chain)), median_ms(&every(|t| &t.enlarge)));
     let set_json = |t: &Tally| json!({"scenes": t.scenes, "heads": t.heads, "chain": t.chain, "floor": t.floor()});
     let summary_json = json!({
-        "file": file.file.name, "native_side": side, "enlarged_side": file.head_side,
+        "file": ladder.file.name, "native_side": side, "enlarged_side": ladder.head_side,
         "buttons": set_json(&b), "rectangles": set_json(&r),
         "verdict": v.word(), "floors": v.floors, "beats_chain": v.beats, "clear_miss": v.clear_miss,
         "median_ms": {"heads_request": heads_ms, "chain_request": chain_ms, "enlargement": enlarge_ms},
@@ -247,8 +247,8 @@ async fn read_rung(file: &File, index: usize) {
     std::fs::write(&summary, serde_json::to_vec_pretty(&summary_json).expect("a summary serializes")).expect("the summary is written");
     println!(
         "{} {side} px -> {} px: {}: buttons {} / {} (floor {}), rectangles {} / {} (floor {}); median ms over {} questions: enlarged heads {heads_ms:.0} (+ enlargement {enlarge_ms:.0}), chain {chain_ms:.0}{}",
-        file.file.name,
-        file.head_side,
+        ladder.file.name,
+        ladder.head_side,
         v.word(),
         b.heads,
         b.chain,
@@ -261,8 +261,8 @@ async fn read_rung(file: &File, index: usize) {
     );
 }
 
-fn run(file: &File, index: usize) {
-    tokio::runtime::Runtime::new().expect("a runtime").block_on(read_rung(file, index));
+fn run(ladder: &Ladder, index: usize) {
+    tokio::runtime::Runtime::new().expect("a runtime").block_on(read_rung(ladder, index));
 }
 
 #[test]
