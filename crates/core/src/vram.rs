@@ -147,20 +147,22 @@ pub const PREFILL_GRAPH_SLOTS_MAX: u32 = 2;
 /// `vram.prefill_graph_exec_bytes`' default, the device memory one exec of a
 /// chunk's graph is planned to take on the plan's line: on the RTX 5090
 /// Qwen4-35B-A3B's took 4 to 12 MiB each at chunks of 2,048 to 12,288 tokens
-/// and 12 to 16 at 16,384 (GitHub #1024, by the process's own usage): the
-/// line of two holds two up to 8,192 tokens, and one from 12,288, by
-/// [`DEFAULT_PREFILL_GRAPH_NODE_BYTES`].
+/// and 12 to 16 at 16,384 (GitHub #1024, by the process's own usage). Which
+/// two the line holds at once goes by their nodes
+/// ([`DEFAULT_PREFILL_GRAPH_NODE_BYTES`]).
 pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = 12 << 20;
 /// `vram.prefill_graph_node_bytes`' default, what one node of such an exec is
 /// planned to take of the line (GitHub #1024), the execs kept at once all
 /// their nodes times it and [`DEFAULT_PREFILL_GRAPH_MARGIN_BYTES`], in whole
-/// pages: every reading of the RTX 5090, one exec of 1,217 to 6,091 nodes or
-/// two at once, is planned at no less than the process took for it.
+/// pages: every reading of the RTX 5090, one exec of 1,217 to 5,367 nodes or
+/// two of 2,464 to 10,520 in all, is planned at no less than the process took
+/// for it. With the margin the line of two holds 6,553 nodes.
 pub const DEFAULT_PREFILL_GRAPH_NODE_BYTES: u64 = 2_400;
 /// `vram.prefill_graph_margin_bytes`' default, what the execs kept at once
 /// are planned to take past their nodes, together (GitHub #1024): two of
 /// 1,217 and 1,247 nodes took 16 MiB, which asks for 8.4 MiB at least at the
-/// rate above, and two at 8,192 tokens fit the line up to 9.2.
+/// rate above, and the two of a 65,536-token prompt at 8,192-token chunks fit the line up
+/// to 9.2.
 pub const DEFAULT_PREFILL_GRAPH_MARGIN_BYTES: u64 = 9 << 20;
 /// The driver's pages the line is counted in, and the leaf counts an exec in
 /// (`kGraphPageBytes`, `kernel/src/flash_next/graph_budget.h`).
@@ -1269,6 +1271,14 @@ mod tests {
         let budget = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let page = format!("inline constexpr uint64_t kGraphPageBytes = {}ull << 20;", PREFILL_GRAPHS_PAGE_BYTES / MIB);
         assert!(budget.lines().any(|line| line == page), "graph_budget.h declares `{page}`");
+        // And the budget its card-free test holds the readings to is the defaults'.
+        let path = path.with_file_name("../../tests/test_flash_next_graph_budget.cpp");
+        let test = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let (line, node, margin) =
+            (prefill_graph_bytes() / MIB, DEFAULT_PREFILL_GRAPH_NODE_BYTES, DEFAULT_PREFILL_GRAPH_MARGIN_BYTES / MIB);
+        assert_eq!(margin * MIB, DEFAULT_PREFILL_GRAPH_MARGIN_BYTES, "whole MiB, as the test writes them");
+        let defaults = format!("constexpr GraphBudget budget{{{line} * kMiB, {node}, {margin} * kMiB}};");
+        assert!(test.lines().any(|line| line.trim() == defaults), "test_flash_next_graph_budget.cpp declares `{defaults}`");
         assert_eq!(prefill_graph_bytes(), 24 * MIB);
     }
 

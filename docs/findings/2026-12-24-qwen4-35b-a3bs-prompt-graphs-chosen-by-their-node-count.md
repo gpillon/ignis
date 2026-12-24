@@ -11,7 +11,7 @@
   https://github.com/gpillon/ignis/issues/979,
   [the chunk as one captured graph](2026-12-07-qwen4-35b-a3bs-prompt-chunk-as-one-captured-graph.md)
 - Superseded by: none
-- Summary: RTX 5090, 8,192-token prompts: a budget summing the card's free memory, which other programs move, ran one more chunk eagerly on most starts; planned by the execs' node counts, all 23 starts run the fast pattern, within the plan.
+- Summary: RTX 5090, 8,192-token prompts: a budget on the card's free memory, which others move, ran one more chunk eagerly at most starts; by node count all 30 starts ran the fast pattern, 7 past a first plan, the 5 of the last within it.
 
 ## Question
 
@@ -29,7 +29,8 @@ The raw logs of every start below are in the build worktree's
 `.scratch/1024/` (`diag*/` before the change, on a build that printed each
 reading, `judged-trellis/`, `judged-nvfp4/`; `server.err` and `server.log` a
 start, `rows.json` a leg; `fix2/` and `fix2-*/`, everything read for the last
-rule: steps, copies, tests and starts). A leg is `leg.py <server> <artifact> <out> <starts>
+rule: steps, copies, tests and starts; `fix3/nodes.py`, the node counts from the
+code). A leg is `leg.py <server> <artifact> <out> <starts>
 5`, which starts the server on the `rtx5090` profile (262,144 tokens of
 context, `hq-e8-2b`, chunks of 2,048 tokens alone and not, 8 lanes, MTP at 7
 drafts), sends the prompts and reads the counters and the process's memory.
@@ -103,6 +104,12 @@ each, some under a wider line so as to read a pair the line does not hold.
 | NVFP4, 4,096 then 8,192 | 2,041 + 3,171 | 6 | 14 | 14 | 22 | yes |
 | NVFP4, 4,096 then 12,288 | 2,041 + 4,271 | 6 | 18 | 14 | 24 | yes |
 | NVFP4, 12,288 then 16,384 | 4,271 + 5,611 | - | 28 | 20 | 32 | no |
+| trellis, 16,384 then 2,048, at 100,352 tokens | 5,855 + 1,375 | - | 20 | 24 | 28 | no |
+| NVFP4, 16,384 then 2,048, at 100,352 tokens | 6,091 + 1,611 | - | 22 | 24 | 28 | no |
+
+The last two rows are the prompt of every width below, their figure all the
+process had grown by at that pair, the last one made; its narrower execs had
+taken most of it before. The largest exec read alone is 5,367 nodes.
 
 No row is planned at less than it took. The margin over the readings: nothing for
 the pair at 2,048 tokens on the trellis file (16 and 16), which is 8 MiB inside
@@ -132,8 +139,7 @@ in RAM, 1.2 GB of it at the 24 and all 11.5 GB at the seven, by the host memory
 free at the start. The five starts of the last rule below fell both ways, and kept to it:
 10 MiB with the 1.2 GB, 16 and 14 with the whole table.
 
-What an instantiation takes is what the driver's memory for execs lacks, so it
-depends on what that had left. Sixteen more execs instantiated from one capture,
+Sixteen more execs instantiated from one capture,
 all alive, tell an exec's own size (single steps still differ by up to 6 MiB):
 
 | Nodes | An exec's own size, mean of the steps |
@@ -143,26 +149,71 @@ all alive, tell an exec's own size (single steps still differ by up to 6 MiB):
 | 4,035, 4,271 | 10.4, 12 |
 | 5,375, 5,611 | 14.5, 14.5 |
 
-So two of about 1,230 nodes are some 10.4 MiB, and took 10 at most starts, their
-share of the driver's blocks already there, and 16 at others, 5.6 more. That
+So two of about 1,230 nodes are some 10.4 MiB, and took 10 at most starts
+and 16 at others, 5.6 more. That
 excess is the first exec's, not each one's, hence one margin for all: a margin an
 exec would have to be as large for both and would put the 8,192-token pairs
 past the line.
 
 What bounds the two values: the 16 MiB asks for a margin of 8.4 MiB at least at
-2,400 bytes a node, and the widest pair at 8,192 tokens (6,434 nodes on the NVFP4
+2,400 bytes a node, and the widest pair of a 65,536-token prompt at 8,192 (6,434 nodes on the NVFP4
 file) fits the line up to 9.2.
-
-What it costs: the line holds two execs of 6,553 nodes in all. Two of 12,288
-tokens (8,004 nodes) no longer fit, nor one of 16,384 beside one of 8,192 or
-wider, so there a chunk runs eagerly at each change of shape. The eager launches
-take the card about 13 ms of a 16,384-token chunk's 800 (GitHub #951's probe, `prefill_graph.cu`).
 
 A prompt of every width (2,048, 4,096, 8,192, three of 12,288, three of 16,384,
 2,048 tokens), twice over: the process grew by 20 MiB on the trellis file and 22
 on the NVFP4 file, and by nothing the second time, so a destroyed exec's memory is
 used again, by wider ones too. (Read at 2,500 bytes a node and 2 MiB an exec,
 which let in pairs of up to 24 MiB, as the last rule does.)
+
+### What the last rule costs
+
+The line holds two execs of 6,553 nodes in all. An exec is readied beside the
+running one only when the next chunk's node count differs (the same count
+updates the exec kept), so a pair past the line costs one more chunk run
+eagerly at that change, not at every chunk. By the card-free test's rows
+(`test_flash_next_graph_budget.cpp`):
+
+| Chunks | Nodes | The line holds both |
+|---|---|---|
+| 2,048 and 2,048; 4,096 and 4,096 | 2,464 to 3,544 | yes |
+| 8,192 and 8,192, a prompt of up to 65,536 tokens | 5,744 to 6,434 | yes |
+| 4,096 and 8,192 | 4,740, 5,212 | yes |
+| 4,096 and 12,288 | 5,840, 6,312 | yes |
+| 4,096 and 16,384 | 7,180 | no |
+| 8,192 and 12,288 | 6,970 | no |
+| 8,192 and 16,384 | 8,010 | no |
+| 12,288 and 12,288, or 16,384 | 8,004 to 9,882 | no |
+| 16,384 and 16,384 | 10,444 to 10,964 | no |
+| 16,384 and 2,048, at 100,352 tokens | 7,230, 7,702 | no |
+
+The pairs of 4,096 and 16,384 and of 8,192 and 12,288 add two counts each read
+apart; their memory together was not read. The indexer's waves make the counts
+grow with the context, so the
+answer for two widths can change deeper in a prompt. By the count from the code
+described for Flash-Next under Limits, not read:
+
+- Two of 8,192 stop fitting where the count steps in the chunk at 65,536
+  tokens on the NVFP4 file (3,277 and 3,517) and at 139,264 on the trellis
+  file (3,257 and 3,737), and at each later step.
+- 16,384 beside the 2,048-token span after it fits on the trellis file alone,
+  while the 16,384 end below 32,768 tokens (5,097 and 1,247); after that the
+  tail runs eagerly.
+- Two of 4,096 stop fitting on the NVFP4 file at about 450,000 tokens.
+
+Whom it concerns: Qwen4-35B-A3B's chunks pass 2,048 tokens under a profile only
+on `rtx-16gb`, whose solo width is `auto` up to 16,384 with the experts in host
+memory, and on `rtx-12gb`, 4,096 in a context of 262,144, whose pairs all fit.
+A load whose `auto` width widens without a profile, or that names a width, is
+as `rtx-16gb`. `rtx5090`, `rtx-24gb`, `rtxpro6000` and `dgx-spark` read it at
+2,048, planned with its experts on the card.
+
+Against `main`, read in its code (`455916bf8`) and not timed: there an exec beside
+another also had to fit with everything taken since the load, a sum that only
+grew, so a load whose first pair of 12,288 took its 20 MiB refused every later exec
+of more than 4. What the last rule can lose is therefore a load's first wide
+read, and the tail after a 16,384-token chunk, which `main` held while its
+sum was low. The eager launches take the card about 13 ms of a 16,384-token
+chunk's 800 (GitHub #951's probe, `prefill_graph.cu`).
 
 ### The judged runs, at the first rule
 
@@ -198,7 +249,8 @@ changed build, once, and again with the margin a field.
 
 The choice at 2,048 tokens is the judged runs': by computation, the pair of an
 8,192-token prompt fits the line, prompt after prompt, on either file
-(`test_flash_next_graph_budget.cpp`), as do the pairs at a solo width of 8,192.
+(`test_flash_next_graph_budget.cpp`), as do the pairs of a 65,536-token prompt at
+a solo width of 8,192.
 A few starts confirm it, by the same leg, and one a file reads 65,536-token
 prompts at that solo width:
 
@@ -219,17 +271,26 @@ planned at 24, its 16,384-token span the one that ran eagerly.
 Observed:
 
 - The execs of one build, file and profile did not take the same memory at every
-  start: 10 or 16 MiB for one pair, by what the driver's memory had left.
+  start: 10 or 16 MiB for one pair.
 - What moved the budget's sum was the rest of the machine: the card's free memory jumped by 13.6 and by about 56 MiB, up and down, while the
   server's process took nothing.
 - The sum only grew, so one such jump during an instantiation stayed for the
   rest of the load: on four of the five starts it passed the 24 MiB line or
   raised the estimates until the exec of a prompt's second chunk found no room
   beside the first chunk's, and the chunk ran eagerly.
-- Planned by node counts, every judged start made the same choices.
+- Planned by node counts, every start at 2,048-token chunks made the same
+  choices, the faster pattern. At the first rule: the 18 judged starts, whose
+  execs took 10 MiB, planned at 12, and seven later ones, whose execs took 14
+  to 16, past the 12. At the last rule: five starts, 10 to 16 MiB, planned at
+  16.
+- At the last rule, one start a file at a solo width of 8,192 took 20 and 18
+  MiB, planned at 24.
 
 Inferred:
 
+- What an instantiation takes is what the driver's memory for execs lacks, so
+  the first exec's share follows what that memory had left. No reading looked
+  into the driver's memory.
 - The larger table is page-locked host memory, whose mapping may use up blocks of
   the card's memory that the first exec otherwise finds: it goes with the 16 MiB
   at every start read, and how it does so was not looked into.
@@ -258,9 +319,26 @@ Inferred:
 
 - The bytes a node takes were read on the RTX 5090 under one driver, on
   Windows. Another card or driver may take more; the figure is a field.
-- The plan has no slack on the trellis file's pair at 2,048 tokens, and how much
-  more the first exec may take than was read is unknown: past 8 MiB more, that
-  pair would pass the line. A graph of more than 6,091 nodes is unread.
+- The 24 MiB line is held by an estimate, not by a guard. What the same execs
+  took moved by 6 MiB between two states of the host, for a reason inferred
+  above and not shown, and nothing bounds the next move. The trellis pair at
+  2,048 tokens has no slack in its plan and 8 MiB to the line. The pairs at
+  8,192 have less: 20 MiB were read on the trellis file with the whole n-gram
+  table, and about 22 are expected on the NVFP4 file, so 6 more would put them
+  about 2 and 4 MiB past the line. That memory would come out of the plan's
+  headroom, and under an explicit budget (`--vram-budget-bytes`), which leaves
+  none, out of memory the plan did not reserve.
+- Read in the code: a failed instantiation is noticed and its chunk still runs
+  (above); a successful one past the line is not. `PrefillGraphs::instantiate`
+  reads no memory after it, and the metric reports the plan's figure.
+- The process's own memory is checked by one test load, the trellis file's at
+  chunks of up to 16,384 tokens, with no NVFP4 load beside it. Under the last
+  rule its 16,384-token span runs eagerly, so the exec whose 26 MiB failed the
+  first rule is no longer made there. The pair with no slack is held to its
+  plan by the starts above alone, the 16 MiB read with all 11.5 GB of the
+  n-gram table in RAM: the tests' loads at that width hold 1 GiB of it and
+  check the plan's figure against the line, not the process's memory.
+- No exec of more than 5,367 nodes was read alone, and none past 6,091 at all.
 - The NVFP4 file's node counts at 4,096, 8,192 and 12,288 tokens in the server are
   the trellis file's and 260 more, by the 260 read at 2,048 and 16,384.
 - The NVFP4 file at a solo width of 8,192 tokens was read with 1.2 GB of the n-gram
@@ -269,10 +347,20 @@ Inferred:
 - The same choices at every start hold for the same requests in the same order,
   on a card with room for the second exec: with less free memory than it needs
   (4 MiB at 2,048 tokens), the chunk runs eagerly.
-- Flash-Next runs the same program under the same rule, and was not loaded: the
-  node counts of its graphs are unrecorded, so whether two of them fit the line
-  (two alike do up to 3,276 nodes each) and its speed under the new rule are
-  unverified.
+- Flash-Next runs the same program under the same rule. Its node counts were
+  never read, and it could not be loaded on the test host. Counted from the
+  code (`fix3/nodes.py`: the launches of `forward` and the ops it calls, the
+  indexer's waves by `launch_plan.h` on the RTX 5090), its first two chunks of
+  8,192 tokens, the `rtx5090` and `rtxpro6000` profiles' width, are 3,641 and
+  3,713 nodes with its experts streamed: 7,354, past the 6,553, so **two do not
+  fit** and one more chunk of a prompt runs eagerly at each change of count.
+  With every expert on the card they are 284 fewer each and do not fit either. At
+  4,096 tokens (2,373 and 2,409) and 2,048 (1,721 and 1,757) two fit. The same
+  count gives the trellis file's 2,847 and 2,897 at 8,192 tokens, and every
+  other trellis count in the logs, at 2,048 to 16,384 tokens and up to 100,352
+  of context; the parts only Flash-Next runs (its attention's rows, its experts'
+  kernels, the residency's steps) no reading checks. What its execs take, what
+  `main` kept of them and what the eager chunk costs it are unread.
 - The first token was not read beside the old build's under the same
   conditions, so the 10 ms are the diagnosis's figure, not a gain measured here.
 - The process's own usage counts everything the process allocated in the

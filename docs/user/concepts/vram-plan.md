@@ -144,8 +144,21 @@ include:
   `vram.prefill_graph_node_bytes` (`--vram-prefill-graph-node-bytes`, 2,400
   bytes by default) and one margin, `vram.prefill_graph_margin_bytes`
   (`--vram-prefill-graph-margin-bytes`, 9 MiB by default), in whole 2 MiB
-  pages: two graphs of chunks of up to 8,192 tokens, one from 12,288. So the
-  same load runs the same chunks as graphs at every start; 0.12.1
+  pages, so the
+  same load runs the same chunks as graphs at every start; by default two
+  graphs fit at 6,553 kernels in all. A graph's kernels grow with its chunk
+  and, in steps, with the context. Of Qwen4-35B-A3B's, two at 2,048-token
+  chunks fit, and so do two at 4,096 (on the NVFP4 file up to about 450,000
+  tokens of context), one at 4,096 beside one at 12,288 early in a prompt, and
+  two at 8,192 up to about 139,000 tokens of context on the trellis file and
+  65,000 on the NVFP4 file. Two at 12,288 or more do not, nor one at 8,192
+  beside a wider one, nor one at 16,384 beside one at 4,096 or, on
+  the NVFP4 file or once it ends at 32,768 tokens or later, beside one at 2,048: there
+  the first chunk of a new shape runs kernel by kernel. Chunks that wide come
+  from the [solo width](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)
+  where experts are in host memory, as under `rtx-16gb`. Flash-Next's two at
+  8,192, its chunk under `rtx5090` and `rtxpro6000`, do not fit either,
+  by a count from the code, not a run. 0.12.1
   counts what the card's free memory loses while a graph is made, which other
   programs move, and may run one more chunk of every prompt kernel by kernel
   from one start to the next. A card without the free memory for a second graph

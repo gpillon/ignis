@@ -909,9 +909,9 @@ config_group! {
         /// The device memory one exec of a prompt chunk's graph is planned to
         /// take on the VRAM plan's line (GitHub #951): 12 MiB. On the RTX
         /// 5090 one of Qwen4-35B-A3B's took 4 to 12 MiB at chunks of 2,048 to
-        /// 12,288 tokens and 12 to 16 at 16,384 (GitHub #1024): the line of
-        /// two holds two up to 8,192 tokens, and one from 12,288. Counted in
-        /// whole 2 MiB pages.
+        /// 12,288 tokens and 12 to 16 at 16,384 (GitHub #1024). Which two
+        /// graphs the line holds at once goes by their kernels
+        /// (`prefill_graph_node_bytes`). Counted in whole 2 MiB pages.
         prefill_graph_exec_bytes: Bytes = super::DEFAULT_PREFILL_GRAPH_EXEC_BYTES, at_least(1), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
         /// What one node (one kernel launch) of a prompt chunk's graph is
@@ -920,13 +920,13 @@ config_group! {
         /// their nodes times this and `prefill_graph_margin_bytes`, once, in
         /// whole 2 MiB pages, so it runs the same chunks as graphs at every
         /// start. 2,400 bytes, at which, with the margin's default, every
-        /// reading of the RTX 5090 is planned at no less than it took.
+        /// reading of the RTX 5090 is planned at no less than it took; the
+        /// default line then holds two graphs of 6,553 kernels in all.
         prefill_graph_node_bytes: Bytes = super::DEFAULT_PREFILL_GRAPH_NODE_BYTES, between(1, u32::MAX as i64), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
         /// What the prompt chunk graphs kept at once are planned to take of
         /// that line past their nodes, together, in bytes (GitHub #1024):
-        /// 9 MiB. What the first graph takes depends on what the driver's
-        /// memory had left: the same one took 4 MiB at some starts and 10 at
+        /// 9 MiB. The same first graph took 4 MiB at some starts and 10 at
         /// others on the RTX 5090. 0 plans the graphs at their nodes alone.
         prefill_graph_margin_bytes: Bytes = super::DEFAULT_PREFILL_GRAPH_MARGIN_BYTES, between(0, u32::MAX as i64), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];

@@ -58,7 +58,7 @@ void PrefillGraphs::retire(Slot &slot) {
   if (slot.exec != nullptr) cudaGraphExecDestroy(slot.exec);
   if (&slot - slots_ == ahead_.slot) drop_ahead();
   slot = Slot{};
-  counted_.exec_bytes = budget_.exec_bytes(kept_nodes(nullptr));
+  counted_.exec_bytes = budget_.planned_bytes(kept_nodes(nullptr));
 }
 
 PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep, bool may_destroy) {
@@ -197,7 +197,7 @@ bool PrefillGraphs::instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes
   }
   slot.nodes = nodes;
   counted_.instantiated += 1;
-  counted_.exec_bytes = budget_.exec_bytes(kept_nodes(nullptr));
+  counted_.exec_bytes = budget_.planned_bytes(kept_nodes(nullptr));
   driver_holds_ = std::max(driver_holds_, counted_.exec_bytes);
   counted_.peak_exec_bytes = driver_holds_;
   // GitHub #951: uploaded before its launch, which then is a warm one and takes its rows after it:
