@@ -545,7 +545,7 @@ config_group! {
         /// sent; the image is enlarged for that question alone. Unset, the
         /// smallest size the file's heads were measured to pass on enlarged:
         /// on Qwen4-35B-A3B 2,304 (a 1,536 px square) for its trellis file
-        /// and 1,024 (1,024 px) for its NVFP4 file, and the same for the
+        /// and 2,040 (1,920 by 1,080 px) for its NVFP4 file, and the same for the
         /// uncensored file of each. It only raises that size: a value under it
         /// refuses the load. At the head size or over, and where
         /// `model.point_head_cells` is set past the file's own size, nothing

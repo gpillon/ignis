@@ -734,11 +734,11 @@ const CALIBRATED: &[([u8; 32], Calibration)] = &[
         },
     ),
     (QWEN4_TRELLIS, qwen4(layer_head(19, 4), &QWEN4_TRELLIS_SET, 6_400, Some(2_304))),
-    (QWEN4_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 4_096, Some(1_024))),
+    (QWEN4_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 4_096, Some(2_040))),
     (QWEN4_UNCENSORED_TRELLIS, qwen4(layer_head(19, 4), &QWEN4_TRELLIS_SET, 6_400, Some(2_304))),
     // Its own check missed at 2,048 px (228 of 240 buttons against 230),
     // so it serves one size above its standard file.
-    (QWEN4_UNCENSORED_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 6_400, Some(1_024))),
+    (QWEN4_UNCENSORED_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 6_400, Some(2_040))),
 ];
 
 /// The largest image Qwen4-35B-A3B's heads were measured on: 4,096 px

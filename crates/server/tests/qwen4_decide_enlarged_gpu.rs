@@ -92,18 +92,15 @@ const TRELLIS_LEGS: [Leg; 2] = [
 const NVFP4_LEGS: [Leg; 2] = [
     Leg {
         file: NVFP4,
-        floor_cells: 1_024,
-        under_the_floor: 992,
-        sizes: &[
-            size(["N1920x1080B", "N1920x1080R"], (1_920, 1_080), 202_612_242_707),
-            size(["N1024B", "N1024R"], (1_024, 1_024), 202_612_242_705),
-        ],
+        floor_cells: 2_040,
+        under_the_floor: 1_440,
+        sizes: &[size(["N1920x1080B", "N1920x1080R"], (1_920, 1_080), 202_612_242_707)],
     },
     Leg {
         file: UNCENSORED_NVFP4,
-        floor_cells: 1_024,
-        under_the_floor: 992,
-        sizes: &[size(["UN1024B", "UN1024R"], (1_024, 1_024), 202_612_242_711)],
+        floor_cells: 2_040,
+        under_the_floor: 1_440,
+        sizes: &[size(["UN1920x1080B", "UN1920x1080R"], (1_920, 1_080), 202_612_242_715)],
     },
 ];
 

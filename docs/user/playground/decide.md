@@ -55,14 +55,14 @@ or a box answers in the pixels of the first image.
 
 The tab sends an image at most 1,568 px on its longest side, so at most
 2,401 image cells, under the size Qwen4-35B-A3B's attention heads answer a
-`point` from. From 0.12.2 the server enlarges a smaller image for them
-([pointing from the heads](../api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)):
-on its NVFP4 file from 1,024 cells, so a point over a screenshot the tab
-sends, 1,568 by 882 px at 16:9, is the heads'; on its trellis file from 2,304,
-which of the tab's images only a nearly square one has, so a wider one is the
-digit chain's, and a point asked there with method head is refused
-`image_outside_head_size`. A `box` is the chain's. On the 27B the example's
-point is the heads', as before.
+`point` from. From 0.12.2 the server enlarges an image of 2,304 cells or more
+for them on its trellis file, and of 2,040 on its NVFP4 file
+([pointing from the heads](../api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)),
+which of the tab's images only a nearly square one has: a point over that one
+is the heads'. The image example's, and one over a wide screenshot (1,568 by
+882 px at 16:9 is 1,372 cells), is the digit chain's, and asked there with
+method head it is refused `image_outside_head_size`. A `box` is the chain's.
+On the 27B the example's point is the heads', as before.
 
 ## The questions
 

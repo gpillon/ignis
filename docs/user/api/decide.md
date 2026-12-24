@@ -150,9 +150,9 @@ is 6,400, a 1,920 by 1,080 px screenshot 2,040.
 | File | A `point` from the heads | From a smaller image, enlarged | A `box` |
 |---|---|---|---|
 | Trellis | from 6,400 cells (a 2,560 px square) to 16,384 (4,096 px) | from 2,304 cells (a 1,536 px square) | the digit chain |
-| NVFP4 | from 4,096 cells (2,048 px) to 16,384 | from 1,024 cells (1,024 px) | the digit chain |
+| NVFP4 | from 4,096 cells (2,048 px) to 16,384 | from 2,040 cells (1,920 by 1,080 px) | the digit chain |
 | Uncensored trellis | from 6,400 cells, the trellis file's heads | from 2,304 cells | the digit chain |
-| Uncensored NVFP4 | from 6,400 cells, the NVFP4 file's heads | from 1,024 cells | the digit chain |
+| Uncensored NVFP4 | from 6,400 cells, the NVFP4 file's heads | from 2,040 cells | the digit chain |
 
 Past 16,384 cells, the largest image measured, the chain answers too. Each
 file's heads are keyed to its content hash, so a file of its own (a

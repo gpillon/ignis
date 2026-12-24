@@ -536,7 +536,7 @@ make stop
     a head `point` answers from 6,400 cells on the trellis file and the
     uncensored trellis, from 4,096 on the NVFP4 file, and from 6,400 on the
     uncensored NVFP4 file, and on a smaller image enlarged (#1027) from 2,304
-    cells on both trellis files and 1,024 on both NVFP4 files, so at every
+    cells on both trellis files and 2,040 on both NVFP4 files, so at every
     side here `default` and `forced head` are the heads'; under that floor
     `default` reads `chain` and `forced head` reads `refused
     image_outside_head_size`. A `box` is the chain's on every

@@ -102,9 +102,9 @@ fn the_served_sizes_are_the_studys() {
         enlarged: Some(Enlarged { from_cells: enlarged_from, to_cells: cells }),
     };
     assert_eq!(point("c6e64547"), from(6_400, 2_304), "trellis");
-    assert_eq!(point("a090c014"), from(4_096, 1_024), "NVFP4");
+    assert_eq!(point("a090c014"), from(4_096, 2_040), "NVFP4");
     assert_eq!(point("c05fa615"), from(6_400, 2_304), "uncensored trellis");
-    assert_eq!(point("6aa9216c"), from(6_400, 1_024), "uncensored NVFP4: one size above its standard file");
+    assert_eq!(point("6aa9216c"), from(6_400, 2_040), "uncensored NVFP4: one size above its standard file");
     for name in RECORDS {
         assert_eq!(calibrated(name).1.box_served, None, "{name}: the head box missed on every file");
     }
@@ -228,9 +228,9 @@ fn an_image_between_the_floor_and_the_head_size_is_enlarged_to_it() {
     let nvfp4 = calibrated("a090c014").1.point_served.expect("a point");
     for named in [false, true] {
         let enlargement = nvfp4.enlargement(named).expect("the file enlarges");
-        assert_eq!(enlargement, Enlargement { from_cells: 1_024, below_cells: 4_096, to_cells: 4_096 });
-        let taken: Vec<bool> = [1_023, 1_024, 4_095, 4_096].map(|cells| enlargement.takes(cells)).to_vec();
-        assert_eq!(taken, [false, true, true, false], "from 1,024 px square, under 2,048 px");
+        assert_eq!(enlargement, Enlargement { from_cells: 2_040, below_cells: 4_096, to_cells: 4_096 });
+        let taken: Vec<bool> = [2_039, 2_040, 4_095, 4_096].map(|cells| enlargement.takes(cells)).to_vec();
+        assert_eq!(taken, [false, true, true, false], "from 1,920 by 1,080 px, under a 2,048 px square");
     }
     let by_name = Served { default_cells: None, ..nvfp4 };
     assert_eq!(by_name.enlargement(false), None, "a reading served by name alone enlarges for no other question");

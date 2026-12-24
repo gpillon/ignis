@@ -2053,7 +2053,7 @@ of the image sent (GitHub #1027, ADR 0117): the smallest size at which the
 heads held their floors and beat the digit chain that way, through the
 endpoint. The enlarged image is that question's own; every other question
 reads the image as sent. `model.point_enlarge_cells` raises it, never lowers
-it. Qwen4-35B-A3B's are 2,304 (trellis file) and 1,024 (NVFP4 file); the
+it. Qwen4-35B-A3B's are 2,304 (trellis file) and 2,040 (NVFP4 file); the
 27B's heads answer every image as it is and have none.
 _Avoid_: upscale threshold, minimum image size
 

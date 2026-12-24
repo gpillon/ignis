@@ -2759,7 +2759,7 @@ fn qwen4_server_within(compute: Arc<MockCompute>, max_vision_tokens: u64) -> Ser
 /// `method` on a 2,048 px square, 64 x 64 = 4,096 cells, is read off the
 /// file's heads in one pass with the 27B's answer — its method, the region
 /// and its share, the extent — after zero decode rounds; on a 992 px one,
-/// 31 x 31 = 961 cells, under the 1,024 it is enlarged from (GitHub #1027),
+/// 31 x 31 = 961 cells, under the 2,040 it is enlarged from (GitHub #1027),
 /// the digit chain answers, and reads no head.
 #[tokio::test]
 async fn on_qwen4_a_point_on_an_image_of_its_files_size_is_read_off_the_heads_and_a_smaller_one_by_the_chain() {
@@ -2786,7 +2786,7 @@ async fn on_qwen4_a_point_on_an_image_of_its_files_size_is_read_off_the_heads_an
     let (status, response) = decide(&app, &point_over_image(992, 992, r#""where":{"type":"point","instructions":"the blue button"}"#)).await;
     assert_eq!(status, 200, "{response}");
     let answer = &response["answers"]["where"];
-    assert_eq!(answer["method"], "chain", "961 cells, under the file's 1,024: {answer}");
+    assert_eq!(answer["method"], "chain", "961 cells, under the file's 2,040: {answer}");
     assert_eq!(answer["digits"]["x"].as_array().map(Vec::len), Some(3), "{answer}");
     assert!(answer.get("region").is_none() && answer.get("extent").is_none(), "{answer}");
     assert!(compute.prefill_calls()[before..].iter().flatten().all(|job| job.attention.is_none()), "and reads no head");
@@ -2945,36 +2945,36 @@ fn images_asked(compute: &MockCompute) -> Vec<((u32, u32), [u8; 32])> {
     asked
 }
 
-/// On the NVFP4 file a 1,536 x 1,152 px image, 48 x 36 = 1,728 cells, is
-/// between its enlarging floor, 1,024, and its head size, 4,096: a `point`
-/// with no `method` is read off the heads over the image enlarged to 56 rows
-/// by 74 columns, 4,144 cells, its aspect ratio kept to the grid's rounding,
+/// On the NVFP4 file a 1,600 x 1,440 px image, 50 x 45 = 2,250 cells, is
+/// between its enlarging floor, 2,040, and its head size, 4,096: a `point`
+/// with no `method` is read off the heads over the image enlarged to 61 rows
+/// by 68 columns, 4,148 cells, its aspect ratio kept to the grid's rounding,
 /// and the answer — the point, its extent, its uncertainty — is in the
 /// pixels of the image sent.
 #[tokio::test]
 async fn on_qwen4_a_smaller_image_is_enlarged_for_the_heads_and_answered_in_the_pixels_sent() {
     let compute = qwen4_compute(QWEN4_NVFP4);
     let app = qwen4_server_to_4096(compute.clone()).app();
-    let (status, response) = decide(&app, &point_over_image(1536, 1152, r#""where":{"type":"point","instructions":"the blue button"}"#)).await;
+    let (status, response) = decide(&app, &point_over_image(1600, 1440, r#""where":{"type":"point","instructions":"the blue button"}"#)).await;
     assert_eq!(status, 200, "{response}");
     let answer = &response["answers"]["where"];
     assert_eq!(answer["method"], "head", "{answer}");
     assert!(compute.decode_calls().is_empty(), "zero decode rounds ran");
     let HeadJob { query, rows, cols } = head_job(&compute);
-    assert_eq!((rows, cols), (56, 74), "enlarged to the head size");
-    assert_eq!(query.key_count, 4_144);
+    assert_eq!((rows, cols), (61, 68), "enlarged to the head size");
+    assert_eq!(query.key_count, 4_148);
     // The mock's peak, a third of the way in: the anchored reading's centre
     // is a column to its right, each cell leaning by `ATTENTION_SUB_CELL`.
-    let peak = MockCompute::attention_peak(4_144);
-    let (row, col) = (peak / 74, peak % 74);
-    assert!(col + 2 < 74, "the mock's three peaks are on one row");
+    let peak = MockCompute::attention_peak(4_148);
+    let (row, col) = (peak / 68, peak % 68);
+    assert!(col > 0 && col + 2 < 68, "the mock's three peaks are on one row");
     let (dx, dy) = MockCompute::ATTENTION_SUB_CELL;
-    let (cell_w, cell_h) = (1536.0 / 74.0, 1152.0 / 56.0);
+    let (cell_w, cell_h) = (1600.0 / 68.0, 1440.0 / 61.0);
     assert_eq!(answer["pixels"]["x"].as_i64(), Some(((col as f64 + 1.5 + dx) * cell_w).round() as i64), "{answer}");
     assert_eq!(answer["pixels"]["y"].as_i64(), Some(((row as f64 + 0.5 + dy) * cell_h).round() as i64), "{answer}");
     assert!((answer["uncertainty"]["x"].as_f64().expect("an uncertainty") - cell_w / 2.0).abs() < 1e-9, "half a cell, in pixels sent: {answer}");
     let extent = |corner: &str| answer["extent"][corner].as_i64().expect("an extent corner");
-    assert!(extent("x0") < extent("x1") && extent("x1") <= 1536 && extent("y1") <= 1152, "{answer}");
+    assert!(extent("x0") < extent("x1") && extent("x1") <= 1600 && extent("y1") <= 1440, "{answer}");
 }
 
 /// The floor's edges, on both sides of the head size: under the floor the
@@ -2984,7 +2984,7 @@ async fn on_qwen4_a_smaller_image_is_enlarged_for_the_heads_and_answered_in_the_
 #[tokio::test]
 async fn on_qwen4_the_heads_answer_from_the_enlarging_floor_by_default_and_by_name() {
     // (side, the grid's side the question is read over, the method)
-    let nvfp4 = [(992, 31, "chain"), (1024, 64, "head"), (1536, 64, "head"), (2016, 64, "head"), (2048, 64, "head"), (2080, 65, "head")];
+    let nvfp4 = [(1440, 45, "chain"), (1472, 64, "head"), (1536, 64, "head"), (2016, 64, "head"), (2048, 64, "head"), (2080, 65, "head")];
     let trellis = [(1504, 47, "chain"), (1536, 80, "head"), (2048, 80, "head"), (2560, 80, "head"), (2592, 81, "head")];
     for (file, sizes) in [(QWEN4_NVFP4, &nvfp4[..]), (QWEN4_TRELLIS, &trellis[..])] {
         for &(side, cells, method) in sizes {
@@ -3000,7 +3000,7 @@ async fn on_qwen4_the_heads_answer_from_the_enlarging_floor_by_default_and_by_na
                 _ => {
                     assert_eq!((status, response["error"]["code"].as_str()), (422, Some("image_outside_head_size")), "{side} px: {response}");
                     let message = response["error"]["message"].as_str().expect("a message");
-                    let floor = if file == QWEN4_NVFP4 { "1,024" } else { "2,304" };
+                    let floor = if file == QWEN4_NVFP4 { "2,040" } else { "2,304" };
                     assert!(message.contains(floor) && message.contains("model.point_enlarge_cells"), "{message}");
                 }
             }
@@ -3017,9 +3017,9 @@ async fn on_qwen4_the_heads_answer_from_the_enlarging_floor_by_default_and_by_na
 async fn on_qwen4_the_enlarged_image_is_the_points_alone() {
     let ask = [
         (r#""a":{"type":"point","instructions":"the button"}"#, 64),
-        (r#""b":{"type":"point","instructions":"the button","method":"chain"}"#, 32),
-        (r#""c":{"type":"box","instructions":"the button"}"#, 32),
-        (r#""d":{"type":"noul","instructions":"Is there a button?"}"#, 32),
+        (r#""b":{"type":"point","instructions":"the button","method":"chain"}"#, 46),
+        (r#""c":{"type":"box","instructions":"the button"}"#, 46),
+        (r#""d":{"type":"noul","instructions":"Is there a button?"}"#, 46),
         (r#""e":{"type":"point","instructions":"the menu"}"#, 64),
     ];
     for turned in [0, 2] {
@@ -3028,16 +3028,16 @@ async fn on_qwen4_the_enlarged_image_is_the_points_alone() {
         let compute = qwen4_compute(QWEN4_NVFP4);
         let app = qwen4_server_to_4096(compute.clone()).app();
         let questions = ask.map(|(question, _)| question).join(",");
-        let (status, response) = decide(&app, &point_over_image(1024, 1024, &questions)).await;
+        let (status, response) = decide(&app, &point_over_image(1472, 1472, &questions)).await;
         assert_eq!(status, 200, "{response}");
         let methods = ["a", "b", "c", "e"].map(|id| response["answers"][id]["method"].as_str().unwrap_or("none").to_owned());
         assert_eq!(methods, ["head", "chain", "chain", "head"], "{response}");
         let asked = images_asked(&compute);
         let mut sides: Vec<u32> = asked.iter().map(|((rows, _), _)| *rows).collect();
         sides.sort_unstable();
-        assert_eq!(sides, [32, 32, 32, 64, 64], "each question's own image");
+        assert_eq!(sides, [46, 46, 46, 64, 64], "each question's own image");
         let digests = |side| asked.iter().filter(|((rows, _), _)| *rows == side).map(|(_, digest)| *digest).collect::<std::collections::BTreeSet<_>>();
-        let (sent, enlarged) = (digests(32), digests(64));
+        let (sent, enlarged) = (digests(46), digests(64));
         assert_eq!((sent.len(), enlarged.len()), (1, 1), "one image each");
         assert!(sent.is_disjoint(&enlarged), "and two images");
     }
@@ -3059,14 +3059,14 @@ async fn on_qwen4_the_enlarging_floors_field_moves_it_up_and_turns_it_off() {
     assert_eq!(method_at(2_304, 1536).await, "head");
     assert_eq!(method_at(4_096, 2016).await, "chain", "at the head size the enlargement is off");
     assert_eq!(method_at(4_096, 2048).await, "head");
-    let refused = qwen4_server(qwen4_compute(QWEN4_NVFP4)).with_point_enlarge_cells(Some(1_023)).err().expect("under 1,024");
-    assert_eq!((refused.cells, refused.smallest_cells), (1_023, 1_024));
+    let refused = qwen4_server(qwen4_compute(QWEN4_NVFP4)).with_point_enlarge_cells(Some(2_039)).err().expect("under 2,040");
+    assert_eq!((refused.cells, refused.smallest_cells), (2_039, 2_040));
     let uncalibrated = seeing_server(Arc::new(MockCompute::new())).with_point_enlarge_cells(Some(1)).expect("nothing to bound");
     assert_eq!(uncalibrated.active().calibration, None);
 }
 
 /// Where the load has no room for the image enlarged, a request it could
-/// serve is still served: under a vision budget of 4,095 tokens a 1,024 px
+/// serve is still served: under a vision budget of 4,095 tokens a 1,472 px
 /// image is the chain's, as sent, and asked of the heads by name it is
 /// refused, saying why; and beside a second image that fits the budget only
 /// with the first as sent, neither is dropped and the chain answers.
@@ -3074,10 +3074,10 @@ async fn on_qwen4_the_enlarging_floors_field_moves_it_up_and_turns_it_off() {
 async fn on_qwen4_an_image_the_budget_cannot_hold_enlarged_is_the_chains() {
     let compute = qwen4_compute(QWEN4_NVFP4);
     let app = qwen4_server_within(compute.clone(), 4_095).app();
-    let (status, response) = decide(&app, &point_over_image(1024, 1024, r#""where":{"type":"point","instructions":"the button"}"#)).await;
+    let (status, response) = decide(&app, &point_over_image(1472, 1472, r#""where":{"type":"point","instructions":"the button"}"#)).await;
     assert_eq!((status, response["answers"]["where"]["method"].as_str()), (200, Some("chain")), "{response}");
-    assert_eq!(images_asked(&compute)[0].0, (32, 32), "the image as sent");
-    let (status, response) = decide(&app, &point_over_image(1024, 1024, r#""where":{"type":"point","instructions":"the button","method":"head"}"#)).await;
+    assert_eq!(images_asked(&compute)[0].0, (46, 46), "the image as sent");
+    let (status, response) = decide(&app, &point_over_image(1472, 1472, r#""where":{"type":"point","instructions":"the button","method":"head"}"#)).await;
     assert_eq!((status, response["error"]["code"].as_str()), (422, Some("image_outside_head_size")), "{response}");
     assert!(response["error"]["message"].as_str().expect("a message").contains("vision budget"), "{response}");
 
@@ -3087,7 +3087,7 @@ async fn on_qwen4_an_image_the_budget_cannot_hold_enlarged_is_the_chains() {
     let part = |png: Vec<u8>| format!(r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#, data_uri(&png));
     let body = format!(
         r#"{{"state":[{},{{"type":"text","text":"then"}},{}],"questions":{{"where":{{"type":"point","instructions":"the button"}}}}}}"#,
-        part(png(1024, 1024)),
+        part(png(1472, 1472)),
         part(shade(1024, 1024, 200))
     );
     let (status, response) = decide(&app, &body).await;

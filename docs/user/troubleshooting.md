@@ -959,7 +959,7 @@ enlarging floor, and the image is under that floor or past the largest image
 they were measured on; the message names them. On Qwen4-35B-A3B the heads
 answer from 6,400 cells (a 2,560 px square) on its trellis file and 4,096
 (2,048 px) on its NVFP4 file, up to 16,384, and on an enlarged image from
-2,304 cells (1,536 px) and 1,024 (1,024 px). Send the image at a larger size,
+2,304 cells (a 1,536 px square) and 2,040 (1,920 by 1,080 px). Send the image at a larger size,
 ask for `"method": "chain"`, or leave `method` out: on an image the heads do
 not answer, the digit chain does. A message that names the load's vision
 budget is about an image of a size the heads answer, which the load has no

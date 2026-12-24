@@ -233,7 +233,7 @@
   "box": null
  },
  "enlarged_point": {
-  "from_cells": 1024,
+  "from_cells": 2040,
   "to_cells": 6400
  },
  "rule": {

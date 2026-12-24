@@ -96,3 +96,45 @@ The median over a size's 480 questions of each request's wall time through
 the route in process, from its built body to its parsed answer, in a release
 build, the card held by the leg alone under the GPU lock. The host's CPU is
 shared with another agent's builds. Time is reported and is not a bar.
+
+## Evidence
+
+The runs, 2026-12-24, on the RTX 5090, from the branch
+`1027-serve-enlarged-point` at the registration's commit (fefbc5ebb),
+`cargo test --release -p ignis-server --features cuda --test
+qwen4_decide_enlarged_gpu`, the test as committed there, one file a leg under
+the GPU lock. Another agent's CPU builds may have run beside them. The
+answers, one row a scene with both answers and times, are
+`.scratch/1027/out/1027-<set>.json` in the worktree, the legs' logs
+`.scratch/1027/leg*.log`, and the misses' reading `.scratch/1027/analyse.py`.
+
+The trellis file's leg was started twice. The first was stopped by hand about
+9 minutes in, when the card was needed for other work, before it had read its
+first size whole. It had printed one count, the 2,560 by 1,440 px buttons, 233
+of 240 for the heads and 203 for the chain, and gave no verdict. The leg was
+to be run again whole, on the same registered sets: that set is therefore
+read twice, which the registration ruled out, and the second read is the one
+judged.
+
+### The verdicts
+
+Points inside the target, of 240 a set, the heads on the image the server
+enlarged / the chain on the image as sent, by the rule; the median time of a
+whole question over a size's 480, in milliseconds.
+
+| file | image sent (cells), enlarged to | buttons (floor 230) | rectangles (floor 216) | verdict | ms: heads / chain |
+|---|---|---|---|---|---|
+| NVFP4 | 1,920 by 1,080 px (2,040), 4,128 | 231 / 220 | 240 / 234 | PASS | 773 / 507 |
+| NVFP4 | 1,024 px square (1,024), 4,096 | **228** / 213 | 240 / 236 | MISS (floors) | 766 / 283 |
+| trellis, uncensored | not read yet | | | | |
+
+The NVFP4 file's 1,024 px misses the buttons' floor by two scenes, where the
+study's scenes of that size passed it by four. By the registered rule its
+floor moves up to the size that passed, 2,040 cells.
+
+### Where the heads miss
+
+On the NVFP4 file 7 of the 9 buttons missed at 1,920 by 1,080 px and 7 of the
+12 at 1,024 px are near misses, the point 1 to 5 px under the lower edge of a
+button 19 to 36 px tall; the others land on another object. No rectangle was
+missed.
