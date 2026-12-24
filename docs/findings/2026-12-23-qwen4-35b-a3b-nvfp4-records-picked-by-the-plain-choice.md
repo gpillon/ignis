@@ -12,7 +12,9 @@
     [#1017](https://github.com/gpillon/ignis/issues/1017)); the miss it answers,
     [GitHub #1012's finding](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md); the study whose
     calibration chose its cut, [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md);
-    the test, `crates/server/tests/qwen4_locate_gpu.rs`
+    the same floors on a larger set, where the short arrays sit at theirs,
+    [GitHub #1033's finding](2026-12-24-qwen4-35b-a3b-records-floors-held-by-a-margin.md); the test,
+    `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
 - Corrected by: [GitHub #1025's finding](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md)
 - Summary: RTX 5090, fresh questions, default reuse: NVFP4 records picked by the plain choice, found read apart (cut 0.11007), hold every floor: 90/96 right, then 92/96 with each second request on its kept prompt; the uncensored file 90/96 both times.

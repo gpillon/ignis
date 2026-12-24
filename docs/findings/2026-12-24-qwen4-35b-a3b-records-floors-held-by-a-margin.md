@@ -1,4 +1,4 @@
-# The served records floors of Qwen4-35B-A3B's `locate` on larger fresh sets, and the smallest part of each that holds them by a margin
+# On 788 fresh records questions a file, Qwen4-35B-A3B's trellis `locate` holds its bars by a margin, and the NVFP4 file's short arrays sit at their floor
 
 - Kind: experiment
 - Status: current
@@ -14,7 +14,7 @@
     the logs' part of the same test, [GitHub #1029's finding](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md);
     the test, `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: Registered, not run yet: 788 fresh records questions a file, and the smallest part of each set at which every served records floor holds by 3 answers.
+- Summary: RTX 5090, 788 fresh records questions a file: every floor holds; a part of each set holds all by 3 answers or more (trellis 226 questions, NVFP4 748), but NVFP4's short arrays, 481/500 against 95.7%, sit at their bar.
 
 ## Question
 
@@ -57,3 +57,80 @@ Where none does, the part whose narrowest floor holds by the most, and the
 floors that stay under 3 on the whole set are named as sitting at their bar.
 A size chosen on these answers makes a regression check, not a measurement:
 the measurement is the whole set's run.
+
+## Evidence
+
+**The runs** (2026-12-24, RTX 5090, under the GPU lock, each once, on commit
+7d04a5cb8's test binary; content hashes `a090c014...` and `c6e64547...`; each
+floor's hits and, in brackets, the questions it held by):
+
+| File | Right, long arrays | Short states right | `found` kept | Absent flagged | Time |
+|---|---|---|---|---|---|
+| NVFP4 | 176/192 (+3) | 481/500 (+2) | 176/181 (+4) | 94/96 (+7) | 567 s |
+| trellis | 177/192 (+4) | no floor (485/500) | 662/671, short and long (+24) | 92/96 (+20) | 546 s |
+
+All 788 readings and 788 second requests of each file claimed their kept
+prompts. The picks alone: 181 of 192 long and 491 of 500 short on the NVFP4
+file, so its `found` rejects 5 and 10 right ones; 180 and 491 on the trellis
+file.
+
+**The parts chosen** (`python tools/locate-sets/records_prefix.py <answers>
+--bars nvfp4` and `--bars trellis-found`):
+
+| File | Part | Questions | Right | Short states right | `found` kept | Absent flagged |
+|---|---|---|---|---|---|---|
+| NVFP4 | 4 rounds, 460 short | 748 | 176/192 (+3) | 443/460 (+3) | 176/181 (+4) | 94/96 (+7) |
+| trellis | 3 rounds, 10 short | 226 | 134/144 (+4) | no floor | 144/145 (+6) | 69/72 (+15) |
+
+**The NVFP4 file's short states by the number asked**: held by -1 at 100, -3
+at 200, 0 at 300 and at 400, 2 at 440, 3 at 460 to 468 and at 483 and 484, 2
+at every other number from 440 on, 500 included.
+
+**The GPU test on the final code**, one run (2026-12-24, all its tests, the
+regression logs too): it passes in **1,584 s**, 898 s on the NVFP4 file and
+665 s on the trellis one, the records 458 s and 169 s of them. Both files'
+records counted exactly as in the table of parts above: against the first run,
+no question changed between named and not named, 6 of 974 changed their pick,
+none between right and wrong, and one `found` moved by 0.88. The logs' floors held
+too, the narrowest the NVFP4 file's folded removed targets (99 of 120, by 3).
+
+The logs are `.scratch/1033/leg-nvfp4.log`, `.scratch/1028b/leg1-trellis.log`
+and `.scratch/1033/final.log`, the answers `answers-nvfp4.jsonl`,
+`answers-trellis.jsonl` and `answers-final.jsonl` beside them.
+
+## Finding
+
+Observed:
+
+- **Every records floor holds on both whole sets**, and a part of each holds
+  every floor by 3 answers or more.
+- **The NVFP4 file's short states sit at their floor**: 481 of 500 is 96.2%
+  against 44 of 46, 95.7%. The margin of 3 is reached at eleven of the sizes
+  up to 500 and lost between and after them, so it is where the rounding
+  falls and not a distance from the bar: more questions of this rate give
+  about one answer of margin for each 180.
+- The NVFP4 file's long arrays need the whole set's four rounds: 91.7% right
+  against 90%.
+
+## Implications
+
+- The GPU test asks these parts (`support/locate_floors.rs`,
+  `REGRESSION_NVFP4_RECORDS` and `REGRESSION_TRELLIS_RECORDS`), the floors
+  unchanged; `IGNIS_QWEN4_LOCATE_RECORDS=all` asks the whole sets.
+- **The NVFP4 file's test can still turn red with no change in the code**, on
+  the short states: a run that loses four of these answers does. Read such a
+  miss against this finding first.
+- The trellis part holds 10 short states, `found`'s 95% being held by the
+  long arrays: a change to short arrays alone on that file is read with
+  `IGNIS_QWEN4_LOCATE_RECORDS=all`.
+
+## Limits and unknowns
+
+- Synthetic records only, one run a file before the parts were chosen.
+- The parts were chosen on the answers they are counted on.
+- The uncensored files' records are held by no GPU test.
+
+## Follow-ups
+
+- Whether the NVFP4 file's `found` cut, which rejects 10 of 491 right short
+  picks, should move: a study with a calibration of its own.

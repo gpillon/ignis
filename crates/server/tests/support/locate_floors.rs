@@ -37,6 +37,23 @@ pub const LEAST: usize = 10;
 /// least 3 answers on the saved answers of its verdict's run.
 pub const REGRESSION_LOGS: usize = 20;
 
+/// The records of a fresh set the GPU test reads as a regression check: its
+/// first rounds of arrays and its first present short states, in the file's
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordsPart {
+    pub rounds: usize,
+    pub shorts: usize,
+}
+
+/// GitHub #1033's parts, the fewest rounds and then the fewest short states
+/// at which every floor held by at least 3 answers on the saved answers of
+/// the whole set's run (`tools/locate-sets/records_prefix.py`). The NVFP4
+/// file's short states held by 3 there and by 2 on the whole set: that
+/// floor's rate sits at its bar.
+pub const REGRESSION_NVFP4_RECORDS: RecordsPart = RecordsPart { rounds: 4, shorts: 460 };
+pub const REGRESSION_TRELLIS_RECORDS: RecordsPart = RecordsPart { rounds: 3, shorts: 10 };
+
 /// The log a long question is over, which its removed twin and its
 /// written-absent questions share: `l10500-00` of `l10500-00-pool~removed`.
 pub fn log_of(id: &str) -> &str {

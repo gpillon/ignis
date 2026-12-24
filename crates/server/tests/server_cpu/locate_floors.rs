@@ -5,8 +5,9 @@
 use std::io::Read;
 
 use crate::locate_floors_support::{
-    FLAGGED_AUTHORED, FLAGGED_RECORDS, FLAGGED_REMOVED, KEPT, NVFP4_RECORDS, REGRESSION_LOGS, RIGHT_RECORDS, RecordsRead, SHORT_RECORDS,
-    TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of, records_floors,
+    FLAGGED_AUTHORED, FLAGGED_RECORDS, FLAGGED_REMOVED, KEPT, NVFP4_RECORDS, REGRESSION_LOGS, REGRESSION_NVFP4_RECORDS,
+    REGRESSION_TRELLIS_RECORDS, RIGHT_RECORDS, RecordsRead, SHORT_RECORDS, TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of,
+    records_floors, round_of,
 };
 
 /// GitHub #1028: the trellis file's bars judge what `found` adds, 72 of 96
@@ -53,15 +54,46 @@ fn the_first_rounds_are_the_files_first() {
     assert_eq!(first_rounds(ids.into_iter(), usize::MAX).len(), 3);
 }
 
+/// The fixture `name`'s JSON.
+fn fixture(name: &str) -> serde_json::Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/locate").join(name);
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap()).read_to_string(&mut text).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// GitHub #1033's regression check: each file's records part is whole rounds
+/// of its set, both lengths and every kind in each, with the present and
+/// absent questions its floors are held on.
+#[test]
+fn the_regression_records_are_their_sets_first_rounds_and_short_states() {
+    for (name, part, asked) in [
+        ("qwen4-nvfp4-records-margin.json.gz", REGRESSION_NVFP4_RECORDS, (192, 96, 460)),
+        ("qwen4-trellis-records-found.json.gz", REGRESSION_TRELLIS_RECORDS, (144, 72, 10)),
+    ] {
+        let doc = fixture(name);
+        let questions = doc["questions"].as_array().unwrap();
+        let long: Vec<(&str, &str)> = questions
+            .iter()
+            .filter(|q| q["set"] == "records")
+            .map(|q| (q["id"].as_str().unwrap(), q["variant"].as_str().unwrap()))
+            .collect();
+        let rounds = first_rounds(long.iter().map(|&(id, _)| id), part.rounds);
+        let expected: Vec<String> = (0..part.rounds).map(|n| format!("r{n:02}")).collect();
+        assert_eq!(rounds, expected, "{name}");
+        let count = |variant: &str| long.iter().filter(|&&(id, v)| v == variant && rounds.contains(&round_of(id))).count();
+        let shorts = questions.iter().filter(|q| q["set"] == "short" && q["variant"] == "present").count();
+        assert_eq!((count("present"), count("absent"), part.shorts.min(shorts)), asked, "{name}");
+        assert_eq!(first_rounds(long.iter().map(|&(id, _)| id), usize::MAX).len(), 4, "{name}: the whole set");
+    }
+}
+
 /// GitHub #1029's regression check: the GPU test asks the first logs of the
 /// fresh set in the file's order, whole logs with their removed twins and
 /// written-absent questions, to the longest log read whole.
 #[test]
 fn the_regression_logs_are_the_fresh_sets_first_in_file_order() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/locate/qwen4-logs-fresh.json.gz");
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap()).read_to_string(&mut text).unwrap();
-    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let doc = fixture("qwen4-logs-fresh.json.gz");
     let long: Vec<(&str, &str)> = doc["questions"]
         .as_array()
         .unwrap()

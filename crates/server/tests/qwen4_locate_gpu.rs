@@ -20,11 +20,21 @@
 //! answers on every log floor on the saved answers of the whole set's run, so
 //! they are a regression check and no measurement: the measurement is that
 //! run, GitHub #1029's verdict, recorded in its finding. The whole set takes
-//! about 1,760 s for the file's tests (a sum of parts, never one run), these
-//! about 1,150 s (estimated from the same parts).
-//! `IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole set, the one that reads a
+//! about 550 s more than these; the file's tests take 1,584 s (one run).
+//! `IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole log set, the one that reads a
 //! folded log of 30,000 lines. The finding says what these logs gave of the
 //! whole set's run.
+//!
+//! **Of each file's records, the first rounds of arrays and the first short
+//! states are asked** ([`REGRESSION_NVFP4_RECORDS`],
+//! [`REGRESSION_TRELLIS_RECORDS`]; GitHub #1033), chosen as the logs were on
+//! the whole sets' runs, the measurement. On the NVFP4 file the short states'
+//! floor holds by 3 there and by 2 on the whole set, its rate, 481 of 500
+//! against 44 of 46, sitting at its bar: more questions give it little margin,
+//! and it can turn this test red with no change in the code
+//! (`docs/findings/2026-12-24-qwen4-35b-a3b-records-floors-held-by-a-margin.md`).
+//! `IGNIS_QWEN4_LOCATE_RECORDS=all` asks the whole set, `2,200` its first two
+//! rounds and first 200 short states.
 //!
 //! **The load is the server's default** but for its idle unload and loop
 //! guard: with the host's retained slots on, every question over a state
@@ -59,15 +69,14 @@
 //! **The NVFP4 file's records** are GitHub #1022's arm: the shortlist's last
 //! step picked by the plain labelled `choice`, `found` read apart from it by
 //! the same `choice` under `hidden` ([`FoundRule::UndeterminedApart`]), at
-//! the cut chosen on GitHub #1019's calibration. GitHub #1033 holds them on a
-//! larger set (`fixtures/locate/qwen4-nvfp4-records-margin.json.gz`,
-//! `qwen4_fresh_set.py --kinds nvfp4-records-margin`). Their first arm, `found` and
+//! the cut chosen on GitHub #1019's calibration. Their first arm, `found` and
 //! the pick both by the `choice` under `hidden`, missed on GitHub
-//! #1012's set, which is not read again for them: they are held on their own fresh
-//! questions (`fixtures/locate/qwen4-records-fresh.json.gz`,
-//! `qwen4_fresh_set.py --kinds records`: 160 short records states, seed
-//! 20261246; arrays of 1,000 and 3,300 records of each kind, eight targets
-//! and two absent values each, 20261247), at the same floors.
+//! #1012's set; this one held the same floors on fresh questions of its own
+//! (`fixtures/locate/qwen4-records-fresh.json.gz`), and is held to them here
+//! on GitHub #1033's larger set (`qwen4-nvfp4-records-margin.json.gz`,
+//! `qwen4_fresh_set.py --kinds nvfp4-records-margin`: 600 short records
+//! states, seed 20261254; four rounds of an array of 1,000 and of 3,300
+//! records of each kind, four targets and two absent values each, 20261255).
 //!
 //! **The trellis file's records** are that arm at the cut chosen on this file
 //! (GitHub #1028). On fresh questions of its own
@@ -99,9 +108,7 @@
 //! every one must: a floor is held on the readings its study made. `IGNIS_QWEN4_LOCATE_KINDS` (a comma list of `log` and
 //! `records`) asks those kinds alone; unset, every kind the file serves. So
 //! GitHub #1022 checked the uncensored NVFP4 file, loaded under the standard
-//! file's name, on its records alone. `IGNIS_QWEN4_LOCATE_RECORDS` (`all`, or
-//! `2,200`: the first two rounds of arrays and the first 200 short states)
-//! says how much of the records set is asked. Each kept answer carries the
+//! file's name, on its records alone. Each kept answer carries the
 //! seconds its state's request took. Machine-local: CI has neither the
 //! model's files nor a card.
 //! The served files are read from `IGNIS_QWEN4_NVFP4_DIR`, which holds both
@@ -128,8 +135,8 @@ use tower::ServiceExt;
 #[path = "support/locate_floors.rs"]
 mod locate_floors;
 use locate_floors::{
-    FLAGGED_AUTHORED, FLAGGED_REMOVED, KEPT, NVFP4_RECORDS, REGRESSION_LOGS, RIGHT_LOGS, RecordsBars, RecordsRead, SHORT_LOGS,
-    TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of, records_floors, round_of,
+    FLAGGED_AUTHORED, FLAGGED_REMOVED, KEPT, NVFP4_RECORDS, REGRESSION_LOGS, REGRESSION_NVFP4_RECORDS, REGRESSION_TRELLIS_RECORDS,
+    RIGHT_LOGS, RecordsBars, RecordsPart, RecordsRead, SHORT_LOGS, TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of, records_floors, round_of,
 };
 
 #[path = "support/follower_steps.rs"]
@@ -142,20 +149,30 @@ const TRELLIS_FILE: &str = "qwen4_35b_a3b.ignis";
 /// GitHub #1029's fresh questions: both files' logs, read whole and folded.
 const LOGS_FRESH: &str = "qwen4-logs-fresh.json.gz";
 
-/// A file's records: the fresh questions they are held on, the route
-/// registered for them and what it is held to.
+/// A file's records: the fresh questions they are held on, the part of them
+/// asked, the route registered for them and what it is held to.
 struct Records {
     fixture: &'static str,
+    part: RecordsPart,
     route: Route,
     bars: RecordsBars,
 }
 
 /// GitHub #1033's: the NVFP4 file's records on a set large enough to hold its
 /// floors by a margin.
-const NVFP4: Records = Records { fixture: "qwen4-nvfp4-records-margin.json.gz", route: RECORDS_APART, bars: NVFP4_RECORDS };
+const NVFP4: Records = Records {
+    fixture: "qwen4-nvfp4-records-margin.json.gz",
+    part: REGRESSION_NVFP4_RECORDS,
+    route: RECORDS_APART,
+    bars: NVFP4_RECORDS,
+};
 /// GitHub #1028's second set and arm for the trellis file's records.
-const TRELLIS: Records =
-    Records { fixture: "qwen4-trellis-records-found.json.gz", route: TRELLIS_RECORDS_APART, bars: TRELLIS_RECORDS };
+const TRELLIS: Records = Records {
+    fixture: "qwen4-trellis-records-found.json.gz",
+    part: REGRESSION_TRELLIS_RECORDS,
+    route: TRELLIS_RECORDS_APART,
+    bars: TRELLIS_RECORDS,
+};
 
 /// GitHub #1022's arm for the NVFP4 file's records, as registered before its
 /// run (`docs/findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md`):
@@ -469,25 +486,27 @@ fn logs_asked() -> (Vec<JsonValue>, Vec<Question>) {
     (states, questions)
 }
 
-/// `records`' states and the questions asked: every one, or the first rounds
-/// of arrays and short states `IGNIS_QWEN4_LOCATE_RECORDS` names.
+/// `records`' states and the questions asked: its regression part, or what
+/// `IGNIS_QWEN4_LOCATE_RECORDS` names, every one (`all`) or other first
+/// rounds of arrays and short states (`2,200`).
 fn records_asked(records: &Records) -> (Vec<JsonValue>, Vec<Question>) {
     let (states, mut questions) = fixture(records.fixture);
     let part = match std::env::var("IGNIS_QWEN4_LOCATE_RECORDS").as_deref() {
-        Err(_) | Ok("all") => return (states, questions),
+        Err(_) => records.part,
+        Ok("all") => return (states, questions),
         Ok(part) => part
             .split_once(',')
-            .and_then(|(rounds, shorts)| Some((rounds.parse::<usize>().ok()?, shorts.parse::<usize>().ok()?)))
+            .and_then(|(rounds, shorts)| Some(RecordsPart { rounds: rounds.parse().ok()?, shorts: shorts.parse().ok()? }))
             .unwrap_or_else(|| panic!("IGNIS_QWEN4_LOCATE_RECORDS: {part:?} is neither all nor <rounds>,<short states>")),
     };
     questions.retain(|q| q.variant != "absent" || q.set != "short");
     let ids: Vec<String> = questions.iter().filter(|q| q.set == "records").map(|q| q.id.clone()).collect();
-    let first = first_rounds(ids.iter().map(String::as_str), part.0);
+    let first = first_rounds(ids.iter().map(String::as_str), part.rounds);
     let mut shorts = 0;
     questions.retain(|q| match q.set.as_str() {
         "short" => {
             shorts += 1;
-            shorts <= part.1
+            shorts <= part.shorts
         }
         _ => first.contains(&round_of(&q.id)),
     });

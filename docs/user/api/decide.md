@@ -834,7 +834,9 @@ every wrong pick made by the `choice` that read `found` too. Picked by the
 plain `choice` instead, `found` read apart from it, and asked on fresh
 questions of their own, they held every floor: 92 of 96 right, 129 of 133
 short arrays, 92 of 92 right picks kept and 23 of 24 absent ones flagged
-([their second check](../../findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)).
+([their second check](../../findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md));
+on a larger set, 176 of 192, 481 of 500, 176 of 181 and 94 of 96
+([the larger set](../../findings/2026-12-24-qwen4-35b-a3b-records-floors-held-by-a-margin.md)).
 
 **How `found` is read.** The 27B's "none" option rejected right picks on
 this model (a paraphrased record picked at 0.99999 and then answered "none"
