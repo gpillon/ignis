@@ -496,7 +496,7 @@ pub struct CheckpointEntry {
     /// keeps once it is a bet rather than a request (ADR 0023's class order,
     /// carried because the request itself is long gone when KV-RAM ranks it).
     pub class: RequestClass,
-    /// The requests in flight it is kept for (GitHub #1030).
+    /// The scopes it is kept for (GitHub #1030).
     pub kept_for: Keepers,
 }
 
@@ -1096,26 +1096,29 @@ impl CheckpointPool {
     /// [`CheckpointPool::victim_in`] keeps the page path's least recently used
     /// alone.
     ///
-    /// Never one a request in flight keeps (GitHub #1030).
+    /// Never one kept for an open scope (GitHub #1030).
     pub fn retained_slot_victim(&self, claimed: &[CheckpointId]) -> Option<CheckpointEntry> {
         self.slot_victim_among(claimed, |e| !e.kept_for.any())
     }
 
-    /// [`CheckpointPool::retained_slot_victim`] among those `request` alone
-    /// keeps: what it may give up of its own for what it keeps next.
-    pub fn own_slot_victim(&self, claimed: &[CheckpointId], request: &KeptFor) -> Option<CheckpointEntry> {
-        self.slot_victim_among(claimed, |e| e.kept_for.only(request))
+    /// [`CheckpointPool::retained_slot_victim`] among those kept for
+    /// `scope` alone: what it may give up of its own for what it keeps next.
+    pub fn own_slot_victim(&self, claimed: &[CheckpointId], scope: &KeptFor) -> Option<CheckpointEntry> {
+        self.slot_victim_among(claimed, |e| e.kept_for.only(scope))
     }
 
-    /// Keep every entry `prompt` begins with for `request`, still in flight
-    /// (GitHub #1030), and name them.
-    pub fn keep_for(&mut self, prompt: &PromptKeys, request: &KeptFor) -> Vec<CheckpointId> {
-        let mut kept = Vec::new();
+    /// Keep every entry `prompt` begins with for `scope` (GitHub #1030), and
+    /// name those whose copy is below the device, whose blobs are to be kept
+    /// too, as [`crate::prefix::PrefixCache::keep_for`] does.
+    pub fn keep_for(&mut self, prompt: &PromptKeys, scope: &KeptFor) -> Vec<CheckpointId> {
+        let mut below = Vec::new();
         for e in self.entries.iter_mut().filter(|e| prompt.matches(e.tokens, e.key)) {
-            e.kept_for.add(request);
-            kept.push(e.id);
+            e.kept_for.add(scope);
+            if e.tier != ReuseSource::Device {
+                below.push(e.id);
+            }
         }
-        kept
+        below
     }
 
     fn slot_victim_among(

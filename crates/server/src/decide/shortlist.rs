@@ -525,7 +525,7 @@ async fn read_windows(
     text: usize,
     questions: &mut [Planned],
     mut prompts: Vec<(usize, Vec<Option<Rendered>>)>,
-    asker: &super::Asker,
+    class: ignis_core::types::RequestClass,
 ) -> u32 {
     let mut spent = 0u32;
     let windows = shared.texts[text].windows.len();
@@ -546,7 +546,7 @@ async fn read_windows(
                 items.push((1 + i, ready, Collect::RowsOnPrefix { must_claim }));
             }
         }
-        for (slot, reply) in led(server, items, asker).await {
+        for (slot, reply) in led(server, items, &super::Asker::new(class)).await {
             let rows = rows_of(reply);
             match slot {
                 0 => shared.texts[text].windows[w].rows = Some(rows),
@@ -815,7 +815,7 @@ pub(super) async fn answer_all(
     mut shared: Shared,
     calibration: LocateCalibration,
     model: Option<String>,
-    asker: &super::Asker,
+    class: ignis_core::types::RequestClass,
 ) -> (Vec<(usize, Answer, Summary)>, u32) {
     let mut spent: u32 = 0;
     let count = questions.len();
@@ -828,7 +828,7 @@ pub(super) async fn answer_all(
         }
     }
     for (text, prompts) in by_text {
-        spent = spent.saturating_add(read_windows(server, &mut shared, text, &mut questions, prompts, asker).await);
+        spent = spent.saturating_add(read_windows(server, &mut shared, text, &mut questions, prompts, class).await);
     }
 
     // 2. A fold's level 1: the heads' first five templates, or all of them,
@@ -885,7 +885,7 @@ pub(super) async fn answer_all(
             (index, ready, Collect::Step(step))
         })
         .collect();
-    for (index, reply) in in_waves(server, items, asker).await {
+    for (index, reply) in in_waves(server, items, &super::Asker::new(class)).await {
         let (_, kept, step) = steps.iter().find(|(i, _, _)| *i == index).expect("asked");
         let labels: Vec<String> = step.options.iter().map(|option| option.name.clone()).collect();
         match probabilities(&answer_of(reply), &labels) {
@@ -939,7 +939,7 @@ pub(super) async fn answer_all(
         members[index] = rows.members;
     }
     for (text, prompts) in second {
-        spent = spent.saturating_add(read_windows(server, &mut shared, text, &mut questions, prompts, asker).await);
+        spent = spent.saturating_add(read_windows(server, &mut shared, text, &mut questions, prompts, class).await);
     }
     for (index, question) in questions.iter_mut().enumerate() {
         let Some(text) = question.second.filter(|_| question.failure.is_none()) else {
@@ -1004,6 +1004,9 @@ pub(super) async fn answer_all(
     let reasoned = asked.iter().any(|&index| questions[index].reasoning.is_some());
     let together = group_width(server, steps.max().unwrap_or(1), reasoned);
     for group in asked.chunks(together) {
+        // GitHub #1030: what this group keeps is kept until its steps are
+        // answered; no later group claims it.
+        let asker = super::Asker::new(class);
         let mut leaders = Vec::new();
         let mut followers = Vec::new();
         for &index in group {
@@ -1018,7 +1021,7 @@ pub(super) async fn answer_all(
         let answered = {
             let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
             let leaders: Vec<_> = leaders.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
-            in_waves(server, leaders, asker).await
+            in_waves(server, leaders, &asker).await
         };
         take(answered, &mut replies);
         // GitHub #1012: the yes/no on each pick, once its `choice` has
@@ -1048,7 +1051,7 @@ pub(super) async fn answer_all(
             let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
             let followers: Vec<_> =
                 followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::StepOnPrefix(step_of(slot)))).collect();
-            in_waves(server, followers, asker).await
+            in_waves(server, followers, &asker).await
         };
         take(answered, &mut replies);
     }

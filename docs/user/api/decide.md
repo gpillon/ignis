@@ -739,10 +739,11 @@ several sentences a two-part answer needs.
   From 0.12.2 the questions of one request do not do this to each other,
   however many they are: only as many are asked together as the load's slots
   hold the prompts of, and each one's steps finish before the next ones' take
-  the slots. Nor do earlier requests' prompts, of either class: what a request
-  has kept holds its slots until it is answered, and theirs are given up
-  instead. What is left is other decisions answered at the same time, which
-  may hold every slot between them, and a KV pool short of pages. On a load that keeps no retained prefix (`--reuse-prompt off`,
+  the slots. Nor do earlier requests' prompts, of either class: what the
+  questions being asked have kept holds its slots until their steps are
+  answered, and theirs are given up instead. What is left is other decisions
+  answered at the same time, whose questions compete for the slots, and a KV
+  pool short of pages. On a load that keeps no retained prefix (`--reuse-prompt off`,
   or no slot) every one of these steps reads its whole prompt, and none is
   refused for it.
 - **Which reads are refused, and which are answered from a whole prompt.**

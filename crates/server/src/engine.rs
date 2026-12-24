@@ -85,8 +85,8 @@ enum Command {
         /// Asked of the request's first token (#518), when it has stop
         /// sequences.
         first_stop: Option<FirstTokenStop>,
-        /// The server's request it is asked for, which what it keeps is kept
-        /// for (GitHub #1030).
+        /// The scope it is asked in, which what it keeps is kept for (GitHub
+        /// #1030).
         kept_for: Option<ignis_core::kept::KeptFor>,
         reply: oneshot::Sender<Result<(RequestId, EventStream), SubmitError>>,
     },
@@ -521,9 +521,9 @@ impl Engine {
         self.send_submit(input, class, notes, first_stop, None).await
     }
 
-    /// [`Engine::submit_with_media`] for one of the prompts a request in
-    /// flight asks (GitHub #1030, ADR 0023): the retained state it leaves or
-    /// resumes from is kept until that request ends.
+    /// [`Engine::submit_with_media`] for a prompt asked in a scope
+    /// (GitHub #1030, ADR 0023): the retained state it leaves or resumes from
+    /// is kept while that scope is open.
     pub async fn submit_kept(
         &self,
         input: RequestInput,

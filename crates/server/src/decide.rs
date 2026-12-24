@@ -3547,10 +3547,6 @@ async fn serve(
     // engine does not load is refused like any other request.
     let (model, lane) = crate::api::split_model_lane(request.model.clone());
     let class = ignis_core::types::RequestClass::for_decision(lane);
-    // GitHub #1030: what its prompts keep is kept for it until it is dropped
-    // with this handler's future: answered, refused or its client gone.
-    let in_flight = ignis_core::kept::InFlight::new();
-    let asker = &Asker { class, kept_for: in_flight.kept_for() };
     // A model this engine does not load can never be served, so it is a
     // refusal of the whole request rather than N identical errors in N
     // answer slots — and it is checked here, before the first submit, for
@@ -3793,6 +3789,9 @@ async fn serve(
         .find(|&slot| prepared.get(slot).is_some_and(|question| question.kind == QuestionKind::Locate));
     let leads = |slot: usize| Some(slot) == first_asked || Some(slot) == first_vote;
     let mut replies: Vec<Option<Reply>> = (0..asked_questions + main_slots.len()).map(|_| None).collect();
+    // GitHub #1030: the followers claim what the leaders keep, and nothing
+    // after them does.
+    let asker = Asker::new(class);
     let (leaders, followers): (Vec<_>, Vec<_>) =
         main_slots.into_iter().zip(main_rendered).partition(|(slot, _)| leads(*slot));
     for (slot, ready) in leaders {
@@ -3800,13 +3799,14 @@ async fn serve(
         // prefix to share, but it is still one question's failure and not
         // the request's — the same slot an engine-full follower gets, and
         // the same one the sequential loop before #240 gave it.
-        replies[slot] = Some(alone(server, collect(slot), ready, asker).await);
+        replies[slot] = Some(alone(server, collect(slot), ready, &asker).await);
     }
     // The followers, in waves ([`in_waves`]).
     let followers = followers.into_iter().map(|(slot, ready)| (slot, ready, collect(slot))).collect();
-    for (slot, reply) in in_waves(server, followers, asker).await {
+    for (slot, reply) in in_waves(server, followers, &asker).await {
         replies[slot] = Some(reply);
     }
+    drop(asker);
 
     // GitHub #278: every shortlist, step by step.
     let mut shortlisted: BTreeMap<usize, (Answer, shortlist::Summary)> = BTreeMap::new();
@@ -3816,7 +3816,7 @@ async fn serve(
         (None, true) => None,
     };
     if let (Some(calibration), false) = (locate, shortlists.is_empty()) {
-        let (answered, spent) = shortlist::answer_all(server, shortlists, shared, calibration, model.clone(), asker).await;
+        let (answered, spent) = shortlist::answer_all(server, shortlists, shared, calibration, model.clone(), class).await;
         input_tokens = input_tokens.saturating_add(spent);
         for (slot, answer, summary) in answered {
             shortlisted.insert(slot, (answer, summary));
@@ -5371,11 +5371,19 @@ fn kept_reasoning(engine: &crate::engine::Engine, input: &ignis_core::types::Req
     }
 }
 
-/// Who asks a decision's prompts: its class, and the request in flight that
-/// what they keep is kept for (GitHub #1030).
+/// Asks some of a decision's prompts, those that claim what one another keep
+/// (GitHub #1030, ADR 0023): in the decision's class, and in a scope of their
+/// own. What they keep is not given up to anyone else until this is dropped,
+/// once they are answered or with the handler's future, its client gone.
 struct Asker {
     class: ignis_core::types::RequestClass,
-    kept_for: ignis_core::kept::KeptFor,
+    scope: ignis_core::kept::KeptScope,
+}
+
+impl Asker {
+    fn new(class: ignis_core::types::RequestClass) -> Self {
+        Self { class, scope: ignis_core::kept::KeptScope::new() }
+    }
 }
 
 /// Put one rendered question to the model and shape its answer.
@@ -5419,7 +5427,7 @@ async fn ask(
         _ => kept_block(&engine, &ready.input),
     };
     let submitted = match &ready.reasoned {
-        None => engine.submit_kept(ready.input.clone(), asker.class, ready.media, asker.kept_for.clone()).await,
+        None => engine.submit_kept(ready.input.clone(), asker.class, ready.media, asker.scope.kept_for()).await,
         Some(plan) => {
             let least = if collect.must_claim() { kept } else { 0 };
             let (tokens, closed, reused) = match write_reasoning(&engine, &ready.input, plan.think_end, asker, ready.media, asked, least).await {
@@ -5606,7 +5614,7 @@ async fn write_reasoning(
     least: u32,
 ) -> Wrote {
     use ignis_core::types::{FinishReason, SchedEvent};
-    let (id, mut events) = match engine.submit_kept(input.clone(), asker.class, media, asker.kept_for.clone()).await {
+    let (id, mut events) = match engine.submit_kept(input.clone(), asker.class, media, asker.scope.kept_for()).await {
         Ok(pair) => pair,
         Err(ignis_core::SubmitError::Full) => return Wrote::Full,
         Err(error) => return Wrote::Failed { answer: failed("submit_failed", format!("{error:?}")), written: 0 },
@@ -5665,7 +5673,7 @@ async fn submit_admitted(
     loop {
         let mut freed = engine.freed();
         freed.borrow_and_update();
-        match engine.submit_kept(input.clone(), asker.class, media, asker.kept_for.clone()).await {
+        match engine.submit_kept(input.clone(), asker.class, media, asker.scope.kept_for()).await {
             Err(ignis_core::SubmitError::Full) => {
                 if !matches!(tokio::time::timeout_at(deadline, freed.changed()).await, Ok(Ok(()))) {
                     return Err(ignis_core::SubmitError::Full);

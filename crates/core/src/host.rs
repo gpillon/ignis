@@ -217,7 +217,7 @@ pub struct RetainedKvRamEntry {
     pub tier: Tier,
     /// When its conversation last captured or claimed it.
     pub used_at: Instant,
-    /// The requests in flight it is kept for (GitHub #1030).
+    /// The scopes it is kept for (GitHub #1030).
     pub kept_for: Keepers,
     /// Requests that chose this blob and whose restore has not landed yet.
     /// A claimed entry is never discarded: the blob is the only copy of the
@@ -260,7 +260,7 @@ impl RetainedKvRamEntry {
 /// Where a retained KV-RAM entry stands in the discard order: lowest first.
 /// Class, then probation before protected, then least recently used — ADR
 /// 0023's order, with an Interactive entry idle past the TTL ranked as an
-/// Agent's probation entry (GitHub #190). One a request in flight keeps comes
+/// Agent's probation entry (GitHub #190). One kept for an open scope comes
 /// after all of them (GitHub #1030), so no retained newcomer displaces it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RetainedRank {
@@ -783,12 +783,16 @@ impl HostTier {
         self.evict_one().map(KvRamVictim::Live)
     }
 
-    /// Keep `blob`, if it is held here, for `request`, still in flight (GitHub
-    /// #1030).
-    pub fn keep_for(&mut self, blob: RetainedBlob, request: &KeptFor) {
+    /// Keep `blob`, if it is held here, for `scope` (GitHub #1030).
+    pub fn keep_for(&mut self, blob: RetainedBlob, scope: &KeptFor) {
         if let Some(entry) = self.retained.iter_mut().find(|e| e.blob == blob) {
-            entry.kept_for.add(request);
+            entry.kept_for.add(scope);
         }
+    }
+
+    /// Whom `blob` is kept for (GitHub #1030); nobody where it is not held.
+    pub fn keepers(&self, blob: RetainedBlob) -> Keepers {
+        self.retained.iter().find(|e| e.blob == blob).map(|e| e.kept_for.clone()).unwrap_or_default()
     }
 
     /// The conversation or burst behind `blob` used its device copy until
@@ -1240,24 +1244,24 @@ mod tests {
         assert!(tier.contains(1), "certain live work outlives retained state");
     }
 
-    /// GitHub #1030: what a request in flight keeps is displaced by no other
+    /// GitHub #1030: what is kept for an open scope is displaced by no other
     /// retained state, goes last of it for live work, and ranks by its class
-    /// again once that request ended.
+    /// again once that scope closed.
     #[test]
-    fn a_kept_blob_is_given_up_after_every_other_retained_one_until_its_request_ends() {
+    fn a_kept_blob_is_given_up_after_every_other_retained_one_until_its_scope_closes() {
         let now = Instant::now();
         let later = now + Duration::from_millis(1);
         let mut tier = HostTier::new(20);
         tier.capture_retained(retained_entry(1, RequestClass::Agent, 10, now)).unwrap();
         tier.capture_retained(retained_entry(2, RequestClass::Interactive, 10, now)).unwrap();
-        let request = crate::kept::InFlight::new();
-        tier.keep_for(ck(1), &request.kept_for());
+        let scope = crate::kept::KeptScope::new();
+        tier.keep_for(ck(1), &scope.kept_for());
 
         let room = |tier: &HostTier, bytes| tier.plan_retained_room(bytes, RequestClass::Interactive, later, later);
         assert_eq!((room(&tier, 10), room(&tier, 20)), (Some(vec![ck(2)]), None));
         assert!(!tier.retained_ranks_below(ck(1), RequestClass::Interactive, later, later));
         assert_eq!(tier.plan_live_room(20, later), Some(vec![ck(2), ck(1)]));
-        drop(request);
+        drop(scope);
         assert_eq!(room(&tier, 20), Some(vec![ck(1), ck(2)]));
     }
 

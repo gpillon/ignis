@@ -103,9 +103,14 @@ eight-agent run 51 of 52 checkpoint hits came back from host slots
 When no slot is free, the lowest-ranked retained state gives one up; when none
 can, the capture is skipped and the request runs without leaving reuse behind.
 From 0.12.2, what a [`/v1/decide`](../api/decide.md) request has kept is not
-given up for a slot until that request is answered, so a decision of many
-questions can take the slots of earlier conversations' prompts, which go to
-KV-RAM where it has room.
+given up to another request's need of a slot while a step of it still follows,
+at the latest until it is answered. Two limits: questions asked together that
+keep more than the slots hold give up their own, and a request short of KV
+pages can still take kept state, after all other retained state. Interactive
+use pays for it: a decision of many questions can take the slots of earlier
+conversations' prompts, which go to KV-RAM where it has room, and a
+conversation's turn that ends while the decision holds every slot may leave
+nothing to reuse, so the next one reads its prompt again.
 
 ## Where it lives: three tiers
 

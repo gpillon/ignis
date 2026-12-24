@@ -1025,20 +1025,29 @@ question is not answered from it. The message says which request it was:
 - **the step `found` is read from**, on any model, over the candidates the
   labelled `choice` kept.
 
-Retry the question. A request keeps its prompts until it is answered, whatever
-its class and whatever earlier requests left in the slots, and its questions
-are asked so as not to take each other's, so two causes are left:
+Retry the question. A prompt is kept while a step of its request still follows
+it, whatever the request's class and whatever earlier requests left in the
+slots, and a request asks its questions a few at a time, as many as the slots
+hold the prompts of. Two causes are left:
 
-- **other decisions at the same time** hold the slots: each keeps what it has
-  kept until it ends, so a long one can have a shorter one refused until then.
-  Retry once it is answered, ask fewer questions a request, or keep more slots
-  with `--reuse-retained-host`
+- **other decisions at the same time.** Each asks as many questions together
+  as if it had every slot, so two can need more slots than there are. One that
+  finds them all held by the other's questions keeps nothing, and one left
+  with a few gives up its own prompts for its next ones: either way, some of
+  its steps are refused. The slots come free each time a few questions are
+  answered, not only when the other decision ends, so a retry usually finds
+  some. If not, send one decision at a time, ask fewer questions a request, or
+  keep more slots with `--reuse-retained-host`
   ([a locate on Qwen4-35B-A3B](api/decide.md#a-locate-on-qwen4-35b-a3b));
-- **the KV pool is short of pages**: a request that needs them to run takes
+- **the KV pool is short of pages.** A request that needs them to run takes
   them from kept prompts once nothing else gives any.
 
+The cost is to interactive use: while a decision's questions hold the slots,
+the prompts earlier conversations left there go to KV-RAM where it has room,
+and a turn that ends meanwhile may leave nothing for the next one to reuse.
+
 `ignis_decide_follower_steps_total{step="found",prefix="lost"}` counts the
-second kind. The other `prefix="lost"` series are not all refusals:
+refused steps `found` is read from. The other `prefix="lost"` series are not all refusals:
 `step="reasoned"` counts reasoned questions, and `step="reading"` heads
 readings other than those records, that found their prompt gone and were
 **answered from the whole prompt**, which can answer differently

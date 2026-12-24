@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use ignis_core::checkpoint::ReuseSource;
-use ignis_core::kept::InFlight;
+use ignis_core::kept::KeptScope;
 use ignis_core::retained_slot::RetainedSkip;
 use ignis_core::types::{DecodeParams, RequestClass, RequestId, RequestInput, SchedEvent};
 use ignis_core::{ConcreteScheduler, MockCompute, Scheduler, SchedulerConfig};
@@ -536,7 +536,7 @@ fn the_servers_warm_up_request_takes_no_retained_slot() {
     );
 }
 
-// ── What a request in flight keeps (GitHub #1030, ADR 0023) ─────────────
+// ── What an open scope keeps (GitHub #1030, ADR 0023) ─────────────
 
 /// A 40-token prompt starting at `start`, its 35-token block the one thing it
 /// retains: one slot.
@@ -546,7 +546,7 @@ fn block(start: u32) -> RequestInput {
 
 /// Run `prompt` to its end, asked for `kept_for`, and say what it was told of
 /// slots it did not get.
-fn run_kept(sched: &mut ConcreteScheduler, prompt: RequestInput, class: RequestClass, by: &InFlight) -> (RequestId, Vec<RetainedSkip>) {
+fn run_kept(sched: &mut ConcreteScheduler, prompt: RequestInput, class: RequestClass, by: &KeptScope) -> (RequestId, Vec<RetainedSkip>) {
     let id = sched.submit(prompt, class).unwrap();
     sched.keep_for(id, by.kept_for());
     let events = run_to_idle(sched);
@@ -555,7 +555,7 @@ fn run_kept(sched: &mut ConcreteScheduler, prompt: RequestInput, class: RequestC
 }
 
 #[test]
-fn what_a_request_in_flight_keeps_outlives_interactive_prompts_and_goes_in_the_usual_order_after_it() {
+fn what_an_open_scope_keeps_outlives_interactive_prompts_and_goes_in_the_usual_order_once_it_closes() {
     let compute = Arc::new(MockCompute::with_sections(super::sections()));
     let mut sched = scheduler(compute.clone(), 2);
     let run = |sched: &mut ConcreteScheduler, start: u32| {
@@ -567,7 +567,7 @@ fn what_a_request_in_flight_keeps_outlives_interactive_prompts_and_goes_in_the_u
     let (first, _) = run(&mut sched, 1);
     let (second, _) = run(&mut sched, 1000);
 
-    let decision = InFlight::new();
+    let decision = KeptScope::new();
     let (a, _) = run_kept(&mut sched, block(2000), RequestClass::Agent, &decision);
     let (b, _) = run_kept(&mut sched, block(3000), RequestClass::Agent, &decision);
     let given_up = vec![(first, 32), (second, 32)];
@@ -578,7 +578,7 @@ fn what_a_request_in_flight_keeps_outlives_interactive_prompts_and_goes_in_the_u
     assert_eq!(skipped, vec![RetainedSkip::PublishNoSlot]);
     assert_eq!((compute.spilled_prefixes(), sched.retained_slots_in_use()), (given_up.clone(), 2));
 
-    // The request ended: its class ranks what it left again.
+    // The scope closed: its class ranks what it left again.
     drop(decision);
     let (c, skipped) = run(&mut sched, 5000);
     assert!(skipped.is_empty(), "{skipped:?}");
@@ -588,17 +588,17 @@ fn what_a_request_in_flight_keeps_outlives_interactive_prompts_and_goes_in_the_u
 }
 
 #[test]
-fn a_prompt_found_already_kept_is_kept_for_the_request_that_found_it() {
+fn a_prompt_found_already_kept_is_kept_for_the_scope_that_found_it() {
     let compute = Arc::new(MockCompute::with_sections(super::sections()));
     let mut sched = scheduler(compute.clone(), 2);
-    let ended = InFlight::new();
+    let ended = KeptScope::new();
     let (a, _) = run_kept(&mut sched, block(1), RequestClass::Agent, &ended);
     drop(ended);
     let interactive = sched.submit(block(1000), RequestClass::Interactive).unwrap();
     run_to_idle(&mut sched);
 
     // The retry claims what the first try left rather than publish it.
-    let retry = InFlight::new();
+    let retry = KeptScope::new();
     run_kept(&mut sched, block(1), RequestClass::Agent, &retry);
     sched.submit(block(2000), RequestClass::Interactive).unwrap();
     run_to_idle(&mut sched);
@@ -606,10 +606,10 @@ fn a_prompt_found_already_kept_is_kept_for_the_request_that_found_it() {
 }
 
 #[test]
-fn a_request_wider_than_the_slots_gives_up_its_own_oldest_and_never_anothers() {
+fn a_scope_wider_than_the_slots_gives_up_its_own_oldest_and_never_anothers() {
     let compute = Arc::new(MockCompute::with_sections(super::sections()));
     let mut sched = scheduler(compute.clone(), 3);
-    let (one, other) = (InFlight::new(), InFlight::new());
+    let (one, other) = (KeptScope::new(), KeptScope::new());
     let (theirs, _) = run_kept(&mut sched, block(1), RequestClass::Agent, &other);
     let (oldest, _) = run_kept(&mut sched, block(1000), RequestClass::Agent, &one);
     let (next, _) = run_kept(&mut sched, block(2000), RequestClass::Agent, &one);
@@ -642,7 +642,7 @@ fn a_live_request_short_of_pages_takes_a_kept_prompt_last_and_never_waits_for_it
         },
         compute.clone(),
     );
-    let decision = InFlight::new();
+    let decision = KeptScope::new();
     let (kept, _) = run_kept(&mut sched, block(1), RequestClass::Agent, &decision);
     let newer = sched.submit(block(1000), RequestClass::Interactive).unwrap();
     run_to_idle(&mut sched);
@@ -659,4 +659,103 @@ fn a_live_request_short_of_pages_takes_a_kept_prompt_last_and_never_waits_for_it
         assert_eq!(compute.spilled_prefixes(), given_up, "for {pages} pages of 8");
     }
     assert_eq!(compute.discarded_spilled_prefixes(), vec![(newer, 32)], "the kept one takes its room there");
+}
+
+/// Room for long prompts, and short ones overtaking them at nearly every chunk
+/// boundary.
+fn overtaking(compute: Arc<MockCompute>, retained_slots: u32) -> ConcreteScheduler {
+    ConcreteScheduler::with_config(
+        SchedulerConfig {
+            model: MODEL.into(),
+            retained_slots,
+            kv_capacity_pages: 10_000,
+            overtake_share: 0.999,
+            ..super::sections().scale(SchedulerConfig::default())
+        },
+        compute,
+    )
+}
+
+#[test]
+fn a_prompts_checkpoint_is_kept_from_its_capture_not_from_the_prompts_end() {
+    let compute = Arc::new(MockCompute::with_sections(super::sections()));
+    let mut sched = overtaking(compute.clone(), 2);
+    let decision = KeptScope::new();
+    let id = sched.submit(input(tokens(1, 6000), None, Some(37), 4), RequestClass::Agent).unwrap();
+    sched.keep_for(id, decision.kept_for());
+    while device_checkpoints(&sched).is_empty() {
+        assert!(!sched.is_idle(), "it captures one");
+        sched.advance();
+    }
+    assert_eq!(chunk_widths(&compute, id).iter().sum::<usize>(), 37, "the rest of it is still to be read");
+
+    // Another request asks a slot meanwhile.
+    let other = sched.submit(block(1000), RequestClass::Interactive).unwrap();
+    let mut events = Vec::new();
+    while !done(&events, other) {
+        events.extend(sched.advance());
+    }
+    assert!(chunk_widths(&compute, id).iter().sum::<usize>() < 6000, "it is still being read");
+    assert_eq!(skips(&events, other), vec![RetainedSkip::PublishNoSlot]);
+    assert_eq!((compute.spilled_checkpoints(), device_checkpoints(&sched)), (vec![], vec![id]));
+}
+
+#[test]
+fn a_checkpoint_a_prompt_resumed_from_is_kept_while_the_rest_of_it_is_read() {
+    let compute = Arc::new(MockCompute::with_sections(super::sections()));
+    let mut sched = overtaking(compute.clone(), 3);
+    let earlier = sched.submit(turn(1), RequestClass::Interactive).unwrap();
+    run_to_idle(&mut sched);
+
+    let decision = KeptScope::new();
+    let long = [tokens(1, 37), tokens(50_000, 6000)].concat();
+    let resumed = sched.submit(input(long, None, None, 4), RequestClass::Agent).unwrap();
+    sched.keep_for(resumed, decision.kept_for());
+    let first = sched.advance();
+    assert!(first.iter().any(|e| matches!(e, SchedEvent::StateReused { request, .. } if *request == resumed)), "{first:?}");
+
+    // One takes the free slot, the next needs another given up.
+    let others = [1000, 2000].map(|start| sched.submit(block(start), RequestClass::Interactive).unwrap());
+    let mut events = Vec::new();
+    while !others.iter().all(|&other| done(&events, other)) {
+        events.extend(sched.advance());
+    }
+    assert!(chunk_widths(&compute, resumed).iter().sum::<usize>() < 6000, "it is still being read");
+    assert_eq!((compute.spilled_checkpoints(), device_checkpoints(&sched)), (vec![], vec![earlier]));
+    assert_eq!(skips(&events, others[1]), vec![RetainedSkip::PublishNoSlot]);
+}
+
+#[test]
+fn a_kept_prefix_another_request_brings_back_from_kv_ram_is_kept_still() {
+    // Past the restore floor, so that a match in KV-RAM comes back.
+    const LONG: u32 = 1088;
+    let long = |question: u32| input([tokens(1, LONG), tokens(question, 40)].concat(), Some(LONG), None, 4);
+    let compute = Arc::new(MockCompute::with_sections(super::sections()));
+    let mut sched = ConcreteScheduler::with_config(
+        SchedulerConfig {
+            model: MODEL.into(),
+            retained_slots: 1,
+            kv_capacity_pages: 80,
+            host_capacity_bytes: 4 * super::sections().blob_bytes(LONG),
+            ..super::sections().scale(SchedulerConfig::default())
+        },
+        compute.clone(),
+    );
+    let decision = KeptScope::new();
+    let (kept, _) = run_kept(&mut sched, long(10_000), RequestClass::Agent, &decision);
+    // A live request that needs the whole pool sends it to KV-RAM.
+    sched.submit(input(tokens(90_000, 20), None, None, 80 * PAGE - 20), RequestClass::Interactive).unwrap();
+    run_to_idle(&mut sched);
+    assert_eq!(compute.spilled_prefixes(), vec![(kept, LONG)]);
+    sched.submit(long(20_000), RequestClass::Interactive).unwrap();
+    run_to_idle(&mut sched);
+    assert_eq!(compute.returned_prefixes(), vec![(kept, LONG)]);
+
+    let mut other = |start: u32| {
+        let id = sched.submit(block(start), RequestClass::Interactive).unwrap();
+        skips(&run_to_idle(&mut sched), id)
+    };
+    assert_eq!(other(3000), vec![RetainedSkip::PublishNoSlot], "the slot is the kept one's");
+    drop(decision);
+    assert_eq!(other(4000), vec![], "and any other's once it is not");
 }

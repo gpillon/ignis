@@ -147,7 +147,7 @@ pub struct PrefixEntry {
     /// from, and the backend holds no handle on it -- it lives as long as
     /// something stands on it.
     pub pages_only: bool,
-    /// The requests in flight its retention is kept for (GitHub #1030).
+    /// The scopes its retention is kept for (GitHub #1030).
     pub kept_for: Keepers,
 }
 
@@ -319,17 +319,19 @@ impl PrefixCache {
     }
 
     /// Register a retained prefix brought back from KV-RAM (GitHub #190) under
-    /// the key and length it was spilled with. It has no parent: a blob is a
-    /// whole head.
-    pub fn register_returned(&mut self, spilled: &SpilledPrefix) -> Option<(PrefixId, u32)> {
-        self.insert(
+    /// the key and length it was spilled with, kept for whom its blob is
+    /// (GitHub #1030). It has no parent: a blob is a whole head.
+    pub fn register_returned(&mut self, spilled: &SpilledPrefix, kept_for: Keepers) -> Option<(PrefixId, u32)> {
+        let registered = self.insert(
             spilled.publisher,
             spilled.key,
             spilled.length_tokens,
             &spilled.gdn,
             None,
             false,
-        )
+        )?;
+        self.entries.last_mut().expect("just registered").kept_for = kept_for;
+        Some(registered)
     }
 
     /// [`PrefixCache::register`] once the head is named: `length` whole pages
@@ -587,23 +589,24 @@ impl PrefixCache {
             .collect()
     }
 
-    /// Keep every entry `prompt` begins with for `request`, still in flight
-    /// (GitHub #1030), and name those whose copy is in KV-RAM.
-    pub fn keep_for(&mut self, prompt: &PromptKeys, request: &KeptFor) -> Vec<SpilledPrefixId> {
+    /// Keep every entry `prompt` begins with for `scope` (GitHub #1030), and
+    /// name those with a copy below the device, whose blobs are to be kept
+    /// too, as [`crate::checkpoint::CheckpointPool::keep_for`] does.
+    pub fn keep_for(&mut self, prompt: &PromptKeys, scope: &KeptFor) -> Vec<SpilledPrefixId> {
         for e in self.entries.iter_mut().filter(|e| !e.pages_only && prompt.matches(e.length_tokens, e.key)) {
-            e.kept_for.add(request);
+            e.kept_for.add(scope);
         }
         self.spilled.iter().filter(|s| prompt.matches(s.length_tokens, s.key)).map(|s| s.id).collect()
     }
 
-    /// Whether `entry` is a retained prefix a request in flight keeps.
+    /// Whether `entry` is a retained prefix kept for an open scope.
     pub fn is_kept(&self, entry: PrefixId) -> bool {
         self.entry(entry).is_some_and(|e| e.retained.is_some() && e.kept_for.any())
     }
 
     /// The least recently used reclaimable retained prefix — the first-victim
     /// path's choice among them (GitHub #188), or `None` when nothing can be
-    /// given up. One a request in flight keeps comes after every other
+    /// given up. One kept for an open scope comes after every other
     /// (GitHub #1030).
     pub fn lru_retained(&self) -> Option<PrefixId> {
         self.entries
@@ -622,15 +625,15 @@ impl PrefixCache {
     /// The page path's [`PrefixCache::lru_retained`] keeps #188's order, least
     /// recently used alone.
     ///
-    /// Never one a request in flight keeps (GitHub #1030).
+    /// Never one kept for an open scope (GitHub #1030).
     pub fn retained_slot_victim(&self) -> Option<PrefixId> {
         self.slot_victim_among(|e| !e.kept_for.any())
     }
 
-    /// [`PrefixCache::retained_slot_victim`] among those `request` alone
-    /// keeps: what it may give up of its own for what it keeps next.
-    pub fn own_slot_victim(&self, request: &KeptFor) -> Option<PrefixId> {
-        self.slot_victim_among(|e| e.kept_for.only(request))
+    /// [`PrefixCache::retained_slot_victim`] among those kept for `scope`
+    /// alone: what it may give up of its own for what it keeps next.
+    pub fn own_slot_victim(&self, scope: &KeptFor) -> Option<PrefixId> {
+        self.slot_victim_among(|e| e.kept_for.only(scope))
     }
 
     fn slot_victim_among(&self, candidate: impl Fn(&PrefixEntry) -> bool) -> Option<PrefixId> {
@@ -1631,7 +1634,7 @@ mod tests {
             .cloned()
             .expect("the same picture matches in KV-RAM");
         // And it comes back under the same name.
-        let (back, _) = cache.register_returned(&spilled).unwrap();
+        let (back, _) = cache.register_returned(&spilled, Keepers::default()).unwrap();
         assert!(cache.claim(&cache.keys(PromptContent::new(&tokens, &yours))).is_none());
         assert_eq!(cache.claim(&cache.keys(PromptContent::new(&tokens, &mine))).unwrap().id, back);
     }

@@ -24,7 +24,7 @@ met in this order, each step only as far as the one before fell short:
 
 1. Free pages.
 2. Retained state on the device, given up first (the first-victim pass), what
-   a decision in flight has kept last of it.
+   a decision has kept for a step still to come last of it.
 3. What requests still waiting for their admission claimed, when they rank
    below the entry ([below](#a-waiting-claim)), a KV-disk checkpoint's
    restore under way or landed last of them.

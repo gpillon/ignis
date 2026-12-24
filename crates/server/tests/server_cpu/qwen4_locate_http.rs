@@ -545,25 +545,51 @@ async fn the_questions_of_one_request_keep_their_own_prompts_at_any_lanes_and_sl
     }
 }
 
-/// The 27B's load over the mock, its eight lanes and `slots` retained slots.
-fn the_27bs_server(slots: u32) -> Server {
+/// The 27B's load over the mock, with `lanes` lanes (it loads with eight) and
+/// `slots` retained slots.
+fn the_27bs_server(lanes: usize, slots: u32) -> Server {
+    the_27bs_server_over(the_27b(), lanes, slots)
+}
+
+/// The mock, each of its prefills failing while the flag is up.
+struct Failing(Arc<MockCompute>, std::sync::atomic::AtomicBool);
+
+impl ignis_core::Compute for Failing {
+    fn prefill_step(&self, jobs: &[ignis_core::PrefillJob]) -> Result<Vec<ignis_core::PrefillOutcome>, ignis_core::ComputeError> {
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ignis_core::ComputeError::Kernel(-1));
+        }
+        self.0.prefill_step(jobs)
+    }
+
+    fn decode_step(&self, jobs: &[ignis_core::DecodeJob]) -> Result<Vec<ignis_core::DecodeOutcome>, ignis_core::ComputeError> {
+        self.0.decode_step(jobs)
+    }
+
+    fn blob_identity(&self) -> ignis_core::BlobIdentity {
+        self.0.blob_identity()
+    }
+}
+
+fn the_27bs_server_over(compute: Arc<dyn ignis_core::Compute>, lanes: usize, slots: u32) -> Server {
     let scheduler = ConcreteScheduler::with_config(
         SchedulerConfig {
             model: "test-model".into(),
-            max_in_flight: 8,
+            max_in_flight: lanes,
             retained_slots: slots,
             kv_capacity_pages: 1_000_000,
             ..SchedulerConfig::default()
         },
-        the_27b() as Arc<dyn ignis_core::Compute>,
+        compute,
     );
     Server::new(Engine::new(Box::new(scheduler)), Box::new(OpenerTemplate)).with_family(ModelFamily::Qwen38_27b).with_metrics()
 }
 
 /// `n` finished interactive conversations, each leaving its system block
-/// retained: tokens no other prompt has. How many found no slot for it.
-async fn interactive_prompts(server: &Server, n: u32) -> usize {
-    let mut skipped = 0;
+/// retained: tokens no other prompt has, the same ones each time it is
+/// called. How many found no slot for it, and how many found it still kept.
+async fn interactive_prompts(server: &Server, n: u32) -> [usize; 2] {
+    let [mut skipped, mut found] = [0, 0];
     let engine = server.active().text_engine().clone();
     for prompt in 0..n {
         let input = ignis_core::types::RequestInput {
@@ -581,22 +607,35 @@ async fn interactive_prompts(server: &Server, n: u32) -> usize {
             tokens: (0..64).map(|t| 1_000_000 + prompt * 64 + t).collect(),
             params: ignis_core::types::DecodeParams { max_tokens: Some(1), ..Default::default() },
         };
-        let (_, mut events) = engine.submit(input, ignis_core::types::RequestClass::Interactive).await.expect("admitted");
+        // A decision's own requests may hold every place for now.
+        let (_, mut events) = loop {
+            match engine.submit(input.clone(), ignis_core::types::RequestClass::Interactive).await {
+                Err(ignis_core::SubmitError::Full) => tokio::task::yield_now().await,
+                submitted => break submitted.expect("admitted"),
+            }
+        };
         while let Some(event) = events.recv().await {
             skipped += usize::from(matches!(event, ignis_core::types::SchedEvent::RetainedSlotSkipped { .. }));
+            found += usize::from(matches!(event, ignis_core::types::SchedEvent::PrefixReused { retained: true, .. }));
         }
     }
-    skipped
+    [skipped, found]
+}
+
+/// Whether `n` interactive prompts all take slots and hold them together.
+async fn hold_slots(server: &Server, n: u32) -> bool {
+    interactive_prompts(server, n).await == [0, 0] && interactive_prompts(server, n).await == [0, n as usize]
 }
 
 /// GitHub #1030 (ADR 0023): earlier interactive prompts hold every retained
 /// slot, and a decision, of the `agent` class by default, still finds every
-/// prompt it kept: what it keeps is not given up before it ends, whatever the
-/// class of what was there. Asked again it loses none either.
+/// prompt it kept: what it keeps is not given up to others, whatever the
+/// class of what was there, until no step of it follows. Asked again it loses
+/// none either.
 #[tokio::test]
 async fn a_decision_keeps_its_prompts_over_the_interactive_ones_that_fill_the_slots() {
-    let server = the_27bs_server(16);
-    assert_eq!(interactive_prompts(&server, 16).await, 0);
+    let server = the_27bs_server(8, 16);
+    assert!(hold_slots(&server, 16).await);
     let app = server.app();
     for (what, found) in [("the first try", [40, 0, 0]), ("a retry", [80, 0, 0])] {
         let (status, response) = decide(&app, &twenty_logs("")).await;
@@ -609,27 +648,65 @@ async fn a_decision_keeps_its_prompts_over_the_interactive_ones_that_fill_the_sl
 }
 
 /// GitHub #1030: what a decision kept is given up like any other prompt once
-/// it ended, here answered, or its client gone with its questions half asked.
+/// it ended: here answered, or with its questions half asked its client gone,
+/// or every later step ended by an error on the card.
 #[tokio::test]
 async fn a_decision_that_ended_gives_its_slots_up_to_interactive_prompts() {
-    let server = the_27bs_server(2);
+    let server = the_27bs_server(8, 2);
     let (status, response) = decide(&server.app(), &twenty_logs("")).await;
     assert_eq!((status, follower_steps(&server)[1]), (200, [40, 0, 0]), "{response}");
-    assert_eq!(interactive_prompts(&server, 2).await, 0, "after an answer");
+    assert!(hold_slots(&server, 2).await, "after an answer");
 
-    let server = the_27bs_server(2);
-    let app = server.app();
-    let begun = async {
-        while follower_steps(&server)[1][0] == 0 {
+    for failed in [false, true] {
+        let compute = Arc::new(Failing(the_27b(), false.into()));
+        let server = the_27bs_server_over(compute.clone(), 8, 2);
+        let app = server.app();
+        let asked = twenty_logs("");
+        let mut decision = Box::pin(decide(&app, &asked));
+        until_found(&server, 1, &mut decision).await;
+        if failed {
+            compute.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (status, response) = decision.await;
+            assert_eq!((status, response["answers"]["q19"]["code"].as_str()), (200, Some("engine_gave_up")), "{response}");
+            compute.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            drop(decision);
+        }
+        assert!(hold_slots(&server, 2).await, "failed: {failed}");
+    }
+}
+
+/// Run `decision` until `server` counts `steps` of its `found` steps as having
+/// claimed their prompt: it is still in flight, and goes no further until it
+/// is polled again.
+async fn until_found(server: &Server, steps: u64, decision: &mut std::pin::Pin<Box<impl Future<Output = (u16, JsonValue)>>>) {
+    let reached = async {
+        while follower_steps(server)[1][0] < steps {
             tokio::task::yield_now().await;
         }
     };
     tokio::select! {
         biased;
-        () = begun => {}
-        (status, response) = async { decide(&app, &twenty_logs("")).await } => panic!("ended before its client left: {status} {response}"),
+        () = reached => {}
+        (status, response) = decision => panic!("ended before it was stopped: {status} {response}"),
     }
-    assert_eq!(interactive_prompts(&server, 2).await, 0, "after its client left");
+}
+
+/// GitHub #1030: what a group of a decision's questions kept is given up like
+/// any other prompt once that group's steps are answered, the decision still
+/// in flight: over two lanes its questions go two at a time, and halfway
+/// through, what they kept would hold all eight slots were it kept to the
+/// end. The decision, taken up again, loses none of its own.
+#[tokio::test]
+async fn the_slots_a_finished_group_of_questions_held_go_to_others_while_the_decision_runs() {
+    let server = the_27bs_server(2, 8);
+    let app = server.app();
+    let asked = twenty_logs("");
+    let mut decision = Box::pin(decide(&app, &asked));
+    until_found(&server, 20, &mut decision).await;
+    assert!(hold_slots(&server, 4).await, "beside what the group being asked keeps");
+    let (status, response) = decision.await;
+    assert_eq!((status, follower_steps(&server)[1]), (200, [40, 0, 0]), "{response}");
 }
 
 /// GitHub #1030: two decisions at once, each wider than the slots, neither
@@ -638,7 +715,7 @@ async fn a_decision_that_ended_gives_its_slots_up_to_interactive_prompts() {
 /// it needs.
 #[tokio::test]
 async fn decisions_that_fill_the_slots_between_them_answer_or_refuse_and_never_wait() {
-    let server = the_27bs_server(2);
+    let server = the_27bs_server(8, 2);
     let app = server.app();
     let asked = twenty_logs("");
     let other = asked.replace("which one failed", "which one was evicted").replace("on node", "at host");

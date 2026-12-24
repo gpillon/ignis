@@ -220,8 +220,8 @@ pub struct Request {
     /// a single point in its prompt, and a second capture would be a second
     /// image of state that has since moved on.
     pub checkpoint_captured: bool,
-    /// The request of the server's this one is asked for (GitHub #1030), which
-    /// the retained state its prompt begins with is kept for until it ends.
+    /// The scope this request is asked in (GitHub #1030), which the retained
+    /// state its prompt begins with is kept for while it is open.
     pub kept_for: Option<crate::kept::KeptFor>,
     /// The tiers this request's look found nothing retained in, by kind: the
     /// checkpoint lookup's (GitHub #190) and the prefix walk's (#222),

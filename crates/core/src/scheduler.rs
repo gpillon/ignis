@@ -1156,10 +1156,9 @@ pub trait Scheduler: Send {
         Vec::new()
     }
 
-    /// `request`, just submitted, is one of those a server's request asks:
-    /// the retained state its prompt leaves or resumes from is not given up
-    /// for a retained slot while that one is in flight (GitHub #1030, ADR
-    /// 0023).
+    /// `request`, just submitted, is asked in the scope `kept_for` names: the
+    /// retained state its prompt leaves or resumes from is not given up for a
+    /// retained slot while that scope is open (GitHub #1030, ADR 0023).
     ///
     /// The default keeps nothing for it: a scheduler with no retained state
     /// has none to give up.

@@ -502,5 +502,8 @@ impl ConcreteScheduler {
                 r.resources.kv_pages = r.resources.kv_pages.saturating_sub(m.pages);
             }
         }
+        // GitHub #1030: a claimed checkpoint is held only until the first
+        // chunk, so what is claimed is kept from here.
+        self.keep_matches(i, &keys);
     }
 }
