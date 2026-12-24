@@ -122,7 +122,8 @@ the stronger evidence.
 - The 27B answers every question. Qwen4-35B-A3B and Flash-Next answer, from
   0.12.2, all but a `box` read off the attention heads, and on Flash-Next a
   `locate` and a `point` read off them; Qwen4-35B-A3B's heads answer a
-  `point` on an image of at least its file's size, and a `locate` over logs
+  `point` on an image of at least its file's size or on a smaller one the
+  server enlarges to it, down to a floor by file, and a `locate` over logs
   and records, prose aside
   ([which models answer](../api/decide.md#which-models-answer)).
 

@@ -266,6 +266,11 @@ and 4,096 px. The NVFP4 file missed at 2,048 px (228 of 240 buttons against
 230), where the model's NVFP4 file passes, so it answers from 6,400 cells
 where that one answers from 4,096
 ([the study](../../findings/2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md)).
+A smaller image the server enlarges to 6,400 cells for them, from 2,304 cells
+(a 1,536 px square) on the trellis file and 2,040 (1,920 by 1,080 px) on the
+NVFP4 file, each file read at that size on fresh scenes of its own (236 and
+234 of 240 buttons against the chain's 221 and 202;
+[the route test](../../findings/2026-12-24-qwen4-35b-a3bs-heads-answer-a-point-on-an-image-the-server-enlarges.md)).
 A `box` is the digit chain's. A `locate` reads, on its standard file's heads,
 `found` rule and cut, what the same check passed on each file, on the fresh
 sets its standard files were judged on: on the trellis file records alone, to

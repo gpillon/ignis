@@ -1916,6 +1916,32 @@ fn cells_text(cells: u32) -> String {
     text
 }
 
+/// The undetermined option a question asks for itself, `hidden` or `answer`
+/// (GitHub #1000), which no attention head reads.
+fn own_undetermined_option(id: &str, asked: &Question) -> Result<Option<Undetermined>, Refusal> {
+    let own = asked.undetermined.as_deref().map(|text| parse_undetermined(text, &format!("question {id:?}"))).transpose()?;
+    Ok(own.filter(|setting| matches!(setting, Undetermined::Hidden | Undetermined::Answer)))
+}
+
+/// The enlargement `question`'s image gets (GitHub #1027): its file's, for a
+/// question its heads answer. None for one that names no `method` and asks
+/// for the undetermined option itself: the heads do not read the option, so
+/// under the head size it is the digit chain's, on the image as sent.
+fn enlargement_for(
+    id: &str,
+    asked: &Question,
+    question: &PreparedQuestion,
+) -> Result<Option<ignis_core::pointing::Enlargement>, Refusal> {
+    let named = asked.method.is_some();
+    if !named && own_undetermined_option(id, asked)?.is_some() {
+        return Ok(None);
+    }
+    Ok(question
+        .head
+        .and_then(|calibration| served_for(calibration, question.kind))
+        .and_then(|served| served.enlargement(named)))
+}
+
 /// GitHub #1011: whether a head question over an image of `cells` image
 /// cells is read off the heads (`Ok(true)`) or, asked with no `method`, by
 /// the digit chain (`Ok(false)`) — the image under the size the loaded
@@ -1941,11 +1967,8 @@ fn head_size(
     let cells = u32::try_from(cells).unwrap_or(u32::MAX);
     let primitive = question.kind.primitive().label();
     if served.answers(cells, named) {
-        let own = asked.undetermined.as_deref().map(|text| parse_undetermined(text, &format!("question {id:?}"))).transpose()?;
-        return match own {
-            Some(setting @ (Undetermined::Hidden | Undetermined::Answer)) if !named && served.is_sized() => {
-                Err(heads_read_no_value(id, primitive, setting))
-            }
+        return match own_undetermined_option(id, asked)? {
+            Some(setting) if !named && served.is_sized() => Err(heads_read_no_value(id, primitive, setting)),
             _ => Ok(true),
         };
     }
@@ -3291,7 +3314,7 @@ Eight primitives. Read at one position: `noul` (yes/no, answered with the probab
 
 A `locate` names the **segment** of a JSON `state` the instruction asks for -- a line of a string, split on `\\n`, or an element of an array, `within` an optional JSON Pointer -- without writing anything into the state and without generating. By default (`method: shortlist`, ADR 0042) the loaded artifact's calibrated attention heads narrow the text to a few candidates and a labelled `choice` decides among them, and the text may be far longer than the context: prose and record arrays are read in windows of at most 200,000 keys, each with a content-free baseline. `kind` names the reading -- `auto` (default: `records` for an array of JSON objects, else `log` when the fold of its first 2,000 segments with content puts at least half of them in shared templates, else `prose`), `log`, `prose` or `records` -- and `compression` whether a log is folded into templates first (`template_fold`, the default for `log`: no long prefill) or read as it is (`none`, the default for prose and records). `method: vote` is the head vote of ADR 0041, unchanged, over at most the span it was measured on (`locate_too_long`). The answer names the resolved `kind`, `method` and `compression`; the segment's index into the state as sent, its `value`, a `confidence` and a `ranking` (the `choice`'s probabilities -- not calibrated), and `pointers`: every candidate at a share of 0.05 or more, the pick first. `found` (on `log` + `template_fold`, `prose` + `none`, `records` + `none`) says whether the text answers at all: below 0.5 the answer names no segment and keeps its ranking. On Qwen4-35B-A3B a file serves the kinds its study passed, each up to the length it was measured on and in one window, and reads `found` by the rule and the cut chosen for that kind and file (the `ignis.decide.locate` start event names them; the configuration moves each cut and length); a kind served with no `found` always names a segment, and the head vote and a reasoned `locate` are refused. Every prefill -- windows, their content-free baselines, a fold's levels, the `choice`s -- is counted in `usage.input_tokens`.
 
-A `point` is answered **in one pass** by default (ADR 0038): the prefill that forces its `{\"x\":` reads the loaded artifact's calibrated heads over the image and the server turns their maps into an answer, with no decode round (`method: head`). The pointing head names which object -- its `region.share` is the confidence to act on, and a near-flat map (about 0.03) is nothing found -- and the head set outlines it: the point is the centre of the object's `extent`, which the answer carries as `x0`, `y0`, `x1`, `y1` in pixels of the submitted image. Its `uncertainty` is one image token per axis. A load calibrated with the pointing head alone answers without `extent`, at the part of the object that head reads. `\"method\": \"chain\"` asks for the digit chain instead -- finer than one token, with a per-digit trace -- and a load with no calibrated head answers every `point` by chain. Where a file's heads were measured to pass from an image size (Qwen4-35B-A3B's, from 4,096 or 6,400 image cells, the image's merged tokens, up to 16,384), a `point` with no `method` on an image outside it is the chain's, and one that asks for `\"method\": \"head\"` over it is refused (`image_outside_head_size`).
+A `point` is answered **in one pass** by default (ADR 0038): the prefill that forces its `{\"x\":` reads the loaded artifact's calibrated heads over the image and the server turns their maps into an answer, with no decode round (`method: head`). The pointing head names which object -- its `region.share` is the confidence to act on, and a near-flat map (about 0.03) is nothing found -- and the head set outlines it: the point is the centre of the object's `extent`, which the answer carries as `x0`, `y0`, `x1`, `y1` in pixels of the submitted image. Its `uncertainty` is one image token per axis. A load calibrated with the pointing head alone answers without `extent`, at the part of the object that head reads. `\"method\": \"chain\"` asks for the digit chain instead -- finer than one token, with a per-digit trace -- and a load with no calibrated head answers every `point` by chain. Where a file's heads were measured to pass from an image size (Qwen4-35B-A3B's, from 4,096 or 6,400 image cells, the image's merged tokens, up to 16,384), the server enlarges a smaller image to that size for the `point` alone, from a floor of the file's own (2,304 or 2,040 cells, `model.point_enlarge_cells`), and the answer stays in the submitted image's pixels, at the time and the prompt tokens of the enlarged image. On an image under the floor or past 16,384 cells, on one the load has no room to enlarge, and, under the head size, where the question sets its own `undetermined` to `hidden` or `answer`, a `point` with no `method` is the chain's; one that asks for `\"method\": \"head\"` over an image outside those sizes, or with no room for it enlarged, is refused (`image_outside_head_size`, or `context_exceeded` where the text and the enlarged image pass the context together).
 
 A `box` answers with the digit chain unless it asks for `\"method\": \"head\"`: the same extent, read in the same one pass, in the same pixels and 0-999 scale as the chain's, with one image token of `uncertainty` per edge and no `digits`. A load without a head set refuses a head `box`. Every point and box answer names its `method`.
 
@@ -3309,7 +3332,7 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
         (status = 200, description = "One answer per question, under the ids the caller chose.", body = DecideResponse),
         (status = 400, description = "The loaded model serves no `/v1/decide` (`model_unsupported`), naming it: a model with no readouts. Every text model has them: the 27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next.", body = crate::api::ApiError),
         (status = 401, description = "The server was started with `--server-api-key` and the request carried no matching bearer token.", body = crate::api::ApiError),
-        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set or none admitted), or `head` asked of a `point` or `box` over an image outside the size the loaded file's heads answer from, in image cells (`image_outside_head_size`), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`), or the loaded artifact's calibration does not serve it (GitHub #1012): a kind it serves no way (`locate_kind_unserved`, naming the kinds it serves), a compression it does not serve that kind with (`compression_unsupported`), the head vote where it serves none (`locate_vote_unserved`), a target with more segments than its kind is served to, or a text past the one window its heads read in, a fold's level 2 included (`locate_too_long`), or a reasoning effort where its `found` was measured on unreasoned steps (`locate_uncalibrated_after_reasoning`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate`, or `hidden` or `answer` on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `point` or `box` asked of the heads by name or on a `locate` by the vote where the loaded artifact's calibration does not admit its heads after a reasoning (`heads_uncalibrated_after_reasoning`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
+        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set or none admitted), or `head` asked of a `point` or `box` over an image outside the sizes the loaded file's heads answer, as it is or enlarged, in image cells, or one the load's vision budget has no room to enlarge (`image_outside_head_size`), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`), or the loaded artifact's calibration does not serve it (GitHub #1012): a kind it serves no way (`locate_kind_unserved`, naming the kinds it serves), a compression it does not serve that kind with (`compression_unsupported`), the head vote where it serves none (`locate_vote_unserved`), a target with more segments than its kind is served to, or a text past the one window its heads read in, a fold's level 2 included (`locate_too_long`), or a reasoning effort where its `found` was measured on unreasoned steps (`locate_uncalibrated_after_reasoning`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate`, or `hidden` or `answer` on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `point` or `box` asked of the heads by name or on a `locate` by the vote where the loaded artifact's calibration does not admit its heads after a reasoning (`heads_uncalibrated_after_reasoning`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
             body = crate::api::ApiError),
         (status = 409, description = "The model that would serve the decision is the image model: the one loaded, with no `model` naming a text model to switch to, or the one `model` names (`model_kind_mismatch`).", body = crate::api::ApiError),
         (status = 503, description = "The engine is at capacity and the request was not admitted; or a model switch is under way (`model_switching`, with `Retry-After`); or the model was unloaded, while idle or on request, and loading it again failed (`model_load_failed`); or the server began to stop while the request waited for a switch or a load (`server_stopping`, with `Retry-After`).", body = crate::api::ApiError),
@@ -3619,7 +3642,12 @@ async fn serve(
     // the first question under each system text needs them: the rest share
     // its prompt up to the end of the state, so they claim the fan-out's head,
     // which covers every one of those ends, and their run ends are its keys.
+    // GitHub #1027: a question over the image enlarged shares no state with
+    // one over it as sent, so whether it was enlarged is part of the key.
     let mut systems = std::collections::BTreeSet::new();
+    // The enlargements that did not take this request's image, every
+    // question's alike: the questions after ask for none.
+    let mut not_enlarging: Vec<ignis_core::pointing::Enlargement> = Vec::new();
     // GitHub #1011: the questions the size of their image gave to the chain,
     // each prepared as the chain's, put in place once every one is rendered.
     let mut to_the_chain: Vec<(usize, PreparedQuestion)> = Vec::new();
@@ -3652,31 +3680,33 @@ async fn serve(
                 }
             },
             _ => {
-                // GitHub #270: a part end costs a render and a tokenization of the
-                // head, so only the first question under each system text asks for
-                // them: the others share the state and claim the fan-out's head,
-                // which covers every end.
-                let system = question.prompt_kind().system_text(question.digits);
-                let first_of_kind = systems.insert(system.clone());
-                let part_ends = first_of_kind && matches!(evidence, Evidence::Parts(_));
                 let (id, asked) = &request.questions.entries()[slot];
                 // GitHub #1027: an image under the file's head size that its
                 // heads answer enlarged is enlarged here, for this question's
                 // own prompt and no other's.
-                let enlargement = question
-                    .head
-                    .and_then(|calibration| served_for(calibration, question.kind))
-                    .and_then(|served| served.enlargement(asked.method.is_some()));
+                let enlargement = enlargement_for(id, asked, question)?.filter(|enlargement| !not_enlarging.contains(enlargement));
+                // GitHub #270: a part end costs a render and a tokenization of the
+                // head, so only the first question under each system text and
+                // image asks for them: the others share the state and claim the
+                // fan-out's head, which covers every end.
+                let has_parts = matches!(evidence, Evidence::Parts(_));
+                let mut state = (question.prompt_kind().system_text(question.digits), enlargement.is_some());
+                let part_ends = has_parts && !systems.contains(&state);
                 let ready = render(server, &evidence, question, model.clone(), part_ends, enlargement).await;
                 // The enlarged image's tokens may be what passes the context,
                 // where the image as sent fits: with no `method` it is the
                 // chain's, as on an image the budgets have no room to enlarge.
                 let mut ready = match ready {
                     Err(refusal) if enlargement.is_some() && asked.method.is_none() && refusal.code == "context_exceeded" => {
+                        state.1 = false;
                         render(server, &evidence, question, model.clone(), part_ends, None).await?
                     }
                     ready => ready?,
                 };
+                if state.1 && !ready.media.is_some_and(|media| media.enlarged) {
+                    not_enlarging.extend(enlargement);
+                    state.1 = false;
+                }
                 // GitHub #1011: a file's heads answer from a size, counted in
                 // the cells of the image as prepared, which only the render
                 // knows. A question its image gives to the chain is the
@@ -3687,14 +3717,16 @@ async fn serve(
                 if let (Some(calibration), Some((rows, cols))) = (question.head, ready.grid) {
                     if !head_size(id, asked, question, calibration, rows * cols)? {
                         let chain = to_the_chains_question(id, asked, &server.active().alphabet, &encode, &undetermined, question)?;
-                        if first_of_kind {
-                            systems.remove(&system);
-                        }
-                        let first_of_kind = systems.insert(chain.prompt_kind().system_text(chain.digits));
-                        let part_ends = first_of_kind && matches!(evidence, Evidence::Parts(_));
+                        state = (chain.prompt_kind().system_text(chain.digits), false);
+                        let part_ends = has_parts && !systems.contains(&state);
                         ready = render(server, &evidence, &chain, model.clone(), part_ends, None).await?;
                         to_the_chain.push((slot, chain));
                     }
+                }
+                // An image that was not enlarged after all may share its
+                // state with a question before, whose ends are then its own.
+                if !systems.insert(state) {
+                    ready.part_ends.clear();
                 }
                 main.push((slot, ready));
                 plans.push(None);

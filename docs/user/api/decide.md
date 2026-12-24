@@ -38,8 +38,8 @@ refused, never truncated, since a constraint silently narrowed is a wrong
 answer that looks like a right one. `number` reads a number digit by digit into
 a field of fixed width, and `point` and `box` two or four of those; a `point`
 is a digit chain only when asked for with `"method": "chain"`, on a load with
-no calibrated pointing head, or, from 0.12.2, on an image under the size a
-file's heads answer from
+no calibrated pointing head, or, from 0.12.2, on an image outside the sizes a
+file's heads answer, as it is or enlarged
 ([Qwen4-35B-A3B's](#pointing-from-the-heads-on-qwen4-35b-a3b)), and a `box`
 may be asked for with `"method": "head"` instead where a file's head box was
 admitted. `scalar` adds the closing brace to the alphabet, so
@@ -168,7 +168,10 @@ chain's, and one asked of the heads is refused
 `422 heads_uncalibrated_after_reasoning`. As on the 27B, a question the heads
 answer refuses its own `undetermined: hidden` or `answer` (`422
 undetermined_unsupported`), and the request's value and the server's pass it
-by; a `point` the chain answers takes them as any chain answer does.
+by; a `point` the chain answers takes them as any chain answer does. On an
+image under the head size, a `point` that sets its own `undetermined` to
+`hidden` or `answer` and names no `method` is the chain's, on the image as
+you sent it.
 
 The sizes are the load's `model.point_head_cells`, `model.point_enlarge_cells`
 and `model.box_head_cells`
@@ -181,7 +184,7 @@ calibration serves: no Qwen4-35B-A3B file serves a head `box`, so there
 largest image is the file's own, 16,384 cells, the largest size measured: a
 field set past it refuses the load, naming the field and the bound, and so
 does an enlarging floor set under the file's own, the smallest that passed
-([troubleshooting](../troubleshooting.md#a-load-refuses-a-head-size-past-the-largest-measured)).
+([troubleshooting](../troubleshooting.md#a-load-refuses-a-head-size-past-the-largest-measured-or-an-enlarging-floor-under-the-smallest)).
 On a file with no calibrated heads, and on a load without vision, they do
 nothing.
 The load says the heads and the sizes at start, on
@@ -229,9 +232,14 @@ cost, and only for that question:
   share its prefill with the `point`, and neither does a chat over the same
   image; two `point`s the heads answer share the enlarged one, in one request
   or in two.
-- **Room.** Where the load's `vision.max_tokens`, its context or the request's
-  other images leave no room for the enlarged image, the image is read as you
-  sent it, by the chain; asked of the heads by name it is refused, saying so.
+- **Room.** Where the load's `vision.max_tokens` or the request's other images
+  leave no room for the enlarged image, or the text beside it and the
+  enlarged image pass the context together, a `point` with no `method` is read
+  on the image as you sent it, by the chain, and its answer says
+  `"method": "chain"`. Asked of the heads by name it is refused: with no room
+  in the vision budget, `422 image_outside_head_size`, which says so; past the
+  context, `422 context_exceeded`, which gives the prompt's tokens and the
+  context and does not name the enlargement.
 
 Name `"method": "chain"` for the faster answer. To turn the enlargement off
 for every request, set `model.point_enlarge_cells` to the file's head size:
@@ -254,8 +262,10 @@ an RTX 5090 in a release build, the host shared with other work:
 | Uncensored NVFP4, 1,920 by 1,080 px | 234 / 202 | 240 / 238 | 1.31 / 0.50 s |
 
 The standard files' floors pass by one button each, within what another set
-of scenes could move. The scenes are drawn, not
-screenshots.
+of scenes could move. The sizes between a file's floor and its head size are
+served on the floor's measurement: a 1,536 px square on the NVFP4 file was
+read by this route on 60 scenes only, 57 buttons inside, where the floor's
+share would be 58. The scenes are drawn, not screenshots.
 
 ## When the evidence does not settle the question
 

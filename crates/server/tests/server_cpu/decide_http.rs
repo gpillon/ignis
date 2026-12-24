@@ -2739,6 +2739,11 @@ fn qwen4_server_to_4096(compute: Arc<MockCompute>) -> Server {
 
 /// [`qwen4_server_to_4096`] with a request's vision budget `max_vision_tokens`.
 fn qwen4_server_within(compute: Arc<MockCompute>, max_vision_tokens: u64) -> Server {
+    qwen4_seeing(server(compute), max_vision_tokens)
+}
+
+/// `server` as [`qwen4_server_within`] has it see.
+fn qwen4_seeing(server: Server, max_vision_tokens: u64) -> Server {
     use ignis_server::media::{MediaAcquirer, MediaPolicy};
     use support::media::processor;
     let limits = ignis_artifact::vision::ProcessorOptions {
@@ -2749,7 +2754,7 @@ fn qwen4_server_within(compute: Arc<MockCompute>, max_vision_tokens: u64) -> Ser
         max_raw_patches: 1 << 18,
         max_vision_tokens,
     };
-    server(compute)
+    server
         .with_request_timeout(std::time::Duration::from_secs(30))
         .with_media(Arc::new(MediaAcquirer::new(Arc::new(processor(limits.clone())), limits, MediaPolicy::new(false, 1 << 22))))
         .with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b)
@@ -3094,6 +3099,58 @@ async fn on_qwen4_an_image_the_budget_cannot_hold_enlarged_is_the_chains() {
     assert_eq!((status, response["answers"]["where"]["method"].as_str()), (200, Some("chain")), "{response}");
     let jobs: Vec<_> = compute.prefill_calls().into_iter().flatten().collect();
     assert_eq!(jobs[0].multimodal.as_ref().expect("images").media.len(), 2, "both images are in the prompt");
+}
+
+/// A `point` that sets its own `undetermined` to `hidden` or `answer` and
+/// names no `method` is not enlarged for: under the head size it is the
+/// chain's, on the image as sent, with the chain's "no value" share, from the
+/// enlarging floor up as under it. At the head size, where the heads answer
+/// the image as it is, it is refused as before.
+#[tokio::test]
+async fn on_qwen4_a_point_with_its_own_undetermined_option_under_the_head_size_is_the_chains() {
+    for setting in ["hidden", "answer"] {
+        let own = format!(r#""where":{{"type":"point","instructions":"the button","undetermined":"{setting}"}}"#);
+        for (side, cells) in [(1440, 45), (1472, 46), (2016, 63)] {
+            let compute = qwen4_compute(QWEN4_NVFP4);
+            let app = qwen4_server_to_4096(compute.clone()).app();
+            let (status, response) = decide(&app, &point_over_image(side, side, &own)).await;
+            let answer = &response["answers"]["where"];
+            assert_eq!((status, &answer["method"]), (200, &json!("chain")), "{setting}, {side} px: {response}");
+            assert!(answer["undetermined"].is_f64(), "{setting}, {side} px: {answer}");
+            assert_eq!(images_asked(&compute)[0].0, (cells, cells), "{setting}: the image as sent");
+        }
+        let app = qwen4_server_to_4096(qwen4_compute(QWEN4_NVFP4)).app();
+        let (status, response) = decide(&app, &point_over_image(2048, 2048, &own)).await;
+        assert_eq!((status, response["error"]["code"].as_str()), (422, Some("undetermined_unsupported")), "{response}");
+    }
+}
+
+/// Where the text beside the image and the image enlarged pass the context
+/// together, and the image as sent fits: a `point` with no `method` is the
+/// chain's, on the image as sent, and one asked of the heads by name is
+/// refused `context_exceeded`, before any prefill.
+#[tokio::test]
+async fn on_qwen4_a_context_with_no_room_for_the_image_enlarged_gives_it_to_the_chain() {
+    // 1,472 px square is 2,116 image cells, 4,096 enlarged.
+    let context = 4_096;
+    let ask = async |compute: &Arc<MockCompute>, method: &str| {
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig { model: MODEL.into(), max_sequence_tokens: context, ..SchedulerConfig::default() },
+            compute.clone(),
+        );
+        let server = qwen4_seeing(Server::new(Engine::new(Box::new(scheduler)), Box::new(DecidingTemplate)), 1 << 16);
+        let question = format!(r#""where":{{"type":"point","instructions":"the button"{method}}}"#);
+        decide(&server.app(), &point_over_image(1472, 1472, &question)).await
+    };
+    let compute = qwen4_compute(QWEN4_NVFP4);
+    let (status, response) = ask(&compute, "").await;
+    assert_eq!((status, response["answers"]["where"]["method"].as_str()), (200, Some("chain")), "{response}");
+    assert_eq!(images_asked(&compute)[0].0, (46, 46), "the image as sent");
+
+    let compute = qwen4_compute(QWEN4_NVFP4);
+    let (status, response) = ask(&compute, r#","method":"head""#).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("context_exceeded")), "{response}");
+    assert!(compute.prefill_calls().is_empty(), "refused before any prefill");
 }
 
 /// What the attention past 2,051 keys gives Qwen4-35B-A3B's readout: `-inf`

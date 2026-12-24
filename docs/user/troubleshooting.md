@@ -964,9 +964,12 @@ ask for `"method": "chain"`, or leave `method` out: on an image the heads do
 not answer, the digit chain does. A message that names the load's vision
 budget is about an image of a size the heads answer, which the load has no
 room for enlarged: raise `vision.max_tokens`, send fewer images, or ask for
-the chain ([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).
+the chain. Where the enlarged image fits that budget and passes the context
+with the text beside it, the refusal is `context_exceeded` instead: shorten
+the text, raise `model.max_context`, or ask for the chain
+([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).
 
-### A load refuses a head size past the largest measured
+### A load refuses a head size past the largest measured, or an enlarging floor under the smallest
 
 From 0.12.2. ERROR `ignis.config.head_cells_unmeasured`: "`model.point_head_cells`
 is … image cells, past the 16384 the loaded file's heads were measured to

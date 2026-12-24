@@ -132,6 +132,8 @@ pub struct MediaStats {
     /// *submitted*, which the engine neither knows nor needs — the engine
     /// sees patches.
     pub source_pixels: Option<(u32, u32)>,
+    /// Whether that first item was prepared enlarged (GitHub #1027).
+    pub enlarged: bool,
 }
 
 /// Turns one image's acquired bytes into its prepared patches — the unit of
@@ -1046,6 +1048,7 @@ impl MediaAcquirer {
             dropped_items: dropped as u32,
             dropped_vision_tokens: weights[..dropped].iter().map(|w| w.vision_tokens).sum(),
             dropped_bytes: weights[..dropped].iter().map(|w| w.bytes).sum(),
+            enlarged: enlarge_to.is_some(),
             ..MediaStats::default()
         };
         // Only the kept images are hashed, cached and prepared.

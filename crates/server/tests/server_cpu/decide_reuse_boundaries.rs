@@ -613,6 +613,76 @@ async fn a_head_box_its_image_gives_to_the_chain_leaves_the_points_fork_to_the_p
     assert!(published(&compute, 3).contains(&floor(point_system + 4 + 45)), "{:?}", published(&compute, 3));
 }
 
+#[tokio::test]
+async fn a_chain_point_or_box_beside_an_enlarged_point_keeps_its_marker_and_its_fork() {
+    // GitHub #1027: a `point` over the image enlarged and a question over the
+    // image as sent share no more than the system block, so each keeps its
+    // own part ends, whichever comes first. Here the 27B's heads, a point
+    // served from 16 image cells and on a smaller image of 4 or more enlarged
+    // to 16; the 64 x 64 image is 4.
+    let enlarged = r#""p":{"type":"point","instructions":"Where is the door?"}"#;
+    let chain = r#""c":{"type":"point","instructions":"Where is the door?","method":"chain"}"#;
+    let framed = r#""b":{"type":"box","instructions":"Frame the door."}"#;
+    let words_of = |system: String| system.split_whitespace().count() as u32;
+    let point_system = words_of(ignis_server::numbers::point_system(ignis_server::numbers::DEFAULT_DIGITS));
+    let box_system = words_of(ignis_server::numbers::box_system(ignis_server::numbers::DEFAULT_DIGITS));
+    // Each question, its method, and where the static text after its image ends.
+    let point_ends = (enlarged, "head", floor(point_system + 16 + 45));
+    let chain_ends = (chain, "chain", floor(point_system + 4 + 45));
+    let box_ends = (framed, "chain", floor(box_system + 4 + 45));
+    let served = |compute: &Arc<MockCompute>| {
+        let server = server_over(compute.clone());
+        let the_27b = ignis_core::pointing::calibrated_artifacts()
+            .next()
+            .and_then(ignis_core::pointing::calibration)
+            .expect("the 27B");
+        let sized = ignis_core::pointing::Served {
+            default_cells: Some(16),
+            named_cells: 16,
+            largest_cells: None,
+            enlarged: Some(ignis_core::pointing::CalibratedEnlargement { from_cells: 4, to_cells: 16 }),
+        };
+        server.update_active(|model| {
+            model.calibration = Some(ignis_core::pointing::Calibration { point_served: Some(sized), ..the_27b });
+        });
+        server.app()
+    };
+    for asked in [[point_ends, chain_ends], [chain_ends, point_ends], [point_ends, box_ends], [box_ends, point_ends]] {
+        let body = |statics: JsonValue, varying: &str| {
+            let state = JsonValue::Array(vec![image(10), statics, text(&words(varying, 40))]);
+            format!(r#"{{"state":{state},"questions":{{{},{}}}}}"#, asked[0].0, asked[1].0)
+        };
+        let answered = |response: &JsonValue| {
+            for (question, method, _) in asked {
+                let id = &question[1..2];
+                assert_eq!(response["answers"][id]["method"], method, "{id}: {response}");
+            }
+        };
+        let ids = [&asked[0].0[1..2], &asked[1].0[1..2]];
+
+        let compute = Arc::new(MockCompute::new());
+        let (status, response) = decide(&served(&compute), &body(marked(&words("s", 45)), "a")).await;
+        assert_eq!(status, 200, "{response}");
+        answered(&response);
+        for (request, (_, _, end)) in asked.into_iter().enumerate() {
+            let kept = published(&compute, request as u64);
+            assert!(kept.contains(&end), "{ids:?}: question {request} keeps its marker's end, {end}: {kept:?}");
+        }
+
+        let compute = Arc::new(MockCompute::new());
+        let app = served(&compute);
+        for varying in ["a", "b"] {
+            let (status, response) = decide(&app, &body(text(&words("s", 45)), varying)).await;
+            assert_eq!(status, 200, "{response}");
+            answered(&response);
+        }
+        for (request, (_, _, end)) in asked.into_iter().enumerate() {
+            let kept = published(&compute, request as u64 + 2);
+            assert!(kept.contains(&end), "{ids:?}: question {request} keeps its fork, {end}: {kept:?}");
+        }
+    }
+}
+
 // ── the fan-out head's lifetime ─────────────────────────────────────────
 
 /// `GET /metrics` off the metrics listener's own app.

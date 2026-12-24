@@ -129,9 +129,10 @@ once. The cards were not all read on the same build:
   part is refused ([what it answers](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
 - From 0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer),
   a `point` from its attention heads on an image of at least 4,096 or 6,400
-  image cells, by file
+  image cells, by file, and on a smaller one, from 2,040 or 2,304 cells, that
+  the server enlarges for them
   ([pointing from the heads](../api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)),
-  and by the digit chain below, and a
+  and by the digit chain on one smaller still, and a
   [`locate`](../api/decide.md#a-locate-on-qwen4-35b-a3b) over logs and
   records, by file; a `box` read off the heads stays the 27B's.
 - The 1,048,576-token context is a 24 or 32 GB card's. A 16 GB card serves
