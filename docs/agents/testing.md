@@ -348,7 +348,8 @@ A `ignis_kernel_moe_slot_trap_*` test that fails under Windows with "the
 display watchdog reset the card" twice saw no missing trap: the driver did not
 report the trap in either run, which can last some minutes
 ([#1015's finding](../findings/2026-12-24-a-trapped-launch-the-windows-driver-does-not-report.md)).
-Run that test again later. One that keeps ending so may be a kernel that hangs.
+Run that test again later. One that keeps ending so may hide another fault, such
+as an out-of-bounds access.
 
 The middle stage exists because the f64 layer oracle touches no GPU: it
 reads the stored weights through a memory map and evaluates them on the CPU.

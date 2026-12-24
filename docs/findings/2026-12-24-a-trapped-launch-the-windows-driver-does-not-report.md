@@ -56,6 +56,10 @@ on the missing-slot case it has no loop that waits. The case also runs at 2
 tokens, below the selected route's 3 (`kSelectedMinTokens`), so it launches
 the register kernel.
 
+A kernel that spins without a fault (one thread block, launched in the same
+test in place of the trap) was not reset: it ran 9.6 minutes until its
+process was killed.
+
 Earlier logs hold the same ending on the Flash-Next set's
 `decode-nan-registers` case: once in 50 runs on 2026-10-31, and in the GPU
 profiles of 2026-11-18 and 2026-11-23, each at 7 to 8.5 s.
@@ -69,13 +73,16 @@ in both.
 Inferred: the trap happens, and the driver does not report it. The watchdog
 finds the halted launch at its 2 s limit, the reset takes about 5 s more, and
 the process is told of a timeout. Neither a kernel that runs long nor a card
-still recovering fits the counters and the event times.
+still recovering fits the counters and the event times. The spinning kernel
+suggests why the watchdog acts on this one: a running kernel can be
+preempted for the display, a halted one cannot.
 
 ## Implications
 
 - A 702 from a launch meant to trap is not a missing trap: a kernel that does
-  not trap completes. It is not proof of the trap either, as a kernel that
-  hangs ends the same way.
+  not trap completes. It is not proof of the trap either: another fault that
+  halts the kernel, such as an out-of-bounds access, could go unreported the
+  same way.
 - `test_moe_slot_trap` therefore names a watchdog reset, runs the mode once
   more in a new process, and passes only if that one traps. That covers a
   reset that stands alone. In an episode the second run is reset too and the

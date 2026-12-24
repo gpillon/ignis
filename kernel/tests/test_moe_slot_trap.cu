@@ -20,8 +20,8 @@
 // each). On a card with a display watchdog (every one under Windows) the driver sometimes does not
 // report the trap, and the watchdog ends the halted launch instead: cudaErrorLaunchTimeout after about
 // 7 s, now and then for minutes on end (GitHub #1015). The test says so and runs the mode once more, in
-// a process of its own, which must trap; a second reset fails it, since a kernel that hangs would end
-// the same way. The rule is moe_trap_verdict.h's. ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
+// a process of its own, which must trap; a second reset fails it, since another fault that halts the
+// kernel, an out-of-bounds access say, could go unreported the same way. The rule is moe_trap_verdict.h's. ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
 #include "ignis_moe.h"
 #include "moe_experts_common.h"
