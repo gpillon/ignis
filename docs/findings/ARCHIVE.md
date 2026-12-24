@@ -41,6 +41,7 @@ by hand.
 
 ## Decide: locate (`decide-locate`)
 
+- 2026-12-24 [Qwen4-35B-A3B's trellis records with `found` read apart from the pick miss two floors and stay without one](2026-12-24-qwen4-35b-a3b-trellis-records-with-found-read-apart.md), superseded by [the same arm and cut under bars written for the trellis file](2026-12-24-qwen4-35b-a3b-trellis-records-found-under-its-own-bars.md): RTX 5090, fresh questions, default reuse: trellis records with found read apart (cut 0.003028) flag 20/24 absent (22 needed) and get 124/133 short arrays right (128): a miss, no found served; no cut held both floors.
 - 2026-09-26 [Attention finds the paraphrased line and loses the quoted one: `locate` is a no-go](2026-09-26-locate-attention-no-go.md), superseded by [locate by a head vote is a go](2026-09-27-locate-by-head-vote-go.md), [the shortlist `locate`, spec 22's acceptance](2026-09-28-locate-shortlist-acceptance-partial.md): Replaced by the head vote: one head (L39.h12) at the copy scaffold found paraphrased lines better than labels (91.0% against 87.2%) but missed 43% of lexical questions, 73.3% to 91.3% overall, so spec 18 said no-go.
 
 ## Vision (`vision`)

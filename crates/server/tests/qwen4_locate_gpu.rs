@@ -49,7 +49,8 @@
 //! kept on 95% of the present questions whose pick names a target, and the
 //! absent questions flagged (no segment named) at logs 80% with the target
 //! removed and 75% written absent (GitHub #1029, raised from the study's 60%
-//! and 65%), records 90%. A route with no `found`
+//! and 65%), records 90%, but for the trellis file's records, held to bars of
+//! their own (below). A route with no `found`
 //! names a segment on every question; its absent records are asked and
 //! counted, with no floor. A floor missed is a failed test: a finding, never
 //! a floor moved. The floors and their rule are `support/locate_floors.rs`'s,
@@ -68,16 +69,17 @@
 //! 20261246; arrays of 1,000 and 3,300 records of each kind, eight targets
 //! and two absent values each, 20261247), at the same floors.
 //!
-//! **The trellis file's records**, served with no `found`, are asked here by
-//! that arm at the cut chosen on this file, for this test's load alone
-//! ([`registered`]), under the bars GitHub #1028's second registration wrote
-//! for this file ([`TRELLIS_RECORDS`]), on fresh questions
-//! (`fixtures/locate/qwen4-trellis-records-found.json.gz`,
-//! `qwen4_fresh_set.py --kinds trellis-records-found`). GitHub #1028 first read the NVFP4 records' arm on this file once, on
-//! fresh questions of its own
-//! (`fixtures/locate/qwen4-trellis-records-fresh.json.gz`), and it missed two
-//! floors: they stay as they were, and that set is not read again
-//! (`docs/findings/2026-12-24-qwen4-35b-a3b-trellis-records-with-found-read-apart.md`).
+//! **The trellis file's records** are that arm at the cut chosen on this file
+//! (GitHub #1028). On fresh questions of its own
+//! (`fixtures/locate/qwen4-trellis-records-fresh.json.gz`, not read again) it
+//! missed two of the NVFP4 file's floors
+//! (`docs/findings/2026-12-24-qwen4-35b-a3b-trellis-records-with-found-read-apart.md`);
+//! on a second set (`qwen4-trellis-records-found.json.gz`,
+//! `qwen4_fresh_set.py --kinds trellis-records-found`) it held the bars
+//! written for this file, which judge what `found` adds to the picks
+//! ([`TRELLIS_RECORDS`]: absent flagged 75%, `found` kept 95% over short and
+//! long arrays together, long arrays right 90%), and it is held to them here
+//! (`docs/findings/2026-12-24-qwen4-35b-a3b-trellis-records-found-under-its-own-bars.md`).
 //!
 //! **The logs' cuts** are GitHub #1029's: each route's `found` rule as GitHub
 //! #1019 chose it, its cut moved from the smallest that flags the study's
@@ -119,7 +121,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
-use ignis_core::locate::{Compression, FoundRule, Kind, LocateCalibration, Narrowing, Route, Routes};
+use ignis_core::locate::{Compression, FoundRule, Kind, Narrowing, Route};
 use serde_json::{Value as JsonValue, json};
 use tower::ServiceExt;
 
@@ -172,18 +174,8 @@ const RECORDS_APART: Route = Route {
 /// GitHub #1028's arm for the trellis file's records, as registered before its
 /// second run (`docs/findings/2026-12-24-qwen4-35b-a3b-trellis-records-found-under-its-own-bars.md`):
 /// [`RECORDS_APART`] at the cut the same tool chose on this file's
-/// calibration.
+/// calibration. The file serves it as registered.
 const TRELLIS_RECORDS_APART: Route = Route { cut: 0.003027506314926154, ..RECORDS_APART };
-
-/// `served` with `records` in place of its records route, where it has one:
-/// an arm the file does not serve yet, for the test's load alone.
-/// `IGNIS_QWEN4_LOCATE_AS_SERVED=1` leaves the route as it is.
-fn registered(records: Route, served: LocateCalibration) -> LocateCalibration {
-    if std::env::var_os("IGNIS_QWEN4_LOCATE_AS_SERVED").is_some() {
-        return served;
-    }
-    LocateCalibration { routes: Routes { records: served.routes.records.map(|_| records), ..served.routes }, ..served }
-}
 
 /// The model loaded; dropping it shuts the model down, which releases the
 /// card before the next load.
@@ -516,8 +508,7 @@ async fn file(name: &str, path: PathBuf, file_records: Records) {
     let hash: String = model.text_engine().artifact().as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
     println!("{name}: content hash {hash}");
     let server = loaded.server.as_ref().unwrap();
-    server.update_active(|model| model.locate = model.locate.map(|served| registered(file_records.route, served)));
-    let calibration = server.active().locate.expect("the served file is calibrated for locate");
+    let calibration = model.locate.expect("the served file is calibrated for locate");
     let kinds = std::env::var("IGNIS_QWEN4_LOCATE_KINDS").ok();
     if let Some(kinds) = &kinds {
         for kind in kinds.split(',') {
@@ -535,9 +526,7 @@ async fn file(name: &str, path: PathBuf, file_records: Records) {
     for route in routes {
         let (states, questions) = match route {
             (Kind::Records, _, served) => {
-                if std::env::var_os("IGNIS_QWEN4_LOCATE_AS_SERVED").is_none() {
-                    assert_eq!(served, file_records.route, "{name}: its records' route as registered");
-                }
+                assert_eq!(served, file_records.route, "{name}: its records' route as registered");
                 &records
             }
             _ => &logs,

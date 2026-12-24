@@ -2161,7 +2161,7 @@ Qwen4-35B-A3B reads its own, against its own cut.
 **Found rule**:
 How a **locate** reads **found** on a file, for each kind of evidence read
 each way, chosen by a measurement on that file and keyed to its content hash
-as its heads are (GitHub #1019, #1012, #1022): the 27B's "none" option; the
+as its heads are (GitHub #1019, #1012, #1022, #1028): the 27B's "none" option; the
 **undetermined option**'s share in the last `choice`, asked once under
 `hidden`, `found` being one minus it; that share read apart, the plain
 `choice` picking and the same `choice` asked again under `hidden` for

@@ -776,9 +776,9 @@ hash, as the 27B's are:
 
 | File | Log read whole (`"compression": "none"`) | Log folded (`template_fold`, a log's default) | Records | Prose |
 |---|---|---|---|---|
-| trellis (`qwen4_35b_a3b.ignis`) | to 10,500 lines; `found` by the undetermined option, cut 0.9929 | to 30,000 lines; `found` by the yes/no on the pick, cut 0.3924 | to 3,300 records; **no `found`** | refused |
-| NVFP4 (`qwen4_35b_a3b_nvfp4.ignis`) | to 10,500 lines; undetermined, cut 0.9991 | to 30,000 lines; undetermined, cut 0.1966 | to 3,300 records; `found` by the undetermined option asked apart from the pick, cut 0.1101 | refused |
-| uncensored trellis | refused | refused | to 3,300 records; **no `found`** | refused |
+| trellis (`qwen4_35b_a3b.ignis`) | to 10,500 lines; `found` by the undetermined option, cut 0.9929 | to 30,000 lines; `found` by the yes/no on the pick, cut 0.3924 | to 3,300 records; `found` by the undetermined option asked apart from the pick, cut 0.003028 | refused |
+| NVFP4 (`qwen4_35b_a3b_nvfp4.ignis`) | to 10,500 lines; undetermined, cut 0.9991 | to 30,000 lines; undetermined, cut 0.1966 | to 3,300 records; undetermined asked apart, cut 0.1101 | refused |
+| uncensored trellis | refused | refused | to 3,300 records; undetermined asked apart, cut 0.003028 | refused |
 | uncensored NVFP4 | refused | to 30,000 lines; undetermined, cut 0.1966 | to 3,300 records; undetermined asked apart, cut 0.1101 | refused |
 
 What a `locate` over a log answers, read through this endpoint at these cuts
@@ -801,6 +801,20 @@ cut rejected none of the right lines picked on the standard files, and 2 of
 right line the model doubts a little (0.7% on the trellis file, 0.09% on the
 NVFP4 file) is not named: the `ranking` still lists it, and a lower
 `model.locate_log_cut` names it.
+
+What a `locate` over records answers on the trellis files, read the same way on
+500 short arrays and 24 of 1,000 and 3,300 records
+([the check](../../findings/2026-12-24-qwen4-35b-a3b-trellis-records-found-under-its-own-bars.md)):
+
+| File | Right record named, long arrays | Right record named, short arrays | Flagged, not in the array | Right picks `found` rejected |
+|---|---|---|---|---|
+| trellis | 177 of 192 | 485 of 500 | 92 of 96 | 9 of 671 |
+| uncensored trellis | 185 of 192 | 497 of 500 | 77 of 96 | 1 of 683 |
+
+So of the questions an array does not answer, one in 24 still gets a record
+named on the trellis file, and one in five on the uncensored one: check the
+record before acting on it. Before this check these files' records carried no
+`found` and always named one.
 
 What the study read, on its own fresh sets, against the 27B's floors as
 proportions: records 94 of 96 right on the trellis file, and on the NVFP4
@@ -835,27 +849,26 @@ at 0.84), so each kind reads the rule its study chose for it:
 - **The yes/no on the pick**: once the `choice` has picked, a yes/no `Does the
   line labelled <label> answer this question: <instruction>` over the same
   labelled lines; `found` is its yes.
-- **The undetermined option asked apart** (the NVFP4 file's records): the
+- **The undetermined option asked apart** (every file's records): the
   plain `choice` picks, with no undetermined option, and its shares are the
   `ranking`'s, the `pointers`' and the `confidence`; then the same `choice`
   is asked once more under `hidden`, over the same labelled records, and
   `found` is one minus that option's share. Two requests where the
   undetermined option alone asks one, the second over the first's labelled
-  records: on its fresh questions a question took 0.61 s, on a card another
-  run shared, and the two rules were never timed on the same questions.
+  records: on the trellis file it added 0.10 s a question, 0.71 s against
+  0.61 s for the pick alone on the same 344 questions (0.07 s over a short
+  array, 0.17 s over one of 3,300 records).
 
 Below the file's cut the answer names no segment and keeps its `ranking`, as
 on the 27B. `found` is no probability to read against 0.5, only against its
 cut: a log's is the highest that kept every right line of the study's
 calibration questions, records' the least that flagged their absent ones at
 the 27B's rate. A lower cut names more lines and flags fewer absent
-questions. **A kind served with no `found`** (the
-trellis files' records, served by their picks alone, the undetermined share
-having flagged 19 of 24 absent questions where the floor was 90%, and, read
-apart as on the NVFP4 file, 20 of 24 while it rejected right records in short
-arrays ([the check](../../findings/2026-12-24-qwen4-35b-a3b-trellis-records-with-found-read-apart.md)))
-**always names a segment and cannot say that nothing in the array answers**:
-check the record before acting on it.
+questions. The trellis file's records first missed the NVFP4 file's floors
+with this `found` ([that check](../../findings/2026-12-24-qwen4-35b-a3b-trellis-records-with-found-read-apart.md)): one of
+them, short arrays right, the picks alone held by no answer to spare. It is
+served by bars written for that file, which judge what `found` adds: 75% of
+the absent questions flagged, 95% of the right picks kept.
 
 Records are narrowed by the end heads and the sum heads together, a log by
 the end heads, each over the keys the attention read (past 2,051 keys this

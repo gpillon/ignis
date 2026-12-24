@@ -192,10 +192,10 @@ fn check_shape(answer: &JsonValue, kind: &str, compression: &str, cut: Option<f6
 /// shortlist with the 27B's shape, `found` read by the rule chosen for it:
 /// the undetermined option's share in one `choice` that also picks (its
 /// sixteen or fewer candidates and the option, one readout), or the yes/no
-/// asked once that `choice` has picked; the trellis file's records with no
-/// `found`, naming a segment always; the NVFP4 file's records picked by the
+/// asked once that `choice` has picked; both files' records picked by the
 /// plain `choice` over the twelve, then `found` read from the same `choice`
-/// under `hidden` (the twelve and the option), after it (GitHub #1022).
+/// under `hidden` (the twelve and the option), after it (GitHub #1022,
+/// #1028).
 /// Nothing generates. Records are read by the end and sum heads in one
 /// prefill (eleven heads on either file), a log by the end heads (eight).
 #[tokio::test]
@@ -210,7 +210,7 @@ async fn each_kind_a_file_serves_is_answered_by_its_route_with_the_27bs_shape() 
     let cases: [(&str, &str, &str, &str, &str, Option<f64>, &[usize], Vec<usize>); 6] = [
         (TRELLIS, &log, r#","kind":"log","compression":"none""#, "log", "none", Some(0.9929252313509408), &[14], vec![8, 8]),
         (TRELLIS, &log, "", "log", "template_fold", Some(0.3924370344220374), &[2], vec![]),
-        (TRELLIS, &records, "", "records", "none", None, &[12], vec![11, 11]),
+        (TRELLIS, &records, "", "records", "none", Some(0.003027506314926154), &[12, 13], vec![11, 11]),
         (NVFP4, &log, r#","compression":"none""#, "log", "none", Some(0.999148033621232), &[14], vec![8, 8]),
         (NVFP4, &log, r#","kind":"log""#, "log", "template_fold", Some(0.19656610558203003), &[], vec![]),
         (NVFP4, &records, "", "records", "none", Some(0.11007376298083899), &[12, 13], vec![11, 11]),
@@ -398,7 +398,7 @@ async fn a_records_question_that_claims_no_baseline_prefix_fails_rather_than_ans
     let held = compute(TRELLIS);
     let (status, response) = decide(&server(held.clone()).app(), &body(&records(12), r#","kind":"records""#)).await;
     assert_eq!(status, 200, "{response}");
-    check_shape(&response["answers"]["q"], "records", "none", None);
+    check_shape(&response["answers"]["q"], "records", "none", Some(0.003027506314926154));
 
     let lost = compute(TRELLIS);
     let (status, response) = decide(&server_with(lost.clone(), 0).app(), &body(&records(12), r#","kind":"records""#)).await;
@@ -414,8 +414,7 @@ async fn a_records_question_that_claims_no_baseline_prefix_fails_rather_than_ans
 /// GitHub #1025: every request a decision asks after one of its own is
 /// counted by whether it claimed the prompt that one kept: a records
 /// question's reading over its baseline, and its `found` over its `choice`'s
-/// records on the NVFP4 file (the trellis file's, with no `found`, asks
-/// none); a folded log's yes/no on its pick. A load that keeps no prefix
+/// records on either file; a folded log's yes/no on its pick. A load that keeps no prefix
 /// counts them as reading a prompt never kept.
 #[tokio::test]
 async fn a_decisions_follower_steps_are_counted_by_what_they_claimed() {
@@ -423,7 +422,7 @@ async fn a_decisions_follower_steps_are_counted_by_what_they_claimed() {
     let slots = SchedulerConfig::default().retained_slots;
     for (what, file, slots, state, expected) in [
         ("NVFP4 records", NVFP4, slots, &records, [[1, 0, 0], [1, 0, 0]]),
-        ("trellis records", TRELLIS, slots, &records, [[1, 0, 0], [0, 0, 0]]),
+        ("trellis records", TRELLIS, slots, &records, [[1, 0, 0], [1, 0, 0]]),
         ("a trellis folded log", TRELLIS, slots, &log, [[0, 0, 0], [1, 0, 0]]),
         ("a trellis folded log, nothing kept", TRELLIS, 0, &log, [[0, 0, 0], [0, 0, 1]]),
     ] {
@@ -702,7 +701,7 @@ async fn a_reasoned_follower_step_whose_prefix_is_gone_is_refused_as_its_reasoni
 
 /// A field moves its file's value: a length shorter than the target
 /// refuses it, a cut of 1 leaves every answer unnamed with its ranking kept.
-/// On a route with no `found`, a cut does nothing; on the 27B, which keeps
+/// On the 27B, which keeps
 /// spec 22's rule and reads any length, every field does nothing; on a load
 /// with no calibration, nothing either.
 #[tokio::test]
@@ -729,19 +728,15 @@ async fn a_field_moves_its_files_cut_or_length_and_does_nothing_where_the_file_h
     check_shape(answer, "log", "none", Some(1.0));
     assert_eq!(answer["segment"], JsonValue::Null, "a cut of 1 names nothing: {answer}");
 
-    // GitHub #1022: the NVFP4 file's records read `found` apart; a cut of 1
+    // GitHub #1022, #1028: both files' records read `found` apart; a cut of 1
     // names nothing, the plain `choice`'s ranking kept.
-    let app = set(server(nvfp4.clone()), LocateSettings { records_count: None, ..every }).app();
-    let (status, response) = decide(&app, &body(&records(12), "")).await;
-    assert_eq!(status, 200, "{response}");
-    check_shape(&response["answers"]["q"], "records", "none", Some(1.0));
-    assert_eq!(response["answers"]["q"]["segment"], JsonValue::Null, "{response}");
-
-    // The trellis file's records carry no `found`: a cut does nothing.
-    let app = set(server(compute(TRELLIS)), LocateSettings { records_count: None, ..every }).app();
-    let (status, response) = decide(&app, &body(&records(12), "")).await;
-    assert_eq!(status, 200, "{response}");
-    check_shape(&response["answers"]["q"], "records", "none", None);
+    for file in [NVFP4, TRELLIS] {
+        let app = set(server(compute(file)), LocateSettings { records_count: None, ..every }).app();
+        let (status, response) = decide(&app, &body(&records(12), "")).await;
+        assert_eq!(status, 200, "{file}: {response}");
+        check_shape(&response["answers"]["q"], "records", "none", Some(1.0));
+        assert_eq!(response["answers"]["q"]["segment"], JsonValue::Null, "{file}: {response}");
+    }
 
     // The 27B: spec 22's rule and any length, whatever the fields say.
     let plain = server(the_27b()).with_family(ModelFamily::Qwen38_27b);
@@ -767,7 +762,7 @@ fn the_start_event_names_each_kinds_route() {
     let trellis = ignis_core::locate::calibration(hash(TRELLIS)).expect("calibrated");
     assert_eq!(route_summary(trellis.routes.log), "shortlist found=undetermined cut=0.9929252313509408 segments=10500");
     assert_eq!(route_summary(trellis.routes.folded_log), "shortlist found=picked cut=0.3924370344220374 segments=30000");
-    assert_eq!(route_summary(trellis.routes.records), "shortlist found=none segments=3300");
+    assert_eq!(route_summary(trellis.routes.records), "shortlist found=undetermined_apart cut=0.003027506314926154 segments=3300");
     assert_eq!(route_summary(trellis.routes.prose), "refused");
     let nvfp4 = ignis_core::locate::calibration(hash(NVFP4)).expect("calibrated");
     assert_eq!(route_summary(nvfp4.routes.records), "shortlist found=undetermined_apart cut=0.11007376298083899 segments=3300");
