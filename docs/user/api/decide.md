@@ -772,9 +772,11 @@ on the 27B. The cuts are small: each is the least that flags the study's
 absent questions at the 27B's rates, so `found` is no probability to read
 against 0.5, only against its cut. **A kind served with no `found`** (the
 trellis files' records, served by their picks alone, the undetermined share
-having flagged 19 of 24 absent questions where the floor was 90%) **always
-names a segment and cannot say that nothing in the array answers**: check
-the record before acting on it.
+having flagged 19 of 24 absent questions where the floor was 90%, and, read
+apart as on the NVFP4 file, 20 of 24 while it rejected right records in short
+arrays ([the check](../../findings/2026-12-24-qwen4-35b-a3b-trellis-records-with-found-read-apart.md)))
+**always names a segment and cannot say that nothing in the array answers**:
+check the record before acting on it.
 
 Records are narrowed by the end heads and the sum heads together, a log by
 the end heads, each over the keys the attention read (past 2,051 keys this

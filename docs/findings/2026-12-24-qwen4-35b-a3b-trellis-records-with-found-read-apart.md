@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B's trellis records with `found` read apart from the pick: registered, not yet run
+# Qwen4-35B-A3B's trellis records with `found` read apart from the pick miss two floors and stay without one
 
 - Kind: experiment
 - Status: current
@@ -13,7 +13,7 @@
     calibration chose its cut, [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md);
     the test, `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: Registered before its run: the trellis file's records, picked by the plain choice, `found` read apart at cut 0.003028, held to the NVFP4 records' floors on fresh questions; served only if every floor holds.
+- Summary: RTX 5090, fresh questions, default reuse: trellis records with found read apart (cut 0.003028) flag 20/24 absent (22 needed) and get 124/133 short arrays right (128): a miss, no found served; no cut held both floors.
 
 ## Question
 
@@ -73,20 +73,66 @@ with no `found`, and no other cut is tried.
 
 ## Evidence
 
-None yet: the run follows this registration.
+**The run** (2026-12-24, RTX 5090, commit 6921cd1ca under the GPU lock,
+content hash `c6e64547...`, context 1,048,576; `.scratch/1029/leg1-trellis.log`,
+each answer in `.scratch/1029/leg1-answers-trellis.jsonl`):
+
+| Floor | Figure | Held by |
+|---|---|---|
+| right | 90/96 | +3 |
+| short states right | **124/133** | **-4, miss** |
+| `found` kept | 90/91 | +3 |
+| absent flagged | **20/24** | **-2, miss** |
+
+170 s for 253 questions; all 253 heads readings and all 253 second requests
+claimed their kept prompt.
+
+**The same answers read otherwise**, after the verdict and no part of it:
+
+| Cut | Right | Short states right | `found` kept | Absent flagged |
+|---|---|---|---|---|
+| none (as served: the pick always named) | 91/96 | 128/133 | 91/91 | 0/24 |
+| **0.0030, registered** | 90/96 | 124/133 | 90/91 | 20/24 |
+| 0.02 | 90/96 | 121/133 | 90/91 | 20/24 |
+| 0.05 | 89/96 | 120/133 | 89/91 | 22/24 |
+| 0.5 | 82/96 | 111/133 | 82/91 | 24/24 |
 
 ## Finding
 
-Not run yet.
+Observed:
+
+- **The arm misses on the trellis file**, on the absent questions as in GitHub
+  #1019's study (19 of 24 there) and on the short arrays, which the picks
+  alone hold by none (128 of 133): any right pick `found` rejects is a miss
+  there, and it rejects four, at 0.00002 to 0.0010.
+- **No cut holds both floors on these answers**: the short arrays' floor
+  allows no right pick rejected, so a cut under 0.00003, and flagging 22
+  absent questions takes one above 0.029, which rejects eight (120 of 133).
+- **The picks, as served today, hold their floors on this set**: 91 of 96, and
+  128 of 133 by none.
+
+Inferred: on this file the undetermined option's share does not separate a
+right record from an absent one as it does on the NVFP4 file, whose same
+request kept 92 of 92 long picks and flagged 23 of 24 on its own set.
 
 ## Implications
 
-None yet.
+- The trellis file and its uncensored file serve records as before, with no
+  `found`; the uncensored file was not checked, there being nothing to serve.
+- The GPU test holds the trellis file's records on GitHub #1012's set again;
+  this set is not read again for a verdict.
 
 ## Limits and unknowns
 
-- Synthetic records only.
+- Synthetic records only, one run, one fresh set.
+- The table by cut is read on the questions that gave the verdict: it says
+  this signal has no cut here, and chooses nothing.
 
 ## Follow-ups
 
-- The run.
+- What looked worth another look: another signal than the undetermined
+  option's share. On GitHub #1019's calibration, at 35 of 38 absent flagged,
+  the pick's own probability keeps 170 of 171 right picks and asks no second
+  request; the yes/no on the pick keeps 154 and the "none" option 168
+  (`.scratch/1019/work/trellis/chosen.json`). That calibration kept 171 of 171
+  under the arm that missed here, so it is a weak guide.

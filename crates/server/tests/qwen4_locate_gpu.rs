@@ -12,8 +12,7 @@
 //! states, seed 20261248; thirteen logs of 3,000 lines, thirteen of 10,500
 //! and four of 30,000, six asked events each, their removed twins and two
 //! written-absent questions each, 20261249); each file's records have a set
-//! of their own (below). GitHub #1012's own set, seeds 20261243 to 20261245,
-//! and the one before it, 20261240 to 20261242, are not read here again.
+//! of their own (below).
 //!
 //! **The load is the server's default** but for its idle unload and loop
 //! guard: with the host's retained slots on, every question over a state
@@ -48,18 +47,20 @@
 //! step picked by the plain labelled `choice`, `found` read apart from it by
 //! the same `choice` under `hidden` ([`FoundRule::UndeterminedApart`]), at
 //! the cut chosen on GitHub #1019's calibration. Their first arm, `found` and
-//! the pick both by the `choice` under `hidden`, missed here on the set
-//! above, which is not read again for them: they are held on their own fresh
+//! the pick both by the `choice` under `hidden`, missed on GitHub
+//! #1012's set, which is not read again for them: they are held on their own fresh
 //! questions (`fixtures/locate/qwen4-records-fresh.json.gz`,
 //! `qwen4_fresh_set.py --kinds records`: 160 short records states, seed
 //! 20261246; arrays of 1,000 and 3,300 records of each kind, eight targets
 //! and two absent values each, 20261247), at the same floors.
 //!
-//! **The trellis file's records** are GitHub #1028's arm, that same rule at the
-//! cut chosen on the trellis file's own calibration, on fresh questions of
-//! their own (`fixtures/locate/qwen4-trellis-records-fresh.json.gz`,
-//! `qwen4_fresh_set.py --kinds trellis-records`: GitHub #1022's sizes, seeds
-//! 20261250 and 20261251), at the same floors.
+//! **The trellis file's records**, served with no `found`, are held on GitHub
+//! #1012's set (`fixtures/locate/qwen4-fresh.json.gz`, seeds 20261243 to
+//! 20261245). GitHub #1028 read the NVFP4 records' arm on this file once, on
+//! fresh questions of its own
+//! (`fixtures/locate/qwen4-trellis-records-fresh.json.gz`), and it missed two
+//! floors: they stay as they were, and that set is not read again
+//! (`docs/findings/2026-12-24-qwen4-35b-a3b-trellis-records-with-found-read-apart.md`).
 //!
 //! **The logs' cuts** are GitHub #1029's: each route's `found` rule as GitHub
 //! #1019 chose it, its cut moved from the smallest that flags the study's
@@ -122,8 +123,8 @@ const LOGS_FRESH: &str = "qwen4-logs-fresh.json.gz";
 /// GitHub #1022's: the NVFP4 file's records alone, a second arm's.
 const RECORDS_FRESH: &str = "qwen4-records-fresh.json.gz";
 
-/// GitHub #1028's: the trellis file's records, by that arm.
-const TRELLIS_RECORDS_FRESH: &str = "qwen4-trellis-records-fresh.json.gz";
+/// GitHub #1012's: the trellis file's records, among its other kinds.
+const TRELLIS_RECORDS_FRESH: &str = "qwen4-fresh.json.gz";
 
 /// GitHub #1022's arm for the NVFP4 file's records, as registered before its
 /// run (`docs/findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md`):
@@ -139,12 +140,6 @@ const RECORDS_APART: Route = Route {
     whole_prompt: false,
 };
 
-/// GitHub #1028's arm for the trellis file's records, as registered before its
-/// run (`docs/findings/2026-12-24-qwen4-35b-a3b-trellis-records-with-found-read-apart.md`):
-/// [`RECORDS_APART`] at the cut the same tool chose on this file's
-/// calibration.
-const TRELLIS_RECORDS_APART: Route = Route { cut: 0.003027506314926154, ..RECORDS_APART };
-
 /// GitHub #1029's cuts, as registered before their run
 /// (`docs/findings/2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md`):
 /// a log read whole, then a folded one, on each file.
@@ -156,14 +151,10 @@ const NVFP4_LOG_CUTS: (f64, f64) = (0.999148033621232, 0.19656610558203003);
 /// unserved.
 fn registered(name: &str, served: LocateCalibration) -> LocateCalibration {
     let routes = served.routes;
-    let ((whole, folded), records) = match name {
-        "trellis" => (TRELLIS_LOG_CUTS, TRELLIS_RECORDS_APART),
-        _ => (NVFP4_LOG_CUTS, RECORDS_APART),
-    };
+    let (whole, folded) = if name == "trellis" { TRELLIS_LOG_CUTS } else { NVFP4_LOG_CUTS };
     let routes = Routes {
         log: routes.log.map(|route| Route { cut: whole, ..route }),
         folded_log: routes.folded_log.map(|route| Route { cut: folded, ..route }),
-        records: routes.records.map(|_| records),
         ..routes
     };
     LocateCalibration { routes, ..served }
@@ -461,7 +452,12 @@ async fn file(name: &str, path: PathBuf) {
     assert!(!routes.is_empty(), "{name}: it serves none of the kinds asked");
     for route in routes {
         let (states, questions) = match route {
-            (Kind::Records, ..) => &records,
+            (Kind::Records, _, served) => {
+                if name != "trellis" {
+                    assert_eq!(served, RECORDS_APART, "{name}: the arm as GitHub #1022 registered it");
+                }
+                &records
+            }
             _ => &logs,
         };
         holds &= judge(app, loaded.server.as_ref().unwrap(), name, states, questions, route).await;

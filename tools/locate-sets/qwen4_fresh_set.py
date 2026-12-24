@@ -30,7 +30,8 @@ GitHub #1019's records sets or more:
 
 `--kinds trellis-records` makes GitHub #1028's set, the trellis file's records
 (`crates/server/tests/fixtures/locate/qwen4-trellis-records-fresh.json.gz`), at
-GitHub #1022's sizes with seeds of its own (short 20261250, arrays 20261251).
+GitHub #1022's sizes with seeds of its own (short 20261250, arrays 20261251);
+read once, for that ticket's verdict, a miss.
 
 `--kinds logs` makes GitHub #1029's set, logs alone
 (`crates/server/tests/fixtures/locate/qwen4-logs-fresh.json.gz`): 80 short log

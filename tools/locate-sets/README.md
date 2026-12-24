@@ -412,5 +412,5 @@ are `found_rules.py`'s and the finding registers them before the first run.
 | Q5L | `locate_found.py sets --which logs` (seed 20261230) | #1019: fresh, logs |
 | qwen4-fresh | `qwen4_fresh_set.py` (seeds 20261243-45; 20261240-42 run 1's) | #1012: the served route's GPU test |
 | qwen4-records-fresh | `qwen4_fresh_set.py --kinds records` (seeds 20261246, 20261247) | #1022: the NVFP4 file's records by a second arm |
-| qwen4-trellis-records-fresh | `qwen4_fresh_set.py --kinds trellis-records` (seeds 20261250, 20261251) | #1028: the trellis file's records, `found` read apart |
+| qwen4-trellis-records-fresh | `qwen4_fresh_set.py --kinds trellis-records` (seeds 20261250, 20261251) | #1028: the trellis file's records, `found` read apart; read once, a miss |
 | qwen4-logs-fresh | `qwen4_fresh_set.py --kinds logs` (seeds 20261248, 20261249) | #1029: logs read whole and folded, at #1019's long-set size |

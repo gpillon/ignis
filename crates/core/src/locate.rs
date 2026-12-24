@@ -637,7 +637,9 @@ const QWEN4_NVFP4_END_HEADS: &[PointingHead] = &[
 /// The trellis file's records (GitHub #1019): by the shortlist to 3,300,
 /// narrowed by the end and sum readings, with no `found` — the fallback,
 /// its undetermined share having flagged 19 of 24 absent questions where 90%
-/// was the floor. Not where each question reads its whole prompt: there its
+/// was the floor; read apart from the pick as the NVFP4 file's it missed too
+/// (GitHub #1028: 20 of 24, and 124 of 133 short arrays right against 128).
+/// Not where each question reads its whole prompt: there its
 /// short arrays missed (GitHub #1012's first run).
 const QWEN4_TRELLIS_RECORDS: Option<Route> =
     qwen4_route(FoundRule::Unmeasured, FOUND_THRESHOLD, QWEN4_RECORDS, Narrowing::EndPlusSum, false);
