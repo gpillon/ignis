@@ -96,7 +96,7 @@ bool PrefillGraphs::fits_beside(std::size_t nodes, const Slot *replaced) const {
   std::size_t free = 0;
   std::size_t total = 0;
   if (cudaMemGetInfo(&free, &total) != cudaSuccess) (void)cudaGetLastError();
-  return budget_.fits(kept_bytes(replaced), nodes, counted_.peak_exec_bytes, free);
+  return budget_.fits(kept_bytes(replaced), nodes, driver_holds_, free);
 }
 
 void PrefillGraphs::make_room(const Slot *keep, bool readies_next) {
@@ -198,7 +198,8 @@ bool PrefillGraphs::instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes
   slot.nodes = nodes;
   counted_.instantiated += 1;
   counted_.exec_bytes = kept_bytes(nullptr);
-  counted_.peak_exec_bytes = std::max(counted_.peak_exec_bytes, counted_.exec_bytes);
+  driver_holds_ = std::max(driver_holds_, counted_.exec_bytes);
+  counted_.peak_exec_bytes = driver_holds_;
   // GitHub #951: uploaded before its launch, which then is a warm one and takes its rows after it:
   // a fresh exec's first launch maps its memory (the CUDA Programming Guide, 4.2.5.4.1), 50-60 ms of
   // the host's at about 7,100 nodes against 11-19 ms for the upload (bench_prefill_graph_launch.cu).

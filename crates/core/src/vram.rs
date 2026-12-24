@@ -145,33 +145,41 @@ impl VramMode {
 /// `vram.prefill_graph_slots`' default and its most.
 pub const PREFILL_GRAPH_SLOTS_MAX: u32 = 2;
 /// `vram.prefill_graph_exec_bytes`' default, the device memory one exec of a
-/// chunk's graph is planned to take: the RTX 5090 measured an instantiation
-/// at 2,048 tokens to take at most 8 MiB (16 MiB for the two of
-/// Qwen4-35B-A3B, 4 MiB for Flash-Next's, in the driver's 2 MiB pages),
-/// planned at half as much again since the reading moves with what the
-/// driver already holds.
+/// chunk's graph is planned to take on the plan's line: on the RTX 5090
+/// Qwen4-35B-A3B's took 4 to 10 MiB each at chunks of 2,048 to 12,288 tokens
+/// (GitHub #1024, by the process's own usage), two of which the line of two
+/// holds; of two at 16,384 tokens, 12 and 14 MiB by
+/// [`DEFAULT_PREFILL_GRAPH_NODE_BYTES`], it holds one.
 pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = 12 << 20;
 /// `vram.prefill_graph_node_bytes`' default, what one node of such an exec is
-/// planned to take of the line (GitHub #1024), an exec its nodes times it in
-/// whole pages and one page more: every reading of the RTX 5090, from 1,217
-/// nodes (4 MiB) to 5,367 (14 MiB), alone and in pairs, is planned at no
-/// less than the server's process took for it.
+/// planned to take of the line (GitHub #1024), an exec its nodes times it and
+/// [`DEFAULT_PREFILL_GRAPH_MARGIN_BYTES`], in whole pages: every reading of
+/// the RTX 5090, from 1,217 nodes (4 MiB) to 5,367 (14 MiB), alone and in
+/// pairs, is planned at no less than the server's process took for it, and
+/// from 8,192 tokens some at exactly that.
 pub const DEFAULT_PREFILL_GRAPH_NODE_BYTES: u64 = 2_000;
-/// The driver's pages the line is counted in.
+/// `vram.prefill_graph_margin_bytes`' default, what an exec is planned to
+/// take past its nodes (GitHub #1024): one page, the most the RTX 5090's
+/// readings took past the whole pages their nodes fill at the rate above.
+pub const DEFAULT_PREFILL_GRAPH_MARGIN_BYTES: u64 = PREFILL_GRAPHS_PAGE_BYTES;
+/// The driver's pages the line is counted in, and the leaf counts an exec in
+/// (`kGraphPageBytes`, `kernel/src/flash_next/graph_budget.h`).
 pub const PREFILL_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
 
 /// What a Flash-Next program's load whose chunks run as graphs plans for
 /// them (GitHub #951, the review of spec #954: config fields, since the leaf
 /// holds its execs to the line): the shapes it keeps an exec of
 /// (`vram.prefill_graph_slots`, at most [`PREFILL_GRAPH_SLOTS_MAX`]) at an
-/// exec's planned bytes (`vram.prefill_graph_exec_bytes`), and what a node of
-/// an exec takes of that line (`vram.prefill_graph_node_bytes`, GitHub
-/// #1024), by which the leaf chooses the execs that fit it.
+/// exec's planned bytes (`vram.prefill_graph_exec_bytes`), and what an exec
+/// takes of that line, a node of it (`vram.prefill_graph_node_bytes`, GitHub
+/// #1024) and past its nodes (`vram.prefill_graph_margin_bytes`), by which
+/// the leaf chooses the execs that fit it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillGraphBudget {
     pub slots: u32,
     pub exec_bytes: u64,
     pub node_bytes: u64,
+    pub margin_bytes: u64,
 }
 
 impl Default for PrefillGraphBudget {
@@ -180,6 +188,7 @@ impl Default for PrefillGraphBudget {
             slots: PREFILL_GRAPH_SLOTS_MAX,
             exec_bytes: DEFAULT_PREFILL_GRAPH_EXEC_BYTES,
             node_bytes: DEFAULT_PREFILL_GRAPH_NODE_BYTES,
+            margin_bytes: DEFAULT_PREFILL_GRAPH_MARGIN_BYTES,
         }
     }
 }
@@ -1255,6 +1264,11 @@ mod tests {
             .expect("prefill_graph.h declares kSlots");
         let slots: u32 = line.split_once(" = ").unwrap().1.trim_end_matches(';').trim().parse().unwrap();
         assert_eq!(slots, PREFILL_GRAPH_SLOTS_MAX, "the leaf's kSlots");
+        // GitHub #1024: and the page the leaf counts an exec in is the line's.
+        let path = path.with_file_name("graph_budget.h");
+        let budget = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let page = format!("inline constexpr uint64_t kGraphPageBytes = {}ull << 20;", PREFILL_GRAPHS_PAGE_BYTES / MIB);
+        assert!(budget.lines().any(|line| line == page), "graph_budget.h declares `{page}`");
         assert_eq!(prefill_graph_bytes(), 24 * MIB);
     }
 

@@ -1238,7 +1238,7 @@ struct ignis_prefill_graph_stats {
   uint64_t updated;           /* execs updated in place from a chunk's capture */
   uint64_t failed;            /* chunks whose graph failed and that ran eagerly */
   uint64_t exec_bytes;        /* device memory the kept execs are planned to take (GitHub #1024: their nodes
-                                 at the load's prefill_graph_node_bytes) */
+                                 at the load's prefill_graph_node_bytes, and its margin) */
   uint64_t peak_exec_bytes;   /* the most the ones kept at once were planned to take since the load */
   uint64_t capture_nanos;     /* host time: the captures */
   uint64_t update_nanos;      /* the updates in place */

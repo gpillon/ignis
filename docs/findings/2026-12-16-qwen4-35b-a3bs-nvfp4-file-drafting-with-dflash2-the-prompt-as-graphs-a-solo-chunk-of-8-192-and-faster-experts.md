@@ -42,7 +42,7 @@ starts), of the 66,628-token one's 34, 29 to 31. Three of a prompt's chunks keep
 last one; the others that ran eagerly did not find their graph ready, as on the MTP head's loads (5 or 6 of 126 eager).
 The MTP head's load on the same build read 66,628 tokens in 2.21 to 2.32 s and 254,053 in 9.0 to 9.4 s. The state after
 every span, the drafter's window and the drafts taken afterwards are those of the eager read, bit for bit
-(`a_dflash2_load_graphs_the_chunks_below_its_drafter_floor`, `qwen4_dflash2_moves_gpu.rs`).
+(`a_load_with_dflash2_graphs_the_chunks_below_its_drafter_floor`, `qwen4_dflash2_moves_gpu.rs`).
 
 **`--model-prefill-chunk-solo 8192` with DFlash2**, two starts each, in the order 8,192, 2,048, 8,192, 2,048:
 

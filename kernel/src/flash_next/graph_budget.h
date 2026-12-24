@@ -3,14 +3,15 @@
 //
 // The VRAM plan holds a line for the execs a load keeps. An exec's own bytes are not something CUDA
 // tells: what an instantiation takes of the card's free memory is the driver's for the whole
-// process, and the card's free memory is every process's -- on the RTX 5090 a browser or the desktop
-// moved it by 14 to 182 MiB beside an exec of 6, so a budget that summed those drops filled up at
-// some starts and not at others, and a load ran one more chunk of every prompt eagerly for good.
+// process, and the card's free memory is every process's -- on the RTX 5090 it moved by 14 and by 56
+// MiB while the server's process took nothing, beside execs of 4 and 6 MiB, so a budget that summed
+// those drops filled up at some starts and not at others, and a load ran one more chunk of every
+// prompt eagerly for good.
 //
 // So an exec is planned by its node count: the nodes times a node's planned bytes
-// (`vram.prefill_graph_node_bytes`), in the driver's 2 MiB pages, and one page more, which is what
-// the execs of few nodes took past that rate. The same graphs take the same bytes of the line at
-// every start. The card's free memory answers one question only, whether the
+// (`vram.prefill_graph_node_bytes`) and a margin (`vram.prefill_graph_margin_bytes`), in
+// the driver's 2 MiB pages: some took one page more than their nodes fill. The same graphs take the same bytes of
+// the line at every start. The card's free memory answers one question only, whether the
 // card holds what the driver would have to ask it for: a destroyed exec's memory stays the
 // driver's, so only what passes the most the execs were planned at before.
 //
@@ -22,16 +23,22 @@
 
 namespace ignis::flash_next {
 
+// The driver's page, which the VRAM plan counts the line in too: crates/core/src/vram.rs's
+// PREFILL_GRAPHS_PAGE_BYTES, whose test reads this line as text.
+inline constexpr uint64_t kGraphPageBytes = 2ull << 20;
+
 struct GraphBudget {
   // The plan's line for the execs alive at once, in bytes; 0, none.
   uint64_t line = 0;
   // What a node of an exec is planned to take.
   uint64_t node_bytes = 0;
+  // What an exec is planned to take past its nodes.
+  uint64_t margin_bytes = 0;
 
   // What an exec of `nodes` nodes takes of the line, in the driver's pages.
   constexpr uint64_t exec_bytes(std::size_t nodes) const {
-    constexpr uint64_t kPage = 2ull << 20;
-    return nodes == 0 ? 0 : (node_bytes * nodes + kPage - 1) / kPage * kPage + kPage;
+    if (nodes == 0) return 0;
+    return (node_bytes * nodes + margin_bytes + kGraphPageBytes - 1) / kGraphPageBytes * kGraphPageBytes;
   }
 
   // Whether an exec of `nodes` nodes may be instantiated beside execs planned at `kept` bytes, where

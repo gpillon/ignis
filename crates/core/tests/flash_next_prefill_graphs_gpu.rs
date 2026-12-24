@@ -27,7 +27,11 @@
 //!   eager chunk's bits; and a launch that returns only once the card has run
 //!   its graph (GitHub #961) ends, the graph's node running the fill itself.
 //! - **The execs' memory is within the plan's line**
-//!   (`ignis_core::vram::prefill_graph_bytes`).
+//!   (`ignis_core::vram::prefill_graph_bytes`), read two ways (GitHub #1024):
+//!   what the leaf plans them at by their node counts, on every load, and what
+//!   the process's own device memory grew by while the process's first load,
+//!   Qwen4-35B-A3B's solo read of the widest spans, made its own ([`the_execs_took_no_more_than_the_line`]), so execs that
+//!   outgrow their plan past the line fail here.
 //! - **A load with a DFlash2 drafter** (GitHub #974) runs as graphs the chunks
 //!   its drafter's window keeps nothing of, by the floor each span carries, and
 //!   the tapped ones eagerly, with the eager read's state and window.
@@ -57,13 +61,17 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ignis_artifact::machine_path;
+use ignis_artifact::{machine_path, CudaDevice};
 use ignis_core::flash_next::{artifact_in, qwen4_dir, qwen4_test_artifact, qwen4_test_options, DeferredRows, EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
 use ignis_core::ngram::NgramContext;
 use ignis_core::seq::Seq;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use ignis_core::step::PrefillGraphsSwitch;
+
+#[path = "support/process_vram.rs"]
+mod process_vram;
+use process_vram::process_vram_bytes;
 
 /// The served chunk (the `rtx5090` profile's Qwen4-35B-A3B `prefill_chunk`).
 const CHUNK: usize = 2048;
@@ -79,6 +87,27 @@ fn prompt(len: usize, salt: u32) -> Vec<u32> {
 fn median(mut times: Vec<Duration>) -> Duration {
     times.sort();
     times.get(times.len() / 2).copied().unwrap_or_default()
+}
+
+/// GitHub #1024: the measured side of the plan's line, which the leaf's own
+/// `peak_exec_bytes` (its plan) cannot give: what the process's device memory
+/// grew by since `before` ([`process_vram_bytes`], read with the load's buffers
+/// in use and no exec made). Not the card's free memory, which other programs
+/// move. It counts whatever else the process took meanwhile, so it errs above
+/// the execs' own; and it holds for the process's first load alone, since the
+/// driver makes a later one's execs out of what the loads before it gave back
+/// (0 bytes read for execs planned at 24 MiB, after another load). Nothing is
+/// held where the system tells no figure for the process.
+fn the_execs_took_no_more_than_the_line(before: Option<u64>, planned: u64, what: &str) {
+    let (Some(before), Some(after)) = (before, process_vram_bytes()) else {
+        println!("{what}: the execs planned at {planned} bytes at most; the process's own memory is not told here, nothing measured");
+        return;
+    };
+    let took = after as i64 - before as i64;
+    let line = ignis_core::vram::prefill_graph_bytes();
+    println!("{what}: the process took {took} bytes making its execs, planned at {planned} at most (the line {line})");
+    assert!(took > 0, "{what}: the process took {took} bytes for its execs: the reading measured nothing");
+    assert!(took as u64 <= line, "{what}: the process took {took} bytes for its execs, past the plan's line of {line}");
 }
 
 /// What a sequence's spans gave: each span's last logits and time, and the
@@ -377,7 +406,7 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     assert_eq!(end.ahead_mismatched, 0, "{what}: no exec readied ahead differed from its chunk's capture: {end:?}");
     assert!(
         end.peak_exec_bytes <= ignis_core::vram::prefill_graph_bytes(),
-        "{what}: the execs took {} bytes, past the plan's line of {}",
+        "{what}: the execs were planned at {} bytes, past the plan's line of {}",
         end.peak_exec_bytes,
         ignis_core::vram::prefill_graph_bytes()
     );
@@ -386,7 +415,7 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     let sparse = |x: &Spans, y: &Spans| median([&x.times[1..full(&a) as usize], &y.times[1..full(&b) as usize]].concat());
     println!(
         "{what}: {} graphed chunks ({} on execs readied ahead, {} checked, {} missed), {} execs instantiated, {} updated \
-         (mean {:?} at a call), capture mean {:?} at a call, readying mean {:?}; execs' bytes {} now, {} at most (the line {}); \
+         (mean {:?} at a call), capture mean {:?} at a call, readying mean {:?}; execs' planned bytes {} now, {} at most (the line {}); \
          a later full chunk's span: eager {:?}, graphed {:?}",
         end.graphed,
         end.ahead,
@@ -605,7 +634,7 @@ fn a_dflash2_load_graphs_the_chunks_its_window_keeps_nothing_of(path: &Path) {
     assert_eq!(after.graphed, before.graphed, "{what}: no tapped chunk runs as a graph: {after:?}");
     assert!(
         after.peak_exec_bytes <= ignis_core::vram::prefill_graph_bytes(),
-        "{what}: the execs took {} bytes, past the plan's line of {}",
+        "{what}: the execs were planned at {} bytes, past the plan's line of {}",
         after.peak_exec_bytes,
         ignis_core::vram::prefill_graph_bytes()
     );
@@ -623,7 +652,8 @@ fn a_graphed_chunk_prefills_as_an_eager_one() {
     // them, which stages experts through the prompt.
     let qwen4_last = LastLayer { layer: 39, hidden: 2048 };
     // GitHub #951: first, so the driver's memory for execs the test's process holds is this load's
-    // alone and the line is held against all of it.
+    // alone and the line is held against all of it. GitHub #1024: before the file's other tests too,
+    // which libtest runs in their names' order.
     a_solo_read_s_spans_launch_the_execs_readied_within_the_line(&qwen4);
     check(&qwen4, Some(14 << 30), qwen4_last);
     check(&qwen4, Some(6 << 30), qwen4_last);
@@ -636,11 +666,13 @@ fn a_graphed_chunk_prefills_as_an_eager_one() {
 /// to its own capture, with the eager cut's bits -- but one whose exec would
 /// not fit the plan's line beside the exec running, which runs eagerly at its
 /// call (the 16,384-token span's beside the 12,288-token one's, at most) --
-/// and the execs take no more of the card than the line at any time.
+/// and the execs take no more of the card than the line at any time, by the
+/// leaf's plan and by the process's own memory.
 fn a_solo_read_s_spans_launch_the_execs_readied_within_the_line(path: &Path) {
     const WIDEST: usize = 16_384;
     let cut = [CHUNK, 4096, 12_288, WIDEST, CHUNK];
     let what = format!("{} at {WIDEST}", path.display());
+    assert!(!CudaDevice::context_created(), "{what}: the process's first load, or its execs' memory cannot be read");
     let options = EngineOptions {
         prefill_chunk_tokens: WIDEST as u32,
         max_context_tokens: cut.iter().sum::<usize>() as u32,
@@ -658,6 +690,7 @@ fn a_solo_read_s_spans_launch_the_execs_readied_within_the_line(path: &Path) {
     let tokens = prompt(cut.iter().sum(), 4);
     engine.prefill_graphs(Some(false)).expect("the switch");
     let eager = served_cut(&engine, &tokens, &cut, false, &format!("{what}: eager"));
+    let own = process_vram_bytes();
     let before = engine.prefill_graphs(PrefillGraphsSwitch::Checking).expect("the switch");
     let named = served_cut(&engine, &tokens, &cut, true, &format!("{what}: each span naming the next"));
     same_spans(&named, &eager, &format!("{what}: named against eager"), &engine);
@@ -674,13 +707,14 @@ fn a_solo_read_s_spans_launch_the_execs_readied_within_the_line(path: &Path) {
     assert!(after.on && after.failed == 0, "{what}: no graph failed: {after:?}");
     assert!(
         after.peak_exec_bytes <= ignis_core::vram::prefill_graph_bytes(),
-        "{what}: the execs took {} bytes, past the plan's line of {}",
+        "{what}: the execs were planned at {} bytes, past the plan's line of {}",
         after.peak_exec_bytes,
         ignis_core::vram::prefill_graph_bytes()
     );
+    the_execs_took_no_more_than_the_line(own, after.peak_exec_bytes, &what);
     println!(
         "{what}: spans {cut:?}: {} on execs readied ahead, {} instantiated ({:?} at calls), {} updated, readying {:?}; \
-         execs' bytes {} now, {} at most (the line {}); spans eager {:?}, graphed {:?}",
+         execs' planned bytes {} now, {} at most (the line {}); spans eager {:?}, graphed {:?}",
         after.ahead - before.ahead,
         after.instantiated - before.instantiated,
         after.instantiate - before.instantiate,
@@ -710,7 +744,7 @@ fn a_graphed_flash_next_chunk_prefills_as_an_eager_one() {
 /// by default.
 #[test]
 #[ignore = "GPU profile only: the real artifacts"]
-fn a_dflash2_load_graphs_the_chunks_below_its_drafter_floor() {
+fn a_load_with_dflash2_graphs_the_chunks_below_its_drafter_floor() {
     let path = qwen4_test_artifact();
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));

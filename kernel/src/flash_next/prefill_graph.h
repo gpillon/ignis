@@ -42,10 +42,9 @@
 // line (set_budget). The driver keeps what an instantiation takes for later execs of their kind and
 // gives none of it back at a destroy (kernel/tests/bench_prefill_graph_launch.cu, `memory`), growing
 // it only when the execs alive need more, so the line holds the execs alive at once: an exec is
-// planned at its node count times a node's planned bytes (GitHub #1024, graph_budget.h: the same
-// choice at every start; one exec alone is always instantiated), and a readiness whose exec would
-// pass the line
-// beside the kept ones leaves its chunk to run eagerly at its call -- cheaper for the card than an
+// planned at its node count times a node's planned bytes and a margin (GitHub #1024, graph_budget.h:
+// the same choice at every start; one exec alone is always instantiated), and a readiness whose exec
+// would pass the line beside the kept ones leaves its chunk to run eagerly at its call -- cheaper for the card than an
 // instantiation there -- before which, the card idle, the execs the room needs are destroyed
 // (make_room, before a launch too): a destroy while the card works waits for that work in the served process (round 3's
 // served capture, 98-558 ms a destroy, though not in the probe), so none is made then; the chunk
@@ -152,8 +151,11 @@ class PrefillGraphs {
 
   // GitHub #951: the VRAM plan's line for the load's execs, in bytes (ignis_model_load_options's
   // prefill_graph_bytes); 0, none. An exec alone is instantiated whatever its size. GitHub #1024: and
-  // what a node of an exec is planned to take of it (prefill_graph_node_bytes).
-  void set_budget(uint64_t bytes, uint64_t node_bytes) { budget_ = GraphBudget{bytes, node_bytes}; }
+  // what an exec is planned to take of it, a node (prefill_graph_node_bytes) and past its nodes
+  // (prefill_graph_margin_bytes).
+  void set_budget(uint64_t bytes, uint64_t node_bytes, uint64_t margin_bytes) {
+    budget_ = GraphBudget{bytes, node_bytes, margin_bytes};
+  }
 
   // Whether the next chunk of a graphed shape runs as a graph: on from the load, off once a graph
   // failed (fail) or when a test turns it off. set_on(true) also forgets a failure. Either drops
@@ -275,6 +277,10 @@ class PrefillGraphs {
   // GitHub #951: the budget, and the stream readied execs are uploaded on, with the event a launch
   // waits for.
   GraphBudget budget_;
+  // GitHub #1024: what the driver is taken to hold for execs, by their plan: the most the ones alive
+  // at once were planned at, none of which a destroy gives back. fits_beside asks the card only for
+  // what passes it; the stats report it as peak_exec_bytes.
+  uint64_t driver_holds_ = 0;
   std::size_t wanted_ = 0;  // the nodes of an exec a readiness found no room for (make_room)
   cudaStream_t upload_stream_ = nullptr;
   cudaEvent_t uploaded_ = nullptr;

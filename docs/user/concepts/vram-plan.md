@@ -133,18 +133,21 @@ include:
   (`ignis_prefill_chunks_total` counts the
   chunks run each way, `ignis_prefill_graph_ahead_total` the graphs readied
   ahead, `ignis_prefill_graph_host_seconds_total` the host's time taking them,
-  and `ignis_prefill_graph_exec_bytes` their memory,
+  and `ignis_prefill_graph_exec_bytes` their planned memory,
   [Metrics](../reference/metrics.md)). The load keeps at most two graphs,
   the running one, which the next chunk of its shape finds updated for it,
-  and one other, planned at 12 MiB each, 24 MiB, where the RTX 5090 measured
-  at most 8 MiB each at the 2,048-token chunk; the graphs alive at once stay
+  and one other, planned at 12 MiB each, 24 MiB, where on the RTX 5090
+  Qwen4-35B-A3B's took 4 and 6 MiB at the 2,048-token chunk; the graphs alive at once stay
   within the 24 MiB, so a chunk whose graph would not fit beside the running
   one runs kernel by kernel, and the chunk after it finds its graph ready.
-  What a graph takes of the 24 MiB is its kernels times
-  `vram.prefill_graph_node_bytes` (`--vram-prefill-graph-node-bytes`, 2,000 bytes by
-  default), in whole 2 MiB pages and one more, not what the card's free memory lost while it
-  was made, which other programs move: the same load runs the same chunks as
-  graphs at every start. A card without the free memory for a second graph
+  From 0.12.2 what a graph takes of the 24 MiB is its kernels times
+  `vram.prefill_graph_node_bytes` (`--vram-prefill-graph-node-bytes`, 2,000
+  bytes by default) and a margin, `vram.prefill_graph_margin_bytes`
+  (`--vram-prefill-graph-margin-bytes`, 2 MiB by default), in whole 2 MiB
+  pages, so the same load runs the same chunks as graphs at every start; 0.12.1
+  counts what the card's free memory loses while a graph is made, which other
+  programs move, and may run one more chunk of every prompt kernel by kernel
+  from one start to the next. A card without the free memory for a second graph
   runs that chunk kernel by kernel.
   The line's two factors are fields: `vram.prefill_graph_slots`
   (`--vram-prefill-graph-slots`, 1 or 2, 2 by default) the graphs kept and

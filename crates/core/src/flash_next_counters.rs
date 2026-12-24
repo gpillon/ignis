@@ -46,7 +46,8 @@ pub struct FlashNextCounters {
 /// before a chunk's launch, which the card spends with nothing in flight;
 /// and the chunks launched from an exec readied ahead, the execs readied
 /// that the next call did not launch, the host's time readying them beside
-/// the card's work, and the device memory the kept execs take, now and at
+/// the card's work, and the device memory the kept execs are planned to take
+/// (GitHub #1024: by their node counts, no reading of the card), now and at
 /// most.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrefillGraphCounters {

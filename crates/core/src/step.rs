@@ -893,7 +893,8 @@ pub struct PrefillGraphs {
     pub failed: u64,
     pub off_reason: String,
     /// The device memory the kept execs are planned to take (GitHub #1024:
-    /// their nodes at [`crate::vram::PrefillGraphBudget::node_bytes`]), and
+    /// their nodes at [`crate::vram::PrefillGraphBudget::node_bytes`] and its
+    /// margin), and
     /// the most the ones kept at once were since the load.
     pub exec_bytes: u64,
     pub peak_exec_bytes: u64,

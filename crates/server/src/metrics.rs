@@ -2539,7 +2539,7 @@ pub fn render_prefill_graphs(out: &mut String, graphs: &PrefillGraphCounters) {
         out,
         "ignis_prefill_graph_exec_bytes",
         "gauge",
-        "Device memory of the prompt chunk graph execs: what the kept ones are planned to take, their nodes at vram.prefill_graph_node_bytes, now and at the most since the load, held within the VRAM plan's prefill_graphs line unless one alone passes it.",
+        "Device memory of the prompt chunk graph execs: what the kept ones are planned to take, their nodes at vram.prefill_graph_node_bytes and vram.prefill_graph_margin_bytes each, now and at the most since the load, held within the VRAM plan's prefill_graphs line unless one alone passes it.",
     );
     for (at, bytes) in [("now", graphs.exec_bytes), ("peak", graphs.peak_exec_bytes)] {
         let _ = writeln!(out, "ignis_prefill_graph_exec_bytes{{at=\"{at}\"}} {bytes}");
