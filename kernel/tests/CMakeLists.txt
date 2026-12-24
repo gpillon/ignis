@@ -1031,7 +1031,7 @@ endforeach()
 add_executable(ignis_kernel_moe_geometry_test test_moe_geometry.cpp)
 target_link_libraries(ignis_kernel_moe_geometry_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_moe_geometry_test COMMAND ignis_kernel_moe_geometry_test)
-# GitHub #1015: how the trap test below reads what its launch ended with (moe_trap_verdict.h).
+# GitHub #1015: how the trap tests below read what their launch ended with (moe_trap_verdict.h).
 # Header-only and linked against nothing: it runs with no card.
 add_executable(ignis_kernel_moe_trap_verdict_test test_moe_trap_verdict.cpp)
 add_test(NAME ignis_kernel_moe_trap_verdict_test COMMAND ignis_kernel_moe_trap_verdict_test)

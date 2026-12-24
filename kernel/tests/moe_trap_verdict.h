@@ -1,10 +1,12 @@
-// What a launch that must trap ended with, and what test_moe_slot_trap does about it -- OURS (GitHub
-// #1015). No CUDA in here: test_moe_trap_verdict holds the rule on a host with no card.
+// What a launch that must trap ended with, and what a trap test does about it -- OURS (GitHub #1015). No
+// CUDA in here: test_moe_trap_verdict holds the rule on a host with no card; moe_trap_case.h applies it.
 //
-// A display watchdog (Windows' TDR; on Linux, a card that drives a display) kills a launch past its run
-// time limit, cudaErrorLaunchTimeout. That says nothing of whether the kernel trapped, so it is neither
-// the trap nor a missing one: the case is tried once more in a process of its own, and must trap there.
-// Every other ending but the trap fails at once, a launch that completes included.
+// A display watchdog (Windows' TDR; on Linux, a card that drives a display) can reset the card under a
+// launch, which then ends with cudaErrorLaunchTimeout. It does not end every long launch: on the RTX 5090
+// a kernel that spun without a fault ran 9.6 minutes and was not reset, while launches meant to trap were
+// reset after 6 to 8 s. The error says nothing of whether the kernel trapped, so it is neither the trap
+// nor a missing one: the case is tried once more in a process of its own, and must trap there. Every
+// other ending but the trap fails at once, a launch that completes included.
 #ifndef IGNIS_MOE_TRAP_VERDICT_H
 #define IGNIS_MOE_TRAP_VERDICT_H
 
@@ -12,7 +14,7 @@
 
 namespace moe_test {
 
-// cudaErrorLaunchFailure and cudaErrorLaunchTimeout; test_moe_slot_trap.cu asserts they are.
+// cudaErrorLaunchFailure and cudaErrorLaunchTimeout; moe_trap_case.h asserts they are.
 constexpr int kErrorLaunchFailure = 719;
 constexpr int kErrorLaunchTimeout = 702;
 

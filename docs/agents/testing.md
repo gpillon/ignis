@@ -344,12 +344,17 @@ The first stage's time is CTest's run, not the leaf's build: on #767's run of
 (`ignis_kernel_image_gemm_test` 111 s, `ignis_kernel_hq_verify_chunked_exact_test`
 107 s and `ignis_kernel_image_attn_test` 84 s the longest).
 
-A `ignis_kernel_moe_slot_trap_*` test that fails under Windows with "the
-display watchdog reset the card" twice saw no missing trap: the driver did not
-report the trap in either run, which can last some minutes
-([#1015's finding](../findings/2026-12-24-a-trapped-launch-the-windows-driver-does-not-report.md)).
+An `ignis_kernel_moe_slot_trap_*` or `ignis_kernel_moe_nvfp4_decode_trap-*` test
+that fails under Windows with "the display watchdog reset the card" twice does
+not show a missing trap: most likely the driver did not report the trap in
+either run, which can go on for some minutes
+([#1015's finding](../findings/2026-12-24-a-launch-meant-to-trap-ends-at-times-at-the-windows-display-watchdog.md)).
 Run that test again later. One that keeps ending so may hide another fault, such
-as an out-of-bounds access.
+as an out-of-bounds access. The rule the tests read a launch's end by has its own
+test, `ignis_kernel_moe_trap_verdict_test`, which needs no card. Like
+`ignis_kernel_launch_plan_test` it is a CTest executable, so CI does not run it:
+`ctest --test-dir kernel/build -R ignis_kernel_moe_trap_verdict_test` runs it
+alone.
 
 The middle stage exists because the f64 layer oracle touches no GPU: it
 reads the stored weights through a memory map and evaluates them on the CPU.

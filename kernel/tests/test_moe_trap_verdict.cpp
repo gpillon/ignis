@@ -1,6 +1,7 @@
-// GitHub #1015: how test_moe_slot_trap reads what its launch ended with (moe_trap_verdict.h) -- OURS. A
-// trap passes, a display watchdog's reset is told apart and tried once more, and every other ending
-// fails, a launch that completes first of all: no retry may stand between it and the failure.
+// GitHub #1015: how the trap tests (test_moe_slot_trap, test_moe_nvfp4_decode's trap modes) read what
+// their launch ended with (moe_trap_verdict.h) -- OURS. A trap passes, a display watchdog's reset is told
+// apart and tried once more, and every other ending fails, a launch that completes first of all: no
+// retry may stand between it and the failure.
 //
 // Pure host logic, linked against nothing, so it runs while another process holds the card, and on a
 // host with none.
