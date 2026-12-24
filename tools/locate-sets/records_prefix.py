@@ -3,16 +3,18 @@ file's records holds by a margin, read on the saved answers of the whole
 set's run with no request asked (GitHub #1033).
 
     python tools/locate-sets/records_prefix.py <answers.jsonl> --bars nvfp4
-    python tools/locate-sets/records_prefix.py <answers.jsonl> --bars trellis-found --at 2 300
+    python tools/locate-sets/records_prefix.py <answers.jsonl> --bars trellis-found --at 3 207
 
 `answers.jsonl` is what `crates/server/tests/qwen4_locate_gpu.rs` appends
 under `IGNIS_QWEN4_LOCATE_ANSWERS` over a set of
 `qwen4_fresh_set.py`'s with rounds (`r00-` begins the ids of round 0). `--bars`
-names the floors, at the rates of that test's `support/locate_floors.rs`:
+names the floors, at `found_rules.py`'s rates, which
+`test_records_prefix.py` holds to that test's `support/locate_floors.rs`:
 
 - `nvfp4`: GitHub #1012's for a route with `found`;
 - `trellis-found`: GitHub #1028's second registration, for `found` read apart
-  on the trellis file;
+  on the trellis file, and beside them GitHub #1012's on the short states,
+  read on their picks alone, whatever their `found`;
 - `trellis-picks`: GitHub #1012's for a route with no `found`, the picks alone
   (so any answers over the same picks give it, whatever their `found`).
 
@@ -30,14 +32,14 @@ import argparse
 import json
 import math
 
-RIGHT, SHORT, KEPT = 0.90, 44 / 46, 0.95
+from found_rules import FLAG_RATES, KEPT_RATE, LEAST, RIGHT_RATES, SHORT_RATES
+
+RIGHT, SHORT, KEPT = RIGHT_RATES["records"], SHORT_RATES["records"], KEPT_RATE
 BARS = {
-    "nvfp4": {"right": RIGHT, "short": SHORT, "kept": KEPT, "absent": 0.90},
-    "trellis-found": {"right": RIGHT, "kept long and short": KEPT, "absent": 0.75},
+    "nvfp4": {"right": RIGHT, "short": SHORT, "kept": KEPT, "absent": FLAG_RATES["records"]["absent"]},
+    "trellis-found": {"right": RIGHT, "short by the pick": SHORT, "kept long and short": KEPT, "absent": 0.75},
     "trellis-picks": {"right": RIGHT, "short": SHORT},
 }
-# A floor is judged on at least this many questions.
-LEAST = 10
 
 
 def round_of(id):
@@ -67,6 +69,7 @@ def held(rows, bars, rounds, shorts):
     hits = {
         "right": [picked(r) and named(r) for r in present],
         "short": [picked(r) and named(r) for r in short],
+        "short by the pick": [picked(r) for r in short],
         "kept": [named(r) for r in present if picked(r)],
         "kept long and short": [named(r) for r in present + short if picked(r)],
         "absent": [not named(r) for r in long if r["variant"] == "absent"],

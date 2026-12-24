@@ -41,15 +41,20 @@ ones and the first 20 long ones of the fixture, in its order, a number chosen
 for a margin of 3 answers on every log floor on the saved answers of the whole
 set's run: a regression check, no measurement. Of each file's records it asks
 the first part of a set of its own chosen the same way (GitHub #1033,
-`tools/locate-sets/records_prefix.py`). The file's tests take 1,584 s (one run,
-2026-12-24). Its variables:
+`tools/locate-sets/records_prefix.py`). The trellis file's records are held to
+the bars GitHub #1028 judged their `found` by and, beside them, to 44 of 46
+short states right by the pick alone: a regression floor, no part of that
+verdict, and the one that sees a wrong pick on a short array. The file's tests
+take about 1,710 s (estimated: one run of 1,584 s on 2026-12-24, before that
+floor's 197 more short states). Its variables:
 
 - `IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole log set, the one with folded
-  logs of 30,000 lines, about 2,140 s (a sum of parts, never one run): for a
+  logs of 30,000 lines, about 2,260 s (a sum of parts, never one run): for a
   change to a log's route, heads or cut.
 - `IGNIS_QWEN4_LOCATE_RECORDS=all` asks the whole records sets, `2,200` their
   first two rounds of arrays and 200 short states: for a change to a records
-  route, heads or cut.
+  route, heads or cut. A part that leaves a floor under 10 questions (`1,5`)
+  is refused.
 - `IGNIS_QWEN4_LOCATE_KINDS=log` or `records` asks one kind alone.
 - `IGNIS_QWEN4_LOCATE_ANSWERS=<file>` appends each answer to a file, which
   `tools/locate-sets/answers_at_cuts.py` reads at any cut with no request

@@ -6,14 +6,14 @@ use std::io::Read;
 
 use crate::locate_floors_support::{
     FLAGGED_AUTHORED, FLAGGED_RECORDS, FLAGGED_REMOVED, KEPT, NVFP4_RECORDS, REGRESSION_LOGS, REGRESSION_NVFP4_RECORDS,
-    REGRESSION_TRELLIS_RECORDS, RIGHT_RECORDS, RecordsRead, SHORT_RECORDS, TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of,
-    records_floors, round_of,
+    REGRESSION_TRELLIS_RECORDS, RIGHT_RECORDS, RecordsPart, RecordsRead, SHORT_RECORDS, TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of,
+    records_floors, refuse_unjudged, round_of,
 };
 
 /// GitHub #1028: the trellis file's bars judge what `found` adds, 72 of 96
 /// absent questions flagged and 95% of the right picks kept over short and
-/// long arrays together, and leave the short states' picks out; the NVFP4
-/// file's are GitHub #1022's; a route with no `found` is held to its picks.
+/// long arrays together, and beside them its short states are held by their
+/// picks alone, whatever `found` said of them; the NVFP4 file's are GitHub #1022's; a route with no `found` is held to its picks.
 #[test]
 fn a_records_route_is_held_to_its_files_bars() {
     let mut reads = Vec::new();
@@ -36,13 +36,57 @@ fn a_records_route_is_held_to_its_files_bars() {
     };
     assert_eq!(
         floors(TRELLIS_RECORDS, true),
-        [("right", 18, 20, 0), ("found kept, long and short", 90, 95, -1), ("absent flagged", 72, 96, 0)]
+        [
+            ("right", 18, 20, 0),
+            ("short states right by the pick", 76, 80, -1),
+            ("found kept, long and short", 90, 95, -1),
+            ("absent flagged", 72, 96, 0)
+        ]
     );
     assert_eq!(
         floors(NVFP4_RECORDS, true),
         [("right", 18, 20, 0), ("short states right", 72, 80, -5), ("found kept", 18, 19, -1), ("absent flagged", 72, 96, -15)]
     );
-    assert_eq!(floors(TRELLIS_RECORDS, false), [("right", 18, 20, 0), ("short states right", 72, 80, -5)]);
+    assert_eq!(floors(NVFP4_RECORDS, false), [("right", 18, 20, 0), ("short states right", 72, 80, -5)]);
+}
+
+/// A wrong pick on a short state is no right pick for `found` to keep: only
+/// the floor on the picks sees it.
+#[test]
+fn wrong_picks_on_the_trellis_files_short_states_miss_a_floor() {
+    let read = |short, absent, picked, named| RecordsRead { short, absent, picked, named };
+    let mut reads = vec![read(false, false, true, true); 144];
+    reads.extend(vec![read(false, true, false, false); 72]);
+    reads.extend(vec![read(true, false, false, true); 207]);
+    let missed: Vec<&str> =
+        records_floors(TRELLIS_RECORDS, true, &reads).into_iter().filter(|(_, tally, rate)| !tally.holds(*rate)).map(|(name, ..)| name).collect();
+    assert_eq!(missed, ["short states right by the pick"]);
+}
+
+/// A part of a records set that leaves a floor too few questions to be judged
+/// is refused, naming it: it would pass with nothing held.
+#[test]
+fn a_part_that_leaves_a_floor_unjudged_is_refused_by_name() {
+    let part = |rounds, shorts| Some(RecordsPart { rounds, shorts });
+    assert_eq!(RecordsPart::named("2,200"), part(2, 200));
+    assert_eq!(RecordsPart::named("all"), Some(RecordsPart::ALL));
+    for malformed in ["", "2", "2,", "a,3", "2,200,1"] {
+        assert_eq!(RecordsPart::named(malformed), None, "{malformed}");
+    }
+    // `0,0`, `1,5` and `0,200` of a set whose round asks 48 present and 24 absent questions.
+    for bars in [NVFP4_RECORDS, TRELLIS_RECORDS] {
+        let nothing = refuse_unjudged(bars, true, (0, 0, 0)).unwrap_err();
+        for floor in ["right (0)", "short states right", "found kept", "absent flagged (0)"] {
+            assert!(nothing.contains(floor), "{floor}: {nothing}");
+        }
+        let few_short = refuse_unjudged(bars, true, (48, 24, 5)).unwrap_err();
+        assert!(few_short.contains("short states right") && few_short.contains("(5)"), "{few_short}");
+        assert!(!few_short.contains("absent") && !few_short.contains("kept"), "{few_short}");
+        assert!(refuse_unjudged(bars, true, (0, 0, 200)).unwrap_err().contains("absent flagged (0)"));
+        assert_eq!(refuse_unjudged(bars, true, (48, 24, 10)), Ok(()));
+    }
+    // A route with no `found` has no absent floor to judge.
+    assert_eq!(refuse_unjudged(TRELLIS_RECORDS, false, (48, 0, 10)), Ok(()));
 }
 
 /// A long records question's round begins its id, and a first part of a set
@@ -69,7 +113,7 @@ fn fixture(name: &str) -> serde_json::Value {
 fn the_regression_records_are_their_sets_first_rounds_and_short_states() {
     for (name, part, asked) in [
         ("qwen4-nvfp4-records-margin.json.gz", REGRESSION_NVFP4_RECORDS, (192, 96, 460)),
-        ("qwen4-trellis-records-found.json.gz", REGRESSION_TRELLIS_RECORDS, (144, 72, 10)),
+        ("qwen4-trellis-records-found.json.gz", REGRESSION_TRELLIS_RECORDS, (144, 72, 207)),
     ] {
         let doc = fixture(name);
         let questions = doc["questions"].as_array().unwrap();

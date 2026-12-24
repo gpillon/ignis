@@ -46,13 +46,29 @@ pub struct RecordsPart {
     pub shorts: usize,
 }
 
+impl RecordsPart {
+    /// The whole set.
+    pub const ALL: Self = Self { rounds: usize::MAX, shorts: usize::MAX };
+
+    /// The part `IGNIS_QWEN4_LOCATE_RECORDS` names: `all`, or
+    /// `<rounds>,<short states>`.
+    pub fn named(text: &str) -> Option<Self> {
+        if text == "all" {
+            return Some(Self::ALL);
+        }
+        let (rounds, shorts) = text.split_once(',')?;
+        Some(Self { rounds: rounds.parse().ok()?, shorts: shorts.parse().ok()? })
+    }
+}
+
 /// GitHub #1033's parts, the fewest rounds and then the fewest short states
 /// at which every floor held by at least 3 answers on the saved answers of
 /// the whole set's run (`tools/locate-sets/records_prefix.py`). The NVFP4
 /// file's short states held by 3 there and by 2 on the whole set: that
-/// floor's rate sits at its bar.
+/// floor's rate sits at its bar. The trellis file's is chosen with the floor
+/// on its short states' picks among the others ([`TRELLIS_RECORDS`]).
 pub const REGRESSION_NVFP4_RECORDS: RecordsPart = RecordsPart { rounds: 4, shorts: 460 };
-pub const REGRESSION_TRELLIS_RECORDS: RecordsPart = RecordsPart { rounds: 3, shorts: 10 };
+pub const REGRESSION_TRELLIS_RECORDS: RecordsPart = RecordsPart { rounds: 3, shorts: 207 };
 
 /// The log a long question is over, which its removed twin and its
 /// written-absent questions share: `l10500-00` of `l10500-00-pool~removed`.
@@ -96,8 +112,9 @@ pub fn first_rounds<'a>(ids: impl Iterator<Item = &'a str>, n: usize) -> Vec<&'a
 /// route reads `found`.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordsBars {
-    /// Right on the short states, judged where set.
-    pub short_right: Option<f64>,
+    /// Whether [`SHORT_RECORDS`] is read on the short states' picks alone,
+    /// before `found`, and not on the segments named.
+    pub short_by_pick: bool,
     /// Whether [`KEPT`] is read over the short states' right picks with the
     /// long arrays', and not over the long arrays' alone.
     pub kept_with_short: bool,
@@ -107,11 +124,13 @@ pub struct RecordsBars {
 
 /// GitHub #1012's floors, as GitHub #1022 held the NVFP4 file's records to.
 pub const NVFP4_RECORDS: RecordsBars =
-    RecordsBars { short_right: Some(SHORT_RECORDS), kept_with_short: false, flagged: FLAGGED_RECORDS };
+    RecordsBars { short_by_pick: false, kept_with_short: false, flagged: FLAGGED_RECORDS };
 /// GitHub #1028's second registration, for the trellis file: what `found`
-/// adds to picks already served, the short states' picks being no part of it.
+/// adds to picks already served; and beside them, no part of that verdict,
+/// the floor on the short states' picks GitHub #1012 held this file to, which
+/// `found kept`, counting right picks alone, does not see fall.
 pub const TRELLIS_RECORDS: RecordsBars =
-    RecordsBars { short_right: None, kept_with_short: true, flagged: FLAGGED_TRELLIS_RECORDS };
+    RecordsBars { short_by_pick: true, kept_with_short: true, flagged: FLAGGED_TRELLIS_RECORDS };
 
 /// What one records answer is counted by.
 #[derive(Debug, Clone, Copy)]
@@ -137,16 +156,38 @@ pub fn records_floors(bars: RecordsBars, finds: bool, reads: &[RecordsRead]) -> 
     };
     let right = |read: &RecordsRead| read.picked && read.named;
     let mut floors = vec![("right", tally(&|read| !read.short && !read.absent, &right), RIGHT_RECORDS)];
-    let short_right = if finds { bars.short_right } else { Some(SHORT_RECORDS) };
-    if let Some(rate) = short_right {
-        floors.push(("short states right", tally(&|read| read.short && !read.absent, &right), rate));
-    }
+    let short = |read: &RecordsRead| read.short && !read.absent;
+    floors.push(if bars.short_by_pick {
+        ("short states right by the pick", tally(&short, &|read| read.picked), SHORT_RECORDS)
+    } else {
+        ("short states right", tally(&short, &right), SHORT_RECORDS)
+    });
     if finds {
         let (name, with_short) = if bars.kept_with_short { ("found kept, long and short", true) } else { ("found kept", false) };
         floors.push((name, tally(&|read| !read.absent && read.picked && (with_short || !read.short), &|read| read.named), KEPT));
         floors.push(("absent flagged", tally(&|read| !read.short && read.absent, &|read| !read.named), bars.flagged));
     }
     floors
+}
+
+/// The refusal of a part of a records set that leaves a floor under
+/// [`LEAST`] questions, which would pass with nothing judged: `long` and
+/// `absent` questions over its arrays and `short` over its short states,
+/// every pick counted right.
+pub fn refuse_unjudged(bars: RecordsBars, finds: bool, (long, absent, short): (usize, usize, usize)) -> Result<(), String> {
+    let read = |short, absent| RecordsRead { short, absent, picked: !absent, named: !absent };
+    let mut reads = vec![read(false, false); long];
+    reads.extend(vec![read(false, true); absent]);
+    reads.extend(vec![read(true, false); short]);
+    let unjudged: Vec<String> = records_floors(bars, finds, &reads)
+        .into_iter()
+        .filter(|(_, tally, _)| tally.n < LEAST)
+        .map(|(name, tally, _)| format!("{name} ({})", tally.n))
+        .collect();
+    if unjudged.is_empty() {
+        return Ok(());
+    }
+    Err(format!("a floor is judged on at least {LEAST} questions, and this part leaves fewer to: {}", unjudged.join(", ")))
 }
 
 /// One floor's tally.

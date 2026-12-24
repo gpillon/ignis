@@ -14,7 +14,7 @@
     the logs' part of the same test, [GitHub #1029's finding](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md);
     the test, `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: RTX 5090, 788 fresh records questions a file: every floor holds; a part of each set holds all by 3 answers or more (trellis 226 questions, NVFP4 748), but NVFP4's short arrays, 481/500 against 95.7%, sit at their bar.
+- Summary: RTX 5090, 788 fresh records questions a file: every floor holds; a part of each set holds all by 3 answers or more (trellis 423 questions, NVFP4 748), but NVFP4's short arrays, 481/500 against 95.7%, sit at their bar.
 
 ## Question
 
@@ -67,12 +67,21 @@ floor's hits and, in brackets, the questions it held by):
 | File | Right, long arrays | Short states right | `found` kept | Absent flagged | Time |
 |---|---|---|---|---|---|
 | NVFP4 | 176/192 (+3) | 481/500 (+2) | 176/181 (+4) | 94/96 (+7) | 567 s |
-| trellis | 177/192 (+4) | no floor (485/500) | 662/671, short and long (+24) | 92/96 (+20) | 546 s |
+| trellis | 177/192 (+4) | no floor of the run's (485/500) | 662/671, short and long (+24) | 92/96 (+20) | 546 s |
 
 All 788 readings and 788 second requests of each file claimed their kept
 prompts. The picks alone: 181 of 192 long and 491 of 500 short on the NVFP4
 file, so its `found` rejects 5 and 10 right ones; 180 and 491 on the trellis
 file.
+
+**One floor added after the runs**, by the change's review, and none moved:
+the trellis file's short states right by the pick alone, before `found`, at
+the registered 44/46. GitHub #1028's bars leave it out, since they judge
+`found`, and `found` kept counts right picks only, so a test held to them alone
+passes with every short state's pick wrong. The whole set holds it by 12 (491
+of 500). It is the served test's, no part of #1028's verdict. The part was
+chosen again with it, by the registered rule on the same answers: without it
+the rule gives 3 rounds and 10 short states.
 
 **The parts chosen** (`python tools/locate-sets/records_prefix.py <answers>
 --bars nvfp4` and `--bars trellis-found`):
@@ -80,19 +89,24 @@ file.
 | File | Part | Questions | Right | Short states right | `found` kept | Absent flagged |
 |---|---|---|---|---|---|---|
 | NVFP4 | 4 rounds, 460 short | 748 | 176/192 (+3) | 443/460 (+3) | 176/181 (+4) | 94/96 (+7) |
-| trellis | 3 rounds, 10 short | 226 | 134/144 (+4) | no floor | 144/145 (+6) | 69/72 (+15) |
+| trellis | 3 rounds, 207 short | 423 | 134/144 (+4) | 201/207 (+3), by the pick | 331/336, short and long (+11) | 69/72 (+15) |
 
 **The NVFP4 file's short states by the number asked**: held by -1 at 100, -3
 at 200, 0 at 300 and at 400, 2 at 440, 3 at 460 to 468 and at 483 and 484, 2
-at every other number from 440 on, 500 included.
+at every other number from 440 on, 500 included. The trellis file's picks hold theirs by 3 or more at every number
+from 207 on.
 
-**The GPU test on the final code**, one run (2026-12-24, all its tests, the
-regression logs too): it passes in **1,584 s**, 898 s on the NVFP4 file and
-665 s on the trellis one, the records 458 s and 169 s of them. Both files'
-records counted exactly as in the table of parts above: against the first run,
+**The GPU test**, one run (2026-12-24, all its tests, the regression logs too),
+with the trellis part still at 10 short states: it passes in **1,584 s**, 898 s on the NVFP4 file and
+665 s on the trellis one, the records 458 s and 169 s of them. The NVFP4
+file's records counted exactly as in the table of parts above, and the trellis
+file's as those 226 questions did in the first run: against the first run,
 no question changed between named and not named, 6 of 974 changed their pick,
 none between right and wrong, and one `found` moved by 0.88. The logs' floors held
 too, the narrowest the NVFP4 file's folded removed targets (99 of 120, by 3).
+The 197 short states added since took 124 s in the trellis file's whole run,
+so the tests are estimated at about **1,710 s**; that part has not been run by
+itself.
 
 The logs are `.scratch/1033/leg-nvfp4.log`, `.scratch/1028b/leg1-trellis.log`
 and `.scratch/1033/final.log`, the answers `answers-nvfp4.jsonl`,
@@ -120,9 +134,10 @@ Observed:
 - **The NVFP4 file's test can still turn red with no change in the code**, on
   the short states: a run that loses four of these answers does. Read such a
   miss against this finding first.
-- The trellis part holds 10 short states, `found`'s 95% being held by the
-  long arrays: a change to short arrays alone on that file is read with
-  `IGNIS_QWEN4_LOCATE_RECORDS=all`.
+- The trellis file's short states are held twice: their picks by 44/46, and
+  `found` on the right ones with the long arrays' at 95%. A `found` that
+  rejects right picks on short arrays alone is seen only past 11 more of them; a
+  change aimed there is read with `IGNIS_QWEN4_LOCATE_RECORDS=all`.
 
 ## Limits and unknowns
 

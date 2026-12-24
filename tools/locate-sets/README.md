@@ -39,6 +39,7 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `log_cuts.py` | GitHub #1029: the logs' `found` cuts, each the largest that keeps every right calibration pick (`found_rules.keep_all_cut`), read from #1019's calibration results with no request asked. Its fresh questions: `qwen4_fresh_set.py --kinds logs` (`fixtures/locate/qwen4-logs-fresh.json.gz`). |
 | `answers_at_cuts.py` | GitHub #1028, #1029: what the served `locate` GPU test's kept answers (`IGNIS_QWEN4_LOCATE_ANSWERS`) give at any cut on `found`, over all of them or its regression logs (`--first-logs 20`), with no request asked. |
 | `records_prefix.py` | GitHub #1033: the fewest rounds of arrays and short states of a records set at which every floor of a file's records holds by 3 answers, read on the same kept answers. |
+| `test_records_prefix.py` | Its counts and its choice on hand-made answers, and its rates held to `found_rules.py`'s and the GPU test's (`python tools/locate-sets/test_records_prefix.py`). |
 | `test_answers_at_cuts.py` | Its counts on hand-made answers (`python tools/locate-sets/test_answers_at_cuts.py`). |
 | `acceptance_set.py` | GitHub #1021: the `locate` questions of `ignis-bench decisions`, `crates/server/tests/fixtures/locate/acceptance.json`. |
 | `test_acceptance_set.py` | Its promises, and the committed file is its output (`python tools/locate-sets/test_acceptance_set.py`). |

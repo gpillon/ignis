@@ -20,7 +20,9 @@
 //! answers on every log floor on the saved answers of the whole set's run, so
 //! they are a regression check and no measurement: the measurement is that
 //! run, GitHub #1029's verdict, recorded in its finding. The whole set takes
-//! about 550 s more than these; the file's tests take 1,584 s (one run).
+//! about 550 s more than these; the file's tests take about 1,710 s, estimated
+//! (one run of 1,584 s with 10 short states on the trellis file, and the 124 s
+//! its other 197 took in the whole set's run).
 //! `IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole log set, the one that reads a
 //! folded log of 30,000 lines. The finding says what these logs gave of the
 //! whole set's run.
@@ -34,7 +36,8 @@
 //! and it can turn this test red with no change in the code
 //! (`docs/findings/2026-12-24-qwen4-35b-a3b-records-floors-held-by-a-margin.md`).
 //! `IGNIS_QWEN4_LOCATE_RECORDS=all` asks the whole set, `2,200` its first two
-//! rounds and first 200 short states.
+//! rounds and first 200 short states; a part that leaves a floor under its 10
+//! questions is refused.
 //!
 //! **The load is the server's default** but for its idle unload and loop
 //! guard: with the host's retained slots on, every question over a state
@@ -89,6 +92,9 @@
 //! ([`TRELLIS_RECORDS`]: absent flagged 75%, `found` kept 95% over short and
 //! long arrays together, long arrays right 90%), and it is held to them here
 //! (`docs/findings/2026-12-24-qwen4-35b-a3b-trellis-records-found-under-its-own-bars.md`).
+//! Beside them, no part of that verdict, its short states are held at 44 of 46
+//! by the pick alone, whether or not `found` names it: `found` kept counts the
+//! right picks and would pass if every short state's pick were wrong.
 //!
 //! **The logs' cuts** are GitHub #1029's: each route's `found` rule as GitHub
 //! #1019 chose it, its cut moved from the smallest that flags the study's
@@ -136,7 +142,8 @@ use tower::ServiceExt;
 mod locate_floors;
 use locate_floors::{
     FLAGGED_AUTHORED, FLAGGED_REMOVED, KEPT, NVFP4_RECORDS, REGRESSION_LOGS, REGRESSION_NVFP4_RECORDS, REGRESSION_TRELLIS_RECORDS,
-    RIGHT_LOGS, RecordsBars, RecordsPart, RecordsRead, SHORT_LOGS, TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of, records_floors, round_of,
+    RIGHT_LOGS, RecordsBars, RecordsPart, RecordsRead, SHORT_LOGS, TRELLIS_RECORDS, Tally, first_logs, first_rounds, log_of, records_floors, refuse_unjudged,
+    round_of,
 };
 
 #[path = "support/follower_steps.rs"]
@@ -461,7 +468,7 @@ async fn judge(
             let present = reads.iter().filter(|read| read.short == short && !read.absent);
             format!("{}/{}", present.clone().filter(|read| read.picked).count(), present.count())
         };
-        line.push_str(&format!(" the picks alone, no floor: long {}, short {};", picked(false), picked(true)));
+        line.push_str(&format!(" the picks alone: long {}, short {};", picked(false), picked(true)));
     }
     println!("{line} {seconds:.0} s");
     let followed = FollowerSteps::of(server).since(before);
@@ -488,15 +495,13 @@ fn logs_asked() -> (Vec<JsonValue>, Vec<Question>) {
 
 /// `records`' states and the questions asked: its regression part, or what
 /// `IGNIS_QWEN4_LOCATE_RECORDS` names, every one (`all`) or other first
-/// rounds of arrays and short states (`2,200`).
+/// rounds of arrays and short states (`2,200`), refused where a floor would
+/// go unjudged.
 fn records_asked(records: &Records) -> (Vec<JsonValue>, Vec<Question>) {
     let (states, mut questions) = fixture(records.fixture);
     let part = match std::env::var("IGNIS_QWEN4_LOCATE_RECORDS").as_deref() {
         Err(_) => records.part,
-        Ok("all") => return (states, questions),
-        Ok(part) => part
-            .split_once(',')
-            .and_then(|(rounds, shorts)| Some(RecordsPart { rounds: rounds.parse().ok()?, shorts: shorts.parse().ok()? }))
+        Ok(part) => RecordsPart::named(part)
             .unwrap_or_else(|| panic!("IGNIS_QWEN4_LOCATE_RECORDS: {part:?} is neither all nor <rounds>,<short states>")),
     };
     questions.retain(|q| q.variant != "absent" || q.set != "short");
@@ -510,6 +515,11 @@ fn records_asked(records: &Records) -> (Vec<JsonValue>, Vec<Question>) {
         }
         _ => first.contains(&round_of(&q.id)),
     });
+    let count = |set: &str, variant: &str| questions.iter().filter(|q| q.set == set && q.variant == variant).count();
+    let asked = (count("records", "present"), count("records", "absent"), count("short", "present"));
+    if let Err(refused) = refuse_unjudged(records.bars, records.route.finds(), asked) {
+        panic!("IGNIS_QWEN4_LOCATE_RECORDS: {refused}");
+    }
     (states, questions)
 }
 

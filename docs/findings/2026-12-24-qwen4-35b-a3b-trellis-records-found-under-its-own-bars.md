@@ -147,7 +147,8 @@ run's 92 of 96 are what one rate near 90% can give.
   question whose second request finds the first's records gone is refused
   (`locate_prefix_lost`), as on the NVFP4 file.
 - The GPU test holds the trellis file's records to these bars on the first
-  part of this set
+  part of this set, and beside them its short states' picks to 44/46: a
+  regression floor, no part of this verdict
   ([GitHub #1033's finding](2026-12-24-qwen4-35b-a3b-records-floors-held-by-a-margin.md)).
   This set has given its verdict and gives no other.
 
