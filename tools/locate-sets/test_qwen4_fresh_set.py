@@ -14,6 +14,8 @@ FIXTURE = os.path.join(FIXTURES, "qwen4-fresh.json.gz")
 RECORDS_FIXTURE = os.path.join(FIXTURES, "qwen4-records-fresh.json.gz")
 TRELLIS_RECORDS_FIXTURE = os.path.join(FIXTURES, "qwen4-trellis-records-fresh.json.gz")
 
+LOGS_FIXTURE = os.path.join(FIXTURES, "qwen4-logs-fresh.json.gz")
+
 
 class Qwen4FreshSetTest(unittest.TestCase):
     def test_the_committed_fixture_names_this_maker_and_its_seeds(self):
@@ -56,6 +58,25 @@ class Qwen4FreshSetTest(unittest.TestCase):
         with gzip.open(RECORDS_FIXTURE) as f:
             read = {json.dumps(state) for state in json.load(f)["states"]}
         self.assertTrue(read.isdisjoint(json.dumps(state) for state in doc["states"]), "no state another set holds")
+
+    def test_the_logs_fixture_names_this_maker_its_seeds_and_holds_logs_at_its_studys_size(self):
+        """GitHub #1029's fresh questions: as many as GitHub #1019's long set over the logs read whole."""
+        with gzip.open(LOGS_FIXTURE) as f:
+            doc = json.load(f)
+        self.assertEqual(doc["made_by"], qwen4_fresh_set.LOGS_MADE_BY)
+        self.assertEqual(tuple(doc["seeds"].values()), qwen4_fresh_set.LOGS_SEEDS)
+        whole, folded = {}, {}
+        for q in doc["questions"]:
+            self.assertEqual(q["family"], "logs")
+            if q["set"] == "logs":
+                folded[q["variant"]] = folded.get(q["variant"], 0) + 1
+                if q["segments"] <= 10500:
+                    whole[q["variant"]] = whole.get(q["variant"], 0) + 1
+        self.assertEqual(whole, {"present": 156, "removed": 156, "authored": 52})
+        self.assertEqual(folded, {"present": 180, "removed": 180, "authored": 60})
+        used = qwen4_fresh_set.SEEDS + qwen4_fresh_set.RECORDS_SEEDS + qwen4_fresh_set.TRELLIS_RECORDS_SEEDS
+        self.assertTrue(set(qwen4_fresh_set.LOGS_SEEDS).isdisjoint(used + (20261240, 20261241, 20261242)),
+                        "no seed another set of the GPU test used")
 
     def test_a_removed_twin_is_kept_as_the_lines_it_changes(self):
         fixture = qwen4_fresh_set.Fixture()

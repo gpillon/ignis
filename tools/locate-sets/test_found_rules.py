@@ -209,5 +209,24 @@ class Apart(unittest.TestCase):
                          "the figures every candidate of GitHub #1019 got, on the same rows")
 
 
+class KeepAll(unittest.TestCase):
+    """GitHub #1029: the largest cut that keeps every right calibration pick."""
+
+    def test_it_sits_halfway_between_the_lowest_right_pick_and_the_absent_value_below_it(self):
+        self.assertAlmostEqual(R.keep_all_cut([0.9, 0.4, 0.95], {"removed": [0.1, 0.3, 0.5], "authored": [0.2]}), 0.35)
+
+    def test_with_no_absent_value_below_the_lowest_right_pick_it_is_that_pick(self):
+        self.assertEqual(R.keep_all_cut([0.4, 0.9], {"removed": [0.6]}), 0.4)
+
+    def test_its_figures_keep_every_right_pick_and_a_wrong_pick_moves_nothing(self):
+        rows = [{"absent": None, "pick_right": True, "found": v} for v in (0.4, 0.9)]
+        rows += [{"absent": None, "pick_right": False, "found": 0.35}]
+        rows += [{"absent": "removed", "pick_right": False, "found": v} for v in (0.1, 0.3, 0.5)]
+        got = R.keep_all_figures(rows)
+        self.assertAlmostEqual(got["cut"], 0.35)
+        self.assertEqual((got["kept"], got["right_picks"], got["present"]), (2, 2, 3))
+        self.assertEqual(got["flagged"], {"removed": {"hits": 2, "n": 3}})
+
+
 if __name__ == "__main__":
     unittest.main()

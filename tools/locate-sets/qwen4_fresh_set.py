@@ -32,6 +32,13 @@ GitHub #1019's records sets or more:
 (`crates/server/tests/fixtures/locate/qwen4-trellis-records-fresh.json.gz`), at
 GitHub #1022's sizes with seeds of its own (short 20261250, arrays 20261251).
 
+`--kinds logs` makes GitHub #1029's set, logs alone
+(`crates/server/tests/fixtures/locate/qwen4-logs-fresh.json.gz`): 80 short log
+states (seed 20261248) and thirteen logs of 3,000 lines, thirteen of 10,500 and
+four of 30,000, six asked events each, their removed twins and two
+written-absent questions each (seed 20261249), so that the logs read whole, to
+10,500 lines, are as many questions as GitHub #1019's long set (156 present).
+
 `--tokenizer` is the 27B's
 tokenizer file (`IGNIS_27B_TOKENIZER`), which counts a records array's
 tokens; `--locate` the 27B's study directory the makers read at import
@@ -61,6 +68,14 @@ RECORDS_TARGETS = 8
 # sizes, seeds no study or test used.
 TRELLIS_RECORDS_MADE_BY = "tools/locate-sets/qwen4_fresh_set.py --kinds trellis-records (GitHub #1028)"
 TRELLIS_RECORDS_SEEDS = (20261250, 20261251)
+
+# GitHub #1029's set: logs alone, at GitHub #1019's long-set size or more, seeds
+# no study or test used.
+LOGS_MADE_BY = "tools/locate-sets/qwen4_fresh_set.py --kinds logs (GitHub #1029)"
+LOGS_SEEDS = (20261248, 20261249)
+# {lines: logs}, and the written-absent questions of each.
+LOG_HOSTS, LOG_AUTHORED = {3000: 2, 10500: 2, 30000: 1}, 3
+LOGS_HOSTS, LOGS_AUTHORED = {3000: 13, 10500: 13, 30000: 4}, 2
 
 
 class Fixture:
@@ -95,8 +110,10 @@ class Fixture:
 
 def build(short, long_logs, record_seed, tokenizer, kinds="all"):
     """GitHub #1012's set (`kinds="all"`: short logs and records, long logs,
-    records arrays), or GitHub #1022's (`"records"`: short records and records
-    arrays alone, at its sizes; `long_logs` unread)."""
+    records arrays), GitHub #1022's (`"records"`: short records and records
+    arrays alone, at its sizes; `long_logs` unread), or GitHub #1029's
+    (`"logs"`: short and long logs alone; `record_seed` and `tokenizer`
+    unread)."""
     # The makers read the 27B's study files at import, from `common.LOC`.
     import locate_found
     import logs
@@ -104,7 +121,10 @@ def build(short, long_logs, record_seed, tokenizer, kinds="all"):
     import zd_records
 
     fixture = Fixture()
-    if kinds == "records":
+    hosts, authored = (LOGS_HOSTS, LOGS_AUTHORED) if kinds == "logs" else (LOG_HOSTS, LOG_AUTHORED)
+    if kinds == "logs":
+        shorts = logs.generate(random.Random(f"{short}/logs"), 80)
+    elif kinds == "records":
         shorts = records.generate(random.Random(f"{short}/records"), RECORDS_SHORT_STATES)
         targets = RECORDS_TARGETS
     else:
@@ -113,8 +133,10 @@ def build(short, long_logs, record_seed, tokenizer, kinds="all"):
     for q in shorts:
         fixture.add(q, "short", "absent" if q["absent"] else "present")
     if kinds != "records":
-        for q in locate_found.log_hosts(long_logs, [3000, 10500, 30000], {3000: 2, 10500: 2, 30000: 1}, 6, 3):
+        for q in locate_found.log_hosts(long_logs, sorted(hosts), hosts, 6, authored):
             fixture.add(q, "logs", q["variant"])
+    if kinds == "logs":
+        return fixture
     with tempfile.TemporaryDirectory() as work:
         zd_records.build(types.SimpleNamespace(out=work, seed=record_seed, lengths=[1000, 3300], targets=targets,
                                                absent=2, tokenizer=tokenizer))
@@ -127,22 +149,29 @@ def build(short, long_logs, record_seed, tokenizer, kinds="all"):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
-    ap.add_argument("--kinds", choices=("all", "records", "trellis-records"), default="all",
-                    help="GitHub #1012's set, or records alone: GitHub #1022's, GitHub #1028's")
+    ap.add_argument("--kinds", choices=("all", "records", "trellis-records", "logs"), default="all",
+                    help="GitHub #1012's set; records alone, GitHub #1022's or #1028's; logs alone, GitHub #1029's")
     ap.add_argument("--seeds", type=int, nargs="+", metavar="SEED",
                     help="all: SHORT LOGS RECORDS (default %s); records: SHORT RECORDS (default %s); "
-                    "trellis-records: SHORT RECORDS (default %s)"
-                    % tuple(" ".join(map(str, s)) for s in (SEEDS, RECORDS_SEEDS, TRELLIS_RECORDS_SEEDS)))
-    ap.add_argument("--tokenizer", **common.from_env("IGNIS_27B_TOKENIZER"))
+                    "trellis-records: SHORT RECORDS (default %s); logs: SHORT LOGS (default %s)"
+                    % tuple(" ".join(map(str, s)) for s in (SEEDS, RECORDS_SEEDS, TRELLIS_RECORDS_SEEDS, LOGS_SEEDS)))
+    ap.add_argument("--tokenizer", default=os.environ.get("IGNIS_27B_TOKENIZER"), help="required where the set holds records")
     ap.add_argument("--locate", default=common.LOC, help="the 27B's study directory (read only)")
     args = ap.parse_args()
     common.LOC = args.locate
+    if args.kinds != "logs" and not args.tokenizer:
+        ap.error("--tokenizer (or IGNIS_27B_TOKENIZER) is required where the set holds records")
     if args.kinds in ("records", "trellis-records"):
         made_by, seeds = {"records": (RECORDS_MADE_BY, RECORDS_SEEDS),
                           "trellis-records": (TRELLIS_RECORDS_MADE_BY, TRELLIS_RECORDS_SEEDS)}[args.kinds]
         short, record_seed = args.seeds or seeds
         fixture = build(short, None, record_seed, args.tokenizer, "records")
         doc = {"made_by": made_by, "seeds": {"short": short, "records": record_seed},
+               "states": fixture.states, "questions": fixture.questions}
+    elif args.kinds == "logs":
+        short, long_logs = args.seeds or LOGS_SEEDS
+        fixture = build(short, long_logs, None, args.tokenizer, "logs")
+        doc = {"made_by": LOGS_MADE_BY, "seeds": {"short": short, "logs": long_logs},
                "states": fixture.states, "questions": fixture.questions}
     else:
         short, long_logs, record_seed = args.seeds or SEEDS

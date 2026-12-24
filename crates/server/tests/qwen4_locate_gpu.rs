@@ -5,17 +5,15 @@
 //! `docs/findings/2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md`)
 //! on questions no study read.
 //!
-//! **The questions** (`fixtures/locate/qwen4-fresh.json.gz`) were made with
-//! the locate sets' tool (`tools/locate-sets`), seeds no study used, by
-//! `tools/locate-sets/qwen4_fresh_set.py` (`generate.py`'s log and record makers,
-//! seed 20261243; `locate_found.log_hosts`, 20261244: two logs of 3,000
-//! lines, two of 10,500 and one of 30,000, six asked events each, their
-//! removed twins and three written-absent questions each;
-//! `zd_records.build`, 20261245: arrays of 1,000 and 3,300 records of each
-//! kind, four targets and two absent values each): each state once, a
-//! removed twin as the lines it changes. The first set, seeds 20261240 to
-//! 20261242, was read once with the host's retained slots off, and is not
-//! read again (the finding has its figures).
+//! **The questions** were made with the locate sets' tool
+//! (`tools/locate-sets/qwen4_fresh_set.py`), seeds no study used, each state
+//! once, a removed twin as the lines it changes. Logs are GitHub #1029's set
+//! (`fixtures/locate/qwen4-logs-fresh.json.gz`, `--kinds logs`: 80 short log
+//! states, seed 20261248; thirteen logs of 3,000 lines, thirteen of 10,500
+//! and four of 30,000, six asked events each, their removed twins and two
+//! written-absent questions each, 20261249); each file's records have a set
+//! of their own (below). GitHub #1012's own set, seeds 20261243 to 20261245,
+//! and the one before it, 20261240 to 20261242, are not read here again.
 //!
 //! **The load is the server's default** but for its idle unload and loop
 //! guard: with the host's retained slots on, every question over a state
@@ -38,8 +36,9 @@
 //! records 90%; right on the short states' present questions, logs 39 of 43
 //! and records 44 of 46 as rates; where the route reads `found`, `found`
 //! kept on 95% of the present questions whose pick names a target, and the
-//! absent questions flagged (no segment named) at logs 60% with the target
-//! removed and 65% written absent, records 90%. A route with no `found`
+//! absent questions flagged (no segment named) at logs 80% with the target
+//! removed and 75% written absent (GitHub #1029, raised from the study's 60%
+//! and 65%), records 90%. A route with no `found`
 //! names a segment on every question; its absent records are asked and
 //! counted, with no floor. A floor missed is a failed test: a finding, never
 //! a floor moved. The floors and their rule are `support/locate_floors.rs`'s,
@@ -61,6 +60,11 @@
 //! their own (`fixtures/locate/qwen4-trellis-records-fresh.json.gz`,
 //! `qwen4_fresh_set.py --kinds trellis-records`: GitHub #1022's sizes, seeds
 //! 20261250 and 20261251), at the same floors.
+//!
+//! **The logs' cuts** are GitHub #1029's: each route's `found` rule as GitHub
+//! #1019 chose it, its cut moved from the smallest that flags the study's
+//! rates to the largest that keeps every right pick of the same calibration
+//! (`tools/locate-sets/log_cuts.py`).
 //!
 //! **A registered arm the file does not serve yet** takes its route's place
 //! for the test's load alone ([`registered`]), so nothing a caller sees
@@ -113,8 +117,8 @@ use follower_steps::FollowerSteps;
 /// The served trellis container, beside the NVFP4 one.
 const TRELLIS_FILE: &str = "qwen4_35b_a3b.ignis";
 
-/// GitHub #1012's fresh questions: every kind of both files.
-const FRESH: &str = "qwen4-fresh.json.gz";
+/// GitHub #1029's fresh questions: both files' logs, read whole and folded.
+const LOGS_FRESH: &str = "qwen4-logs-fresh.json.gz";
 /// GitHub #1022's: the NVFP4 file's records alone, a second arm's.
 const RECORDS_FRESH: &str = "qwen4-records-fresh.json.gz";
 
@@ -141,14 +145,26 @@ const RECORDS_APART: Route = Route {
 /// calibration.
 const TRELLIS_RECORDS_APART: Route = Route { cut: 0.003027506314926154, ..RECORDS_APART };
 
+/// GitHub #1029's cuts, as registered before their run
+/// (`docs/findings/2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md`):
+/// a log read whole, then a folded one, on each file.
+const TRELLIS_LOG_CUTS: (f64, f64) = (0.9929252313509408, 0.3924370344220374);
+const NVFP4_LOG_CUTS: (f64, f64) = (0.999148033621232, 0.19656610558203003);
+
 /// `served` with the arms registered for the file `name` in place of the
 /// routes they are judged against; a route the file does not serve stays
 /// unserved.
 fn registered(name: &str, served: LocateCalibration) -> LocateCalibration {
     let routes = served.routes;
-    let routes = match name {
-        "trellis" => Routes { records: routes.records.map(|_| TRELLIS_RECORDS_APART), ..routes },
-        _ => routes,
+    let ((whole, folded), records) = match name {
+        "trellis" => (TRELLIS_LOG_CUTS, TRELLIS_RECORDS_APART),
+        _ => (NVFP4_LOG_CUTS, RECORDS_APART),
+    };
+    let routes = Routes {
+        log: routes.log.map(|route| Route { cut: whole, ..route }),
+        folded_log: routes.folded_log.map(|route| Route { cut: folded, ..route }),
+        records: routes.records.map(|_| records),
+        ..routes
     };
     LocateCalibration { routes, ..served }
 }
@@ -417,7 +433,7 @@ async fn judge(
 
 /// Load `path`, ask every kind its calibration serves (or those
 /// `IGNIS_QWEN4_LOCATE_KINDS` names), and hold each to the floors: on the
-/// questions of [`FRESH`], each file's records on their own
+/// questions of [`LOGS_FRESH`], each file's records on their own
 /// ([`RECORDS_FRESH`], [`TRELLIS_RECORDS_FRESH`]).
 async fn file(name: &str, path: PathBuf) {
     let started = Instant::now();
@@ -437,22 +453,16 @@ async fn file(name: &str, path: PathBuf) {
         println!("{name}: {kinds} alone (IGNIS_QWEN4_LOCATE_KINDS)");
     }
     let asked = |kind: Kind| kinds.as_deref().is_none_or(|kinds| kinds.split(',').any(|named| named == kind.label()));
-    let fresh = fixture(FRESH);
-    let (records, records_arm) = match name {
-        "trellis" => (fixture(TRELLIS_RECORDS_FRESH), TRELLIS_RECORDS_APART),
-        _ => (fixture(RECORDS_FRESH), RECORDS_APART),
-    };
+    let logs = fixture(LOGS_FRESH);
+    let records = fixture(if name == "trellis" { TRELLIS_RECORDS_FRESH } else { RECORDS_FRESH });
     let app = loaded.app.as_ref().unwrap();
     let mut holds = true;
     let routes: Vec<_> = calibration.routes.served().filter(|&(kind, ..)| asked(kind)).collect();
     assert!(!routes.is_empty(), "{name}: it serves none of the kinds asked");
     for route in routes {
         let (states, questions) = match route {
-            (Kind::Records, _, served) => {
-                assert_eq!(served, records_arm, "{name}: the arm as GitHub #1022 or #1028 registered it");
-                &records
-            }
-            _ => &fresh,
+            (Kind::Records, ..) => &records,
+            _ => &logs,
         };
         holds &= judge(app, loaded.server.as_ref().unwrap(), name, states, questions, route).await;
     }

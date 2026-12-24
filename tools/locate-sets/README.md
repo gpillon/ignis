@@ -36,6 +36,7 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `qwen4_fresh_set.py` | GitHub #1012: the fresh questions of Qwen4-35B-A3B's served `locate` GPU test, `crates/server/tests/fixtures/locate/qwen4-fresh.json.gz` (short logs and records, long logs, records arrays; seeds no study used). Needs the 27B's tokenizer (`IGNIS_27B_TOKENIZER`) and the 27B's study directory, read only (`--locate`). |
 | `test_qwen4_fresh_set.py` | The committed fixtures name their maker and seeds, and a removed twin is kept as the lines it changes (`python tools/locate-sets/test_qwen4_fresh_set.py`). |
 | `records_apart.py` | GitHub #1022: the cut of a second arm for the NVFP4 file's records (the plain `choice` picks, `found` read apart by the `choice` under `hidden`, `found_rules.apart_cut`), read from #1019's calibration results with no request asked. Its fresh questions: `qwen4_fresh_set.py --kinds records` (`fixtures/locate/qwen4-records-fresh.json.gz`). |
+| `log_cuts.py` | GitHub #1029: the logs' `found` cuts, each the largest that keeps every right calibration pick (`found_rules.keep_all_cut`), read from #1019's calibration results with no request asked. Its fresh questions: `qwen4_fresh_set.py --kinds logs` (`fixtures/locate/qwen4-logs-fresh.json.gz`). |
 | `acceptance_set.py` | GitHub #1021: the `locate` questions of `ignis-bench decisions`, `crates/server/tests/fixtures/locate/acceptance.json`. |
 | `test_acceptance_set.py` | Its promises, and the committed file is its output (`python tools/locate-sets/test_acceptance_set.py`). |
 
@@ -412,3 +413,4 @@ are `found_rules.py`'s and the finding registers them before the first run.
 | qwen4-fresh | `qwen4_fresh_set.py` (seeds 20261243-45; 20261240-42 run 1's) | #1012: the served route's GPU test |
 | qwen4-records-fresh | `qwen4_fresh_set.py --kinds records` (seeds 20261246, 20261247) | #1022: the NVFP4 file's records by a second arm |
 | qwen4-trellis-records-fresh | `qwen4_fresh_set.py --kinds trellis-records` (seeds 20261250, 20261251) | #1028: the trellis file's records, `found` read apart |
+| qwen4-logs-fresh | `qwen4_fresh_set.py --kinds logs` (seeds 20261248, 20261249) | #1029: logs read whole and folded, at #1019's long-set size |
