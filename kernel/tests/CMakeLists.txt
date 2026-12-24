@@ -1031,6 +1031,10 @@ endforeach()
 add_executable(ignis_kernel_moe_geometry_test test_moe_geometry.cpp)
 target_link_libraries(ignis_kernel_moe_geometry_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_moe_geometry_test COMMAND ignis_kernel_moe_geometry_test)
+# GitHub #1015: how the trap test below reads what its launch ended with (moe_trap_verdict.h).
+# Header-only and linked against nothing: it runs with no card.
+add_executable(ignis_kernel_moe_trap_verdict_test test_moe_trap_verdict.cpp)
+add_test(NAME ignis_kernel_moe_trap_verdict_test COMMAND ignis_kernel_moe_trap_verdict_test)
 # What the expert kernels trap on rather than read as weights or store as a finite wrong answer:
 # a selected slot with no record, an expert id past the model's, a non-finite contribution. A
 # trap kills the context, so each condition runs in its own process.

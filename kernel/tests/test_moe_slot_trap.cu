@@ -17,12 +17,18 @@
 // split kernels (GitHub #959, Qwen4-35B-A3B's build alone).
 //
 // A trap leaves the CUDA context unusable, so every mode is its own process (one CTest entry
-// each). ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
+// each). On a card with a display watchdog (every one under Windows) the driver sometimes does not
+// report the trap, and the watchdog ends the halted launch instead: cudaErrorLaunchTimeout after about
+// 7 s, now and then for minutes on end (GitHub #1015). The test says so and runs the mode once more, in
+// a process of its own, which must trap; a second reset fails it, since a kernel that hangs would end
+// the same way. The rule is moe_trap_verdict.h's. ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
 #include "ignis_moe.h"
 #include "moe_experts_common.h"
 #include "moe_fixture.h"
+#include "moe_trap_verdict.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -30,7 +36,31 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+#endif
+
 using namespace moe_test;
+
+static_assert(kErrorLaunchFailure == cudaErrorLaunchFailure && kErrorLaunchTimeout == cudaErrorLaunchTimeout,
+              "moe_trap_verdict.h's error codes are CUDA's");
+
+// Runs `mode` again in a process of its own, marked as the retry; its exit code, or -1 if it did not run.
+static int run_again(const char *self, const char *mode) {
+#ifdef _WIN32
+  return static_cast<int>(_spawnlp(_P_WAIT, self, "test_moe_slot_trap", mode, "retry", nullptr));
+#else
+  char *const args[] = {const_cast<char *>("test_moe_slot_trap"), const_cast<char *>(mode), const_cast<char *>("retry"), nullptr};
+  pid_t pid = 0;
+  int status = 0;
+  if (posix_spawnp(&pid, self, nullptr, nullptr, args, environ) != 0 || waitpid(pid, &status, 0) != pid) return -1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+}
 
 int main(int argc, char **argv) {
   // A "-clusters" suffix runs a decode mode on the clusters route, "-registers" on the register
@@ -52,6 +82,8 @@ int main(int argc, char **argv) {
   const bool nan = mode == "decode-nan" || mode == "prefill-nan";
   int devices = 0;
   MOE_CUDA(cudaGetDeviceCount(&devices));
+  int run_time_limit = 0;
+  MOE_CUDA(cudaDeviceGetAttribute(&run_time_limit, cudaDevAttrKernelExecTimeout, 0));
   MOE_CUDA(cudaFree(nullptr));  // a working context before the deliberate failure
   const int tokens = prefill ? 32 : 2;
   const uint32_t max_tokens = 64;
@@ -98,30 +130,44 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  const auto launched = std::chrono::steady_clock::now();
   const int32_t rc = prefill ? ignis_moe_experts_prefill(dx.p, tokens, dids.as<int32_t>(), dw.as<float>(),
                                                          dslots.as<ignis_moe_slot>(), &ws, acc.as<int64_t>(), nullptr)
                              : ignis_moe_experts_decode(dx.p, tokens, dids.as<int32_t>(), dw.as<float>(),
                                                         dslots.as<ignis_moe_slot>(), &ws, acc.as<int64_t>(), nullptr);
   const cudaError_t err = cudaDeviceSynchronize();
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - launched).count();
   // stderr, which is unbuffered: std::_Exit flushes nothing, and under CTest stdout is a pipe.
   const std::string op_error = rc != 0 ? ignis_moe_last_error() : "";
-  std::fprintf(stderr, "trap (%s): launch rc %d%s%s, synchronize: %s (%d)\n", mode.c_str(), rc, op_error.empty() ? "" : ": ",
-               op_error.c_str(), cudaGetErrorString(err), static_cast<int>(err));
+  std::fprintf(stderr, "trap (%s): launch rc %d%s%s, synchronize: %s (%d), %.1f ms after the launch\n", mode.c_str(), rc,
+               op_error.empty() ? "" : ": ", op_error.c_str(), cudaGetErrorString(err), static_cast<int>(err), ms);
   // The trap is asynchronous, and the first call into the driver after the trapping kernel has
   // run reports it. That is usually the synchronize above. On a loaded host the op's own launch
   // check can come first (prefill: after its grouping kernels; decode: right after its launch),
   // and the op then returns -1 naming the launch failure (GitHub #424). Either way the context
   // holds cudaErrorLaunchFailure. A rejection before any launch leaves it at cudaSuccess, and an
   // out-of-bounds access at cudaErrorIllegalAddress.
-  const std::string launch_failure = std::string("launch failed: ") + cudaGetErrorString(cudaErrorLaunchFailure);
-  const bool trap_at_launch = rc != 0 && op_error.find(launch_failure) != std::string::npos;
-  if ((rc != 0 && !trap_at_launch) || err != cudaErrorLaunchFailure) {
+  const LaunchEnd end{rc, op_error, static_cast<int>(err), cudaGetErrorString(err), run_time_limit != 0};
+  const bool retried = argc > 2 && std::strcmp(argv[2], "retry") == 0;
+  const TrapOutcome outcome = read_launch(end);
+  if (outcome == TrapOutcome::WatchdogReset) {
+    std::fprintf(stderr, "test_moe_slot_trap (%s): the display watchdog reset the card before a trap was reported%s\n",
+                 mode.c_str(), retried ? ", again: this is not a launch that completed, and not a trap seen; run it again later"
+                         : "; running the mode once more, which must trap");
+  }
+  const TrapStep step = next_step(outcome, retried);
+  if (step == TrapStep::Retry) {
+    const int again = run_again(argv[0], argv[1] != nullptr ? argv[1] : "decode");
+    if (again != 0) std::fprintf(stderr, "test_moe_slot_trap (%s): the second run failed (exit %d)\n", mode.c_str(), again);
+    std::_Exit(again == 0 ? 0 : 1);
+  }
+  if (step == TrapStep::Fail) {
     std::fprintf(stderr, "test_moe_slot_trap (%s): expected the launch to trap (cudaErrorLaunchFailure)\n", mode.c_str());
     std::fflush(stderr);
     std::_Exit(1);
   }
   std::printf("test_moe_slot_trap (%s): OK, trap seen by %s\n", mode.c_str(),
-              trap_at_launch ? "the op's launch check" : "the synchronize");
+              seen_at_launch(end) ? "the op's launch check" : "the synchronize");
   // The context is gone after the trap; leave without touching it again.
   std::fflush(stdout);
   std::_Exit(0);

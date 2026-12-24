@@ -344,6 +344,12 @@ The first stage's time is CTest's run, not the leaf's build: on #767's run of
 (`ignis_kernel_image_gemm_test` 111 s, `ignis_kernel_hq_verify_chunked_exact_test`
 107 s and `ignis_kernel_image_attn_test` 84 s the longest).
 
+A `ignis_kernel_moe_slot_trap_*` test that fails under Windows with "the
+display watchdog reset the card" twice saw no missing trap: the driver did not
+report the trap in either run, which can last some minutes
+([#1015's finding](../findings/2026-12-24-a-trapped-launch-the-windows-driver-does-not-report.md)).
+Run that test again later. One that keeps ending so may be a kernel that hangs.
+
 The middle stage exists because the f64 layer oracle touches no GPU: it
 reads the stored weights through a memory map and evaluates them on the CPU.
 It was paying for ADR 0006's exclusivity that it never needed, so it now
