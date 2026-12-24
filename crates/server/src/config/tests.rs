@@ -726,7 +726,15 @@ fn the_head_sizes_are_unset_by_default_each_models_own_and_counted_in_image_cell
     assert_eq!(file.point_head_cells, None, "the general value");
     assert_eq!(file.for_family(ModelFamily::Qwen4_35bA3b).unwrap().point_head_cells, Some(2_304), "Qwen4-35B-A3B's own");
     assert_eq!(file.for_family(ModelFamily::Qwen38_27b).unwrap().point_head_cells, None, "the 27B's untouched");
+    // GitHub #1027: the size a smaller image is enlarged from, the same way.
+    assert_eq!(unset.point_enlarge_cells, None);
+    assert_eq!(config(&["--model-point-enlarge-cells", "2304"]).point_enlarge_cells, Some(2_304));
+    let scoped = config(&["--qwen435ba3b-model-point-enlarge-cells", "4096"]);
+    assert_eq!(scoped.point_enlarge_cells, None, "scoped to Qwen4-35B-A3B");
+    assert_eq!(scoped.for_family(ModelFamily::Qwen4_35bA3b).unwrap().point_enlarge_cells, Some(4_096));
     for bad in ["0", "-1", "many", "2.5"] {
+        let err = refused(&["--model-point-enlarge-cells", bad]);
+        assert!(err.contains("--model-point-enlarge-cells") && err.contains(bad), "{bad}: {err}");
         let err = refused(&["--model-point-head-cells", bad]);
         assert!(err.contains("--model-point-head-cells") && err.contains(bad), "{bad}: {err}");
     }

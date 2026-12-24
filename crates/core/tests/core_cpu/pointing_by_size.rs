@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use ignis_core::ArtifactHash;
 use ignis_core::pointing::{
-    Calibration, HeadCellsUnmeasured, PointingHead, Served, UnreadKeys, calibration, read_anchored,
+    Calibration, EnlargeCellsUnmeasured, Enlarged, Enlargement, HeadCellsUnmeasured, PointingHead, Served, UnreadKeys, calibration, read_anchored,
     read_anchored_with, read_head_map, read_head_map_with,
 };
 use serde_json::Value;
@@ -34,7 +34,9 @@ fn head_of(pair: &Value) -> PointingHead {
     PointingHead { gqa_ordinal: (layer - 3) / 4, query_head: pair[1].as_u64().expect("a head") as u32 }
 }
 
-fn served_of(value: &Value) -> Option<Served> {
+/// The sizes a record serves a reading from, `enlarged` the images under
+/// them it answers on enlarged (GitHub #1027).
+fn served_of(value: &Value, enlarged: Option<Enlarged>) -> Option<Served> {
     if value.is_null() {
         return None;
     }
@@ -43,7 +45,13 @@ fn served_of(value: &Value) -> Option<Served> {
         default_cells: cells("default_cells"),
         named_cells: cells("named_cells").expect("a reading served is served by name"),
         largest_cells: cells("largest_cells"),
+        enlarged,
     })
+}
+
+fn enlarged_of(value: &Value) -> Option<Enlarged> {
+    let cells = |key: &str| value[key].as_u64().unwrap_or_else(|| panic!("{key} in {value}")) as u32;
+    (!value.is_null()).then(|| Enlarged { from_cells: cells("from_cells"), to_cells: cells("to_cells") })
 }
 
 fn calibrated(name: &str) -> (Value, Calibration) {
@@ -72,8 +80,8 @@ fn each_qwen4_file_carries_the_calibration_its_record_names() {
             assert_eq!(set.fallback_cells(rows, cols), cells, "{name}: the fallback cells of {grid}");
         }
         assert_eq!(set.fallback_cells(30, 50), [0, 1499], "{name}: the first and the last on a grid not measured");
-        assert_eq!(found.point_served, served_of(&record["served"]["point"]), "{name}: the point's sizes");
-        assert_eq!(found.box_served, served_of(&record["served"]["box"]), "{name}: the box's sizes");
+        assert_eq!(found.point_served, served_of(&record["served"]["point"], enlarged_of(&record["enlarged_point"])), "{name}: the point's sizes");
+        assert_eq!(found.box_served, served_of(&record["served"]["box"], None), "{name}: the box's sizes");
         assert_eq!(found.unread, UnreadKeys::NoMass, "{name}: read over the keys the attention read");
         assert!(!found.point_after_reasoning && !found.box_after_reasoning, "{name}: GitHub #993, the heads miss after a reasoning");
     }
@@ -82,14 +90,21 @@ fn each_qwen4_file_carries_the_calibration_its_record_names() {
 /// What #1018 served, as its finding says: the trellis file from 6,400
 /// image cells, the NVFP4 file from 4,096, each uncensored file from 6,400
 /// with its standard file's heads; every one up to 16,384 cells; no box.
+/// And from which smaller image each is enlarged to its head size (GitHub
+/// #1027).
 #[test]
 fn the_served_sizes_are_the_studys() {
     let point = |name| calibrated(name).1.point_served.expect("a point served");
-    let from = |cells| Served { default_cells: Some(cells), named_cells: cells, largest_cells: Some(16_384) };
-    assert_eq!(point("c6e64547"), from(6_400), "trellis");
-    assert_eq!(point("a090c014"), from(4_096), "NVFP4");
-    assert_eq!(point("c05fa615"), from(6_400), "uncensored trellis");
-    assert_eq!(point("6aa9216c"), from(6_400), "uncensored NVFP4: one size above its standard file");
+    let from = |cells, enlarged_from| Served {
+        default_cells: Some(cells),
+        named_cells: cells,
+        largest_cells: Some(16_384),
+        enlarged: Some(Enlarged { from_cells: enlarged_from, to_cells: cells }),
+    };
+    assert_eq!(point("c6e64547"), from(6_400, 2_304), "trellis");
+    assert_eq!(point("a090c014"), from(4_096, 1_024), "NVFP4");
+    assert_eq!(point("c05fa615"), from(6_400, 2_304), "uncensored trellis");
+    assert_eq!(point("6aa9216c"), from(6_400, 1_024), "uncensored NVFP4: one size above its standard file");
     for name in RECORDS {
         assert_eq!(calibrated(name).1.box_served, None, "{name}: the head box missed on every file");
     }
@@ -110,7 +125,7 @@ fn the_heads_answer_from_their_size_up_to_the_largest_measured() {
         assert!(trellis.answers(16_384, named), "a 4,096 px square");
         assert!(!trellis.answers(16_385, named), "past the largest image measured: the chain");
     }
-    let by_name = Served { default_cells: None, named_cells: 2_304, largest_cells: Some(16_384) };
+    let by_name = Served { default_cells: None, named_cells: 2_304, largest_cells: Some(16_384), enlarged: None };
     assert!(!by_name.answers(9_000, false), "a reading passed by name alone never answers by default");
     assert!(by_name.answers(9_000, true));
 }
@@ -142,7 +157,7 @@ fn a_size_field_overrides_the_calibrated_size() {
     let moved = trellis.with_head_cells(Some(2_304), None).expect("under the largest size");
     assert_eq!(
         moved.point_served,
-        Some(Served { default_cells: Some(2_304), named_cells: 2_304, largest_cells: Some(16_384) })
+        trellis.point_served.map(|served| Served { default_cells: Some(2_304), named_cells: 2_304, ..served })
     );
     assert_eq!(moved.box_served, None, "the box's field unset: still not served");
     assert_eq!(
@@ -152,10 +167,10 @@ fn a_size_field_overrides_the_calibrated_size() {
     );
     let the_27b = ignis_core::pointing::calibrated_artifacts().next().and_then(calibration).expect("the 27B");
     let sized = the_27b.with_head_cells(Some(500), Some(700)).expect("the 27B's sizes have no bound");
-    assert_eq!(sized.point_served, Some(Served { default_cells: Some(500), named_cells: 500, largest_cells: None }));
+    assert_eq!(sized.point_served, Some(Served { default_cells: Some(500), named_cells: 500, largest_cells: None, enlarged: None }));
     assert_eq!(
         sized.box_served,
-        Some(Served { default_cells: None, named_cells: 700, largest_cells: None }),
+        Some(Served { default_cells: None, named_cells: 700, largest_cells: None, enlarged: None }),
         "the 27B's box stays the chain's by default"
     );
 }
@@ -171,7 +186,7 @@ fn a_reading_is_sized_where_an_image_can_fall_outside_it() {
     let the_27b = ignis_core::pointing::calibrated_artifacts().next().and_then(calibration).expect("the 27B");
     assert!(!the_27b.point_served.expect("a point").is_sized());
     assert!(!the_27b.box_served.expect("a box by name").is_sized());
-    assert!(Served { default_cells: None, named_cells: 1, largest_cells: None }.is_sized());
+    assert!(Served { default_cells: None, named_cells: 1, largest_cells: None, enlarged: None }.is_sized());
 }
 
 /// GitHub #1011 (spec #1017's review): a box field moves only a head `box`
@@ -203,6 +218,53 @@ fn a_size_field_past_the_largest_measured_size_is_refused() {
         trellis.with_head_cells(Some(20_000), Some(1)).map_err(|refused| refused.reading),
         Err("point")
     );
+}
+
+/// GitHub #1027: an image from the floor up to one cell under the head size
+/// is enlarged to the head size, by default and by name; one under the
+/// floor and one of the head size are not.
+#[test]
+fn an_image_between_the_floor_and_the_head_size_is_enlarged_to_it() {
+    let nvfp4 = calibrated("a090c014").1.point_served.expect("a point");
+    for named in [false, true] {
+        let enlargement = nvfp4.enlargement(named).expect("the file enlarges");
+        assert_eq!(enlargement, Enlargement { from_cells: 1_024, below_cells: 4_096, to_cells: 4_096 });
+        let taken: Vec<bool> = [1_023, 1_024, 4_095, 4_096].map(|cells| enlargement.takes(cells)).to_vec();
+        assert_eq!(taken, [false, true, true, false], "from 1,024 px square, under 2,048 px");
+    }
+    let by_name = Served { default_cells: None, ..nvfp4 };
+    assert_eq!(by_name.enlargement(false), None, "a reading served by name alone enlarges for no other question");
+    assert!(by_name.enlargement(true).is_some());
+    let the_27b = ignis_core::pointing::calibrated_artifacts().next().and_then(calibration).expect("the 27B");
+    assert_eq!(the_27b.point_served.expect("a point").enlargement(false), None, "the 27B's heads answer every image as it is");
+}
+
+/// The floor's field (GitHub #1027) raises the calibrated floor and never
+/// lowers it, at the head size turns the enlargement off, and does nothing
+/// where the calibration enlarges none.
+#[test]
+fn the_enlarging_floors_field_raises_it_and_serves_no_size_unmeasured() {
+    let trellis = calibrated("c6e64547").1;
+    let floor = |calibration: Calibration| calibration.point_served.and_then(|served| served.enlargement(false)).map(|e| e.from_cells);
+    assert_eq!(trellis.with_point_enlarge_cells(None), Ok(trellis), "unset, the calibration's own");
+    assert_eq!(trellis.with_point_enlarge_cells(Some(3_600)).map(floor), Ok(Some(3_600)));
+    assert_eq!(trellis.with_point_enlarge_cells(Some(2_304)), Ok(trellis), "the measured floor is a floor");
+    assert_eq!(trellis.with_point_enlarge_cells(Some(2_303)), Err(EnlargeCellsUnmeasured { cells: 2_303, smallest_cells: 2_304 }));
+    assert_eq!(trellis.with_point_enlarge_cells(Some(6_400)).map(floor), Ok(None), "at the head size nothing is enlarged");
+    let the_27b = ignis_core::pointing::calibrated_artifacts().next().and_then(calibration).expect("the 27B");
+    assert_eq!(the_27b.with_point_enlarge_cells(Some(1)), Ok(the_27b));
+}
+
+/// The head size's field beside the enlargement (GitHub #1027): lowered, an
+/// image from it up is read as it is; raised past the calibrated size, the
+/// size an image is enlarged to is no longer one the heads answer, and
+/// nothing is enlarged.
+#[test]
+fn a_moved_head_size_never_enlarges_to_a_size_the_heads_do_not_answer() {
+    let moved = |cells| calibrated("c6e64547").1.with_head_cells(Some(cells), None).expect("a size").point_served.and_then(|s| s.enlargement(false));
+    assert_eq!(moved(3_000), Some(Enlargement { from_cells: 2_304, below_cells: 3_000, to_cells: 6_400 }));
+    assert_eq!(moved(2_304), None, "every image from the floor is read as it is");
+    assert_eq!(moved(9_216), None);
 }
 
 /// A 3x4 map whose keys 1, 5, 6 and 10 the attention read, the rest

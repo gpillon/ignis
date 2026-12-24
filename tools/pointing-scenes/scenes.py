@@ -18,6 +18,10 @@ about this one.
 Deliberately not reusing `generate.py`: that script regenerates the
 *committed* fixture, and the committed PNGs are what three GPU tests assert
 against.
+
+`--width` and `--height` draw a scene that is not square (GitHub #1027): every
+part keeps its size, a fraction of the side of the square of the same area, and
+is placed over the whole canvas.
 """
 
 import argparse
@@ -51,20 +55,20 @@ def button(draw, box, fill, label, fsize):
               fill="#ffffff", font=f)
 
 
-def chrome(draw, side, rng):
+def chrome(draw, side, rng, width, height):
     """The same kind of app window the fixture draws, with its furniture
     jittered so the probe cannot learn the layout instead of the button."""
     bar = int(side * rng.uniform(0.04, 0.07))
     rail = int(side * rng.uniform(0.13, 0.20))
-    draw.rectangle([0, 0, side, bar], fill="#2b2f3a")
-    draw.rectangle([0, bar, rail, side], fill="#f0f1f4")
-    draw.rectangle([rail, bar, side, side], fill="#ffffff")
+    draw.rectangle([0, 0, width, bar], fill="#2b2f3a")
+    draw.rectangle([0, bar, rail, height], fill="#f0f1f4")
+    draw.rectangle([rail, bar, width, height], fill="#ffffff")
     draw.text((side * 0.015, bar * 0.28), "Project settings", fill="#ffffff",
               font=font(max(8, int(side * 0.022))))
     rows = rng.randint(4, 7)
     for i in range(rows):
         y = int(bar * 1.4 + i * side * 0.045)
-        if y + side * 0.027 < side:
+        if y + side * 0.027 < height:
             draw.rectangle([side * 0.015, y, rail * 0.9, y + side * 0.027],
                            fill="#dfe1e7")
 
@@ -74,10 +78,10 @@ def overlaps(a, b, pad):
                 or a[3] + pad < b[1] or b[3] + pad < a[1])
 
 
-def place(rng, side, w, h, taken):
+def place(rng, side, width, height, w, h, taken):
     for _ in range(200):
-        x0 = rng.randint(0, side - w)
-        y0 = rng.randint(0, side - h)
+        x0 = rng.randint(0, width - w)
+        y0 = rng.randint(0, height - h)
         box = (x0, y0, x0 + w, y0 + h)
         if not any(overlaps(box, t, side * 0.01) for t in taken):
             return box
@@ -90,18 +94,18 @@ LABELS = ["Save", "Cancel", "Export", "Delete", "Archive", "Share", "Run",
           "Stop", "Reset", "Apply", "Upload", "Print"]
 
 
-def varied_scene(rng, side):
+def varied_scene(rng, side, width, height):
     """The target's colour and name vary, and half the time the instruction
     names its label instead of its colour: every distractor then shares the
     palette, so no single colour identifies the target."""
-    image = Image.new("RGB", (side, side), "#ffffff")
+    image = Image.new("RGB", (width, height), "#ffffff")
     draw = ImageDraw.Draw(image)
-    chrome(draw, side, rng)
+    chrome(draw, side, rng, width, height)
     frac = rng.uniform(0.078, 0.269)
     w = int(side * frac)
     h = int(w * rng.uniform(0.22, 0.32))
     taken = []
-    target = place(rng, side, w, h, taken)
+    target = place(rng, side, width, height, w, h, taken)
     if target is None:
         return None
     taken.append(target)
@@ -114,7 +118,7 @@ def varied_scene(rng, side):
     for i in range(rng.randint(2, 4)):
         ow = int(w * rng.uniform(0.7, 1.15))
         oh = int(h * rng.uniform(0.85, 1.15))
-        box = place(rng, side, ow, oh, taken)
+        box = place(rng, side, width, height, ow, oh, taken)
         if box is None:
             continue
         taken.append(box)
@@ -130,10 +134,10 @@ def varied_scene(rng, side):
     return image, target, instruction, ("label" if by_label else "colour")
 
 
-def scene(rng, side):
-    image = Image.new("RGB", (side, side), "#ffffff")
+def scene(rng, side, width, height):
+    image = Image.new("RGB", (width, height), "#ffffff")
     draw = ImageDraw.Draw(image)
-    chrome(draw, side, rng)
+    chrome(draw, side, rng, width, height)
 
     # The blue button's size sweeps the fixture's own range, 7.8% to 26.9%
     # of the side, so the fit is not about one size either.
@@ -141,7 +145,7 @@ def scene(rng, side):
     w = int(side * frac)
     h = int(w * rng.uniform(0.22, 0.32))
     taken = []
-    blue = place(rng, side, w, h, taken)
+    blue = place(rng, side, width, height, w, h, taken)
     if blue is None:
         return None
     taken.append(blue)
@@ -150,7 +154,7 @@ def scene(rng, side):
     for _ in range(rng.randint(2, 4)):
         ow = int(w * rng.uniform(0.7, 1.15))
         oh = int(h * rng.uniform(0.85, 1.15))
-        box = place(rng, side, ow, oh, taken)
+        box = place(rng, side, width, height, ow, oh, taken)
         if box is None:
             continue
         taken.append(box)
@@ -168,18 +172,28 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=240)
     ap.add_argument("--side", type=int, default=1024)
+    ap.add_argument("--width", type=int, help="with --height, in place of --side: a scene that is not square")
+    ap.add_argument("--height", type=int)
     ap.add_argument("--seed", type=int, default=20260921)
     ap.add_argument("--out", default=".scratch/latent-probe/scenes")
     ap.add_argument("--varied", action="store_true",
                     help="vary the target's colour and name it by label half the time")
     args = ap.parse_args()
+    if (args.width is None) != (args.height is None):
+        ap.error("--width and --height go together")
+    size = {}
+    width, height = args.side, args.side
+    if args.width is not None:
+        size = {"width": args.width, "height": args.height}
+        width, height = args.width, args.height
+        args.side = round((width * height) ** 0.5)
 
     rng = random.Random(args.seed)
     os.makedirs(args.out, exist_ok=True)
     rows = []
     made = 0
     while made < args.n:
-        s = varied_scene(rng, args.side) if args.varied else scene(rng, args.side)
+        s = varied_scene(rng, args.side, width, height) if args.varied else scene(rng, args.side, width, height)
         if s is None:
             continue
         if args.varied:
@@ -197,9 +211,9 @@ def main():
             "instruction": instruction, "kind": kind,
         })
         made += 1
-    json.dump({"side": args.side, "seed": args.seed, "scenes": rows},
+    json.dump({"side": args.side, **size, "seed": args.seed, "scenes": rows},
               open(os.path.join(args.out, "manifest.json"), "w"), indent=1)
-    print(f"{made} scenes at {args.side}px in {args.out}")
+    print(f"{made} scenes at {width}x{height}px in {args.out}")
 
 
 if __name__ == "__main__":

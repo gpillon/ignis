@@ -588,7 +588,7 @@ async fn a_head_box_its_image_gives_to_the_chain_leaves_the_points_fork_to_the_p
         .next()
         .and_then(ignis_core::pointing::calibration)
         .expect("the 27B");
-    let sized = ignis_core::pointing::Served { default_cells: Some(100), named_cells: 100, largest_cells: None };
+    let sized = ignis_core::pointing::Served { default_cells: Some(100), named_cells: 100, largest_cells: None, enlarged: None };
     server.update_active(|model| {
         model.calibration = Some(ignis_core::pointing::Calibration { box_served: Some(sized), ..the_27b });
     });

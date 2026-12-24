@@ -516,6 +516,39 @@ impl Calibration {
             ..self
         })
     }
+
+    /// This calibration with the size a `point`'s image is enlarged from
+    /// moved by the load's configuration (GitHub #1027,
+    /// `model.point_enlarge_cells`): set, that many image cells in place of
+    /// the calibrated floor; unset, the calibrated one. It only raises the
+    /// floor: a size under the calibrated one is refused
+    /// ([`EnlargeCellsUnmeasured`]), since the heads were not measured to
+    /// pass on an image that small enlarged. At the head size or over, no
+    /// image is enlarged. A calibration that enlarges nothing ignores it.
+    pub fn with_point_enlarge_cells(self, cells: Option<u32>) -> Result<Self, EnlargeCellsUnmeasured> {
+        let (Some(served), Some(cells)) = (self.point_served, cells) else {
+            return Ok(self);
+        };
+        let Some(enlarged) = served.enlarged else {
+            return Ok(self);
+        };
+        if cells < enlarged.from_cells {
+            return Err(EnlargeCellsUnmeasured { cells, smallest_cells: enlarged.from_cells });
+        }
+        let enlarged = Some(Enlarged { from_cells: cells, ..enlarged });
+        Ok(Self { point_served: Some(Served { enlarged, ..served }), ..self })
+    }
+}
+
+/// `model.point_enlarge_cells` set under the smallest image the loaded
+/// file's heads were measured to pass on enlarged (GitHub #1027): the load
+/// is refused, since the field would serve a size nobody measured to pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnlargeCellsUnmeasured {
+    /// The size the field set, in image cells.
+    pub cells: u32,
+    /// The calibrated floor, in image cells.
+    pub smallest_cells: u32,
 }
 
 /// A size field set past the largest image its reading was measured on
@@ -552,6 +585,44 @@ pub struct Served {
     /// reading was measured on. `None` where no size bounds it (the 27B's,
     /// admitted at 1,024 px and 4,096 px alike).
     pub largest_cells: Option<u32>,
+    /// The smaller images the reading answers on once the server has
+    /// enlarged them (GitHub #1027), or `None` where it enlarges none.
+    pub enlarged: Option<Enlarged>,
+}
+
+/// The images under a reading's size it answers on enlarged (GitHub #1027),
+/// in image cells: calibration data, measured through the route
+/// (`docs/findings/2026-12-24-qwen4-35b-a3bs-heads-answer-a-point-on-an-image-the-server-enlarges.md`)
+/// and recorded beside the sizes (`enlarged_point` in
+/// `tools/pointing-scenes/pointing-heads-qwen4-*.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enlarged {
+    /// The fewest image cells enlarged: the smallest size measured to pass.
+    pub from_cells: u32,
+    /// The size an image is enlarged to: the file's calibrated head size,
+    /// the only one the enlargement was measured at, so a head size the
+    /// configuration moves does not move it.
+    pub to_cells: u32,
+}
+
+/// The enlargement a load serves a question with (GitHub #1027,
+/// [`Served::enlargement`]): an image of `from_cells` image cells or more
+/// and under `below_cells` is enlarged to at least `to_cells`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enlargement {
+    /// The fewest image cells enlarged, inclusive.
+    pub from_cells: u32,
+    /// The size the heads read an image as it is from, exclusive here.
+    pub below_cells: u32,
+    /// The fewest image cells an enlarged image has.
+    pub to_cells: u32,
+}
+
+impl Enlargement {
+    /// Whether an image of `cells` image cells is enlarged.
+    pub fn takes(&self, cells: u64) -> bool {
+        (u64::from(self.from_cells)..u64::from(self.below_cells)).contains(&cells)
+    }
 }
 
 impl Served {
@@ -560,6 +631,7 @@ impl Served {
         default_cells: Some(0),
         named_cells: 0,
         largest_cells: None,
+        enlarged: None,
     };
 
     /// Whether the heads answer an image of `cells` image cells, for a
@@ -571,6 +643,20 @@ impl Served {
             false => self.default_cells,
         };
         from.is_some_and(|from| cells >= from) && self.largest_cells.is_none_or(|largest| cells <= largest)
+    }
+
+    /// The enlargement a question gets (GitHub #1027), one that `named` the
+    /// heads or one with no `method`: `None` where the calibration enlarges
+    /// nothing, where its floor is at the head size or over, and where the
+    /// head size the load serves is past the size an image is enlarged to,
+    /// which the heads then do not answer.
+    pub fn enlargement(&self, named: bool) -> Option<Enlargement> {
+        let Enlarged { from_cells, to_cells } = self.enlarged?;
+        let below_cells = match named {
+            true => self.named_cells,
+            false => self.default_cells?,
+        };
+        (from_cells < below_cells && self.answers(to_cells, named)).then_some(Enlargement { from_cells, below_cells, to_cells })
     }
 
     /// Whether an image's size decides this reading at all: not where the
@@ -647,12 +733,12 @@ const CALIBRATED: &[([u8; 32], Calibration)] = &[
             unread: UnreadKeys::Refused,
         },
     ),
-    (QWEN4_TRELLIS, qwen4(layer_head(19, 4), &QWEN4_TRELLIS_SET, 6_400)),
-    (QWEN4_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 4_096)),
-    (QWEN4_UNCENSORED_TRELLIS, qwen4(layer_head(19, 4), &QWEN4_TRELLIS_SET, 6_400)),
+    (QWEN4_TRELLIS, qwen4(layer_head(19, 4), &QWEN4_TRELLIS_SET, 6_400, Some(2_304))),
+    (QWEN4_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 4_096, Some(1_024))),
+    (QWEN4_UNCENSORED_TRELLIS, qwen4(layer_head(19, 4), &QWEN4_TRELLIS_SET, 6_400, Some(2_304))),
     // Its own check missed at 2,048 px (228 of 240 buttons against 230),
     // so it serves one size above its standard file.
-    (QWEN4_UNCENSORED_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 6_400)),
+    (QWEN4_UNCENSORED_NVFP4, qwen4(layer_head(15, 3), &QWEN4_NVFP4_SET, 6_400, Some(1_024))),
 ];
 
 /// The largest image Qwen4-35B-A3B's heads were measured on: 4,096 px
@@ -664,9 +750,14 @@ const QWEN4_LARGEST_CELLS: u32 = 16_384;
 
 /// A Qwen4-35B-A3B calibration (GitHub #1018): `head` and `set`, a `point`
 /// served from `cells` image cells by default and by name up to
-/// [`QWEN4_LARGEST_CELLS`], no `box`, nothing after a reasoning, and a key
+/// [`QWEN4_LARGEST_CELLS`], and on a smaller image of `enlarged_from` cells
+/// or more enlarged to `cells` (GitHub #1027), no `box`, nothing after a reasoning, and a key
 /// the attention did not read carrying no mass.
-const fn qwen4(head: PointingHead, set: &'static HeadSet, cells: u32) -> Calibration {
+const fn qwen4(head: PointingHead, set: &'static HeadSet, cells: u32, enlarged_from: Option<u32>) -> Calibration {
+    let enlarged = match enlarged_from {
+        Some(from_cells) => Some(Enlarged { from_cells, to_cells: cells }),
+        None => None,
+    };
     Calibration {
         head,
         set: Some(set),
@@ -676,6 +767,7 @@ const fn qwen4(head: PointingHead, set: &'static HeadSet, cells: u32) -> Calibra
             default_cells: Some(cells),
             named_cells: cells,
             largest_cells: Some(QWEN4_LARGEST_CELLS),
+            enlarged,
         }),
         box_served: None,
         unread: UnreadKeys::NoMass,

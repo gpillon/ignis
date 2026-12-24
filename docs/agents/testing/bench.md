@@ -503,7 +503,8 @@ make stop
     KB in all, because flat colour compresses to 25 to 40 KB a scene at these
     sizes and a tracked image is the bytes every run and every file is asked.
     Each scene is asked as a `point` with no `method` (what a caller gets: the
-    heads on an image at or over the file's size, the chain under it), with
+    heads on an image at or over the file's size, and on a smaller one the
+    server enlarges to it since #1027, the chain under that), with
     `"method": "chain"` and with `"method": "head"`, each with `undetermined`
     off on the question; the first scene of a size also as a `box` with
     `"method": "head"`. A scene is a request of its own, so every time is a
@@ -534,8 +535,11 @@ make stop
   - *Reading it against the GPU tests.* On the files served at the spec's end:
     a head `point` answers from 6,400 cells on the trellis file and the
     uncensored trellis, from 4,096 on the NVFP4 file, and from 6,400 on the
-    uncensored NVFP4 file; under it `default` reads `chain` and `forced head`
-    reads `refused image_outside_head_size`. A `box` is the chain's on every
+    uncensored NVFP4 file, and on a smaller image enlarged (#1027) from 2,304
+    cells on both trellis files and 1,024 on both NVFP4 files, so at every
+    side here `default` and `forced head` are the heads'; under that floor
+    `default` reads `chain` and `forced head` reads `refused
+    image_outside_head_size`. A `box` is the chain's on every
     file. The heads' hits at three scenes a size should read the GPU test's
     rate (231 of 240 buttons at 3,072 px on the trellis file, 237 of 240 at
     2,560 on NVFP4): all three, or two of three where the chain's rate is

@@ -81,7 +81,7 @@ const SCENES: usize = 240;
 /// GitHub #1023's set `name`: `T` (trellis) or `N` (NVFP4), the native side,
 /// `B` (buttons) or `R` (rectangles).
 const fn set(name: &'static str, side: u32, seed: u64, kind: Kind) -> Set {
-    Set { ticket: 1023, name, side, seed, scenes: SCENES, kind }
+    Set { ticket: 1023, name, width: side, height: side, seed, scenes: SCENES, kind }
 }
 
 /// One native size of a file: its two sets.
@@ -166,7 +166,7 @@ async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out:
             set.name,
             scene.id
         );
-        let mapped = pixels(h).map(|p| native_point(p, file.head_side, set.side));
+        let mapped = pixels(h).map(|p| native_point(p, file.head_side, set.width));
         let (h_in, c_in) = (inside(mapped, scene.blue_box), inside(pixels(c), scene.blue_box));
         tally.heads += usize::from(h_in);
         tally.chain += usize::from(c_in);
@@ -185,7 +185,7 @@ async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out:
         file.file.name,
         set.name,
         scenes.len(),
-        set.side,
+        set.width,
         file.head_side,
         started.elapsed().as_secs_f64(),
         tally.heads,
@@ -208,14 +208,14 @@ async fn read_rung(file: &File, index: usize) {
         return;
     };
     let rung = file.rungs[index].as_ref().expect("a registered rung");
-    let side = rung.buttons.side;
+    let side = rung.buttons.width;
     if let Some(larger) = index.checked_sub(1).and_then(|i| file.rungs[i].as_ref()) {
-        let path = summary_path(&out, file, larger.buttons.side);
+        let path = summary_path(&out, file, larger.buttons.width);
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{}: {e}: the sizes are read largest first", path.display()));
         let summary: JsonValue = serde_json::from_str(&text).expect("a summary");
         if summary["clear_miss"].as_bool().expect("the summary says whether it was a clear miss") {
-            println!("{} {side} px: not read, the ladder ended at {} px on a clear miss", file.file.name, larger.buttons.side);
+            println!("{} {side} px: not read, the ladder ended at {} px on a clear miss", file.file.name, larger.buttons.width);
             return;
         }
     }

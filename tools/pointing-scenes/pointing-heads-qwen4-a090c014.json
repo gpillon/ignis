@@ -232,6 +232,10 @@
   },
   "box": null
  },
+ "enlarged_point": {
+  "from_cells": 1024,
+  "to_cells": 4096
+ },
  "rule": {
   "min_layer": 3,
   "min_selectivity": 0.9,

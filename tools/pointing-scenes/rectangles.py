@@ -16,7 +16,9 @@ heads look when nothing matches -- the fallback cells `ensemble_score.py
 select` excludes.
 
 Deterministic per `--seed`. Sizes scale with `--side` (1024 px: target short
-side 96-480 px, distractors 64-360 px). Needs Pillow and NumPy.
+side 96-480 px, distractors 64-360 px). `--width` and `--height` draw a
+scene that is not square (GitHub #1027), every part the size it has on the
+square of the same area. Needs Pillow and NumPy.
 """
 
 import argparse
@@ -31,14 +33,14 @@ COLOURS = {"red": (220, 30, 30), "green": (40, 170, 60), "blue": (30, 60, 220),
 GREY = (200, 200, 200)
 
 
-def rectangles(out, n, side, seed):
+def rectangles(out, n, side, seed, width, height):
     rng = np.random.default_rng(seed)
     k = side / 1024
 
     def rbox(lo, hi):
         w, h = int(rng.integers(round(lo * k), round(hi * k))), int(rng.integers(round(lo * k), round(hi * k)))
         m = round(16 * k)
-        x0, y0 = int(rng.integers(m, side - m - w)), int(rng.integers(m, side - m - h))
+        x0, y0 = int(rng.integers(m, width - m - w)), int(rng.integers(m, height - m - h))
         return (x0, y0, x0 + w, y0 + h)
 
     def apart(a, b):
@@ -59,7 +61,7 @@ def rectangles(out, n, side, seed):
         else:
             raise SystemExit(f"scene {i}: could not place {n_dist + 1} rectangles apart")
         others_c = rng.choice([c for c in names if c != colour], size=n_dist, replace=False)
-        im = Image.new("RGB", (side, side), GREY)
+        im = Image.new("RGB", (width, height), GREY)
         d = ImageDraw.Draw(im)
         d.rectangle([target[0], target[1], target[2] - 1, target[3] - 1], fill=COLOURS[colour])
         for b, c in zip(others, others_c):
@@ -93,17 +95,27 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=60)
     ap.add_argument("--side", type=int, default=1024)
+    ap.add_argument("--width", type=int, help="with --height, in place of --side: a scene that is not square")
+    ap.add_argument("--height", type=int)
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--blank", action="store_true", help="write the five blank priors instead")
     a = ap.parse_args()
+    if (a.width is None) != (a.height is None) or (a.blank and a.width):
+        ap.error("--width and --height go together, and not with --blank")
+    size = {}
+    width, height = a.side, a.side
+    if a.width is not None:
+        size = {"width": a.width, "height": a.height}
+        width, height = a.width, a.height
+        a.side = round((width * height) ** 0.5)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    scenes = blanks(out, a.side, a.seed) if a.blank else rectangles(out, a.n, a.side, a.seed)
+    scenes = blanks(out, a.side, a.seed) if a.blank else rectangles(out, a.n, a.side, a.seed, width, height)
     (out / "manifest.json").write_text(json.dumps(
-        {"side": a.side, "seed": a.seed, "source": f"rectangles.py{' --blank' if a.blank else ''}", "scenes": scenes},
+        {"side": a.side, **size, "seed": a.seed, "source": f"rectangles.py{' --blank' if a.blank else ''}", "scenes": scenes},
         indent=1))
-    print(f"{len(scenes)} scenes at {a.side}px in {out}")
+    print(f"{len(scenes)} scenes at {width}x{height}px in {out}")
 
 
 if __name__ == "__main__":

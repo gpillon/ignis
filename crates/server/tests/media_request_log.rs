@@ -71,6 +71,11 @@ impl Preparer for Counting {
         self.builds.fetch_add(1, Ordering::SeqCst);
         self.inner.prepare_media(item, bytes)
     }
+
+    fn prepare_enlarged(&self, item: usize, bytes: &[u8], cells: u32, _: &dyn Fn() -> bool) -> Result<PreparedMedia, ProcessorError> {
+        self.builds.fetch_add(1, Ordering::SeqCst);
+        self.inner.prepare_enlarged(item, bytes, cells)
+    }
 }
 
 /// The deterministic mock, reporting `micros` of encode time where the CUDA

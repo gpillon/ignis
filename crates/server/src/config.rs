@@ -560,6 +560,11 @@ pub struct Config {
     pub point_head_cells: Option<u32>,
     /// The same for a head `box` (`--model-box-head-cells`, GitHub #1011).
     pub box_head_cells: Option<u32>,
+    /// The smallest image, in image cells, `/v1/decide` enlarges to the
+    /// loaded file's head size for its heads to answer a `point` on
+    /// (`--model-point-enlarge-cells`, GitHub #1027): `None` keeps the loaded
+    /// file's calibrated floor.
+    pub point_enlarge_cells: Option<u32>,
     /// The maximum per-sequence context, in tokens (the largest prompt +
     /// generation budget a single request may reserve).
     pub max_context: u32,
@@ -1754,6 +1759,7 @@ fn derive(
         decision_temperature_milli: s.model.decision_temperature,
         point_head_cells: s.model.point_head_cells,
         box_head_cells: s.model.box_head_cells,
+        point_enlarge_cells: s.model.point_enlarge_cells,
         max_context: s.model.max_context,
         default_max_tokens: s.model.default_max_tokens,
         kv_format: s.model.kv_format,

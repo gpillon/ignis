@@ -251,6 +251,7 @@ async fn main() {
         // Read at a load, into its calibration (GitHub #1011).
         point_head_cells: _,
         box_head_cells: _,
+        point_enlarge_cells: _,
         max_context: _,
         default_max_tokens,
         kv_format: _,

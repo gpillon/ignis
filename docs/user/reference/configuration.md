@@ -521,7 +521,7 @@ The temperature `/v1/decide` reads this model's answers at: every probability a 
 | Per model | `--qwen38-model-point-head-cells`, `--qwen38flashnext-model-point-head-cells`, `--qwen435ba3b-model-point-head-cells` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The image size, in image cells (merged image tokens: a 2,560 px square is 6,400), from which `/v1/decide` reads a `point` off the loaded file's attention heads, by default and by `"method": "head"`; on a smaller image the digit chain answers, and a `point` asked of the heads is refused. Unset, the file's calibrated size: on Qwen4-35B-A3B 6,400 for its trellis file, 4,096 for its NVFP4 file, 6,400 for each uncensored file. The largest image the heads answer on is the file's own, the largest size measured (16,384 on Qwen4-35B-A3B), and no field moves it: a value past it refuses the load. The 27B's heads answer every image unset; set, from this size up, with no largest. A file with no calibrated heads, and a load without vision, ignore it.
+The image size, in image cells (merged image tokens: a 2,560 px square is 6,400), from which `/v1/decide` reads a `point` off the loaded file's attention heads, by default and by `"method": "head"`; a smaller image is enlarged to the file's own size first where `model.point_enlarge_cells` says so, and on any other the digit chain answers, and a `point` asked of the heads is refused. Unset, the file's calibrated size: on Qwen4-35B-A3B 6,400 for its trellis file, 4,096 for its NVFP4 file, 6,400 for each uncensored file. The largest image the heads answer on is the file's own, the largest size measured (16,384 on Qwen4-35B-A3B), and no field moves it: a value past it refuses the load. The 27B's heads answer every image unset; set, from this size up, with no largest. A file with no calibrated heads, and a load without vision, ignore it.
 
 ### `model.box_head_cells`
 
@@ -537,6 +537,21 @@ The image size, in image cells (merged image tokens: a 2,560 px square is 6,400)
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The same for a `box` read off the heads, in the `point`'s pass, on a file whose calibration serves one: it moves a size measured, never serves a box nobody measured. No Qwen4-35B-A3B file serves one, its head box having missed its floors, so there it does nothing and a `box` stays the chain's. The 27B's answers every image by `"method": "head"` unset, and from this size up set. A file with no calibrated heads, and a load without vision, ignore it.
+
+### `model.point_enlarge_cells`
+
+| | |
+|---|---|
+| Flag | `--model-point-enlarge-cells` |
+| Env var | `IGNIS_MODEL_POINT_ENLARGE_CELLS` |
+| Kind | `image-cells` |
+| Default | `unset` |
+| Rule | >= 1 |
+| Models | Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38-model-point-enlarge-cells`, `--qwen38flashnext-model-point-enlarge-cells`, `--qwen435ba3b-model-point-enlarge-cells` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The smallest image, in image cells, that `/v1/decide` enlarges to the loaded file's calibrated head size for its attention heads to answer a `point` on, the point given in the pixels of the image sent; the image is enlarged for that question alone. Unset, the smallest size the file's heads were measured to pass on enlarged: on Qwen4-35B-A3B 2,304 (a 1,536 px square) for its trellis file and 1,024 (1,024 px) for its NVFP4 file, and the same for the uncensored file of each. It only raises that size: a value under it refuses the load. At the head size or over, and where `model.point_head_cells` is set past the file's own size, nothing is enlarged and the digit chain answers a smaller image. A file whose heads answer no enlarged image (the 27B's answer every image as it is), and a load without vision, ignore it.
 
 ### `model.describe_schema`
 

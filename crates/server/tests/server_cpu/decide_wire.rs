@@ -1063,6 +1063,12 @@ fn a_qwen4_load_names_the_size_its_heads_answer_from() {
     assert_eq!((m.point, m.box_methods, m.box_default), ("head_set", "chain", "chain"));
     assert_eq!((m.point_cells, m.point_largest_cells, m.box_cells), (trellis.point_served.and_then(|s| s.default_cells), Some(16_384), None));
     assert!(m.summary.contains("image cells") && m.summary.contains("digit chain"), "{}", m.summary);
+    // GitHub #1027: and from which smaller image it is enlarged to that size.
+    assert_eq!(m.point_enlarge_cells, Some(2_304));
+    assert!(m.summary.contains("enlarged"), "{}", m.summary);
+    let off = load_methods(Some(trellis.with_point_enlarge_cells(Some(6_400)).expect("over the floor")), true);
+    assert_eq!(off.point_enlarge_cells, None);
+    assert!(!off.summary.contains("enlarged"), "{}", off.summary);
     let boxed = load_methods(Some(trellis.with_head_cells(None, Some(9_216)).expect("nothing to bound")), true);
     assert_eq!((boxed.box_methods, boxed.box_default, boxed.box_cells), ("chain", "chain", None));
 }

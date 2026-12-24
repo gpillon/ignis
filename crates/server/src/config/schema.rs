@@ -519,8 +519,9 @@ config_group! {
         /// The image size, in image cells (merged image tokens: a 2,560 px
         /// square is 6,400), from which `/v1/decide` reads a `point` off the
         /// loaded file's attention heads, by default and by `"method":
-        /// "head"`; on a smaller image the digit chain answers, and a `point`
-        /// asked of the heads is refused. Unset, the file's calibrated size:
+        /// "head"`; a smaller image is enlarged to the file's own size first
+        /// where `model.point_enlarge_cells` says so, and on any other the
+        /// digit chain answers, and a `point` asked of the heads is refused. Unset, the file's calibrated size:
         /// on Qwen4-35B-A3B 6,400 for its trellis file, 4,096 for its NVFP4
         /// file, 6,400 for each uncensored file. The largest image the heads
         /// answer on is the file's own, the largest size measured (16,384 on
@@ -538,6 +539,20 @@ config_group! {
         /// file with no calibrated heads, and a load without vision, ignore
         /// it.
         box_head_cells: Opt<ImageCells> = None, at_least(1), VISION_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The smallest image, in image cells, that `/v1/decide` enlarges to
+        /// the loaded file's calibrated head size for its attention heads to
+        /// answer a `point` on, the point given in the pixels of the image
+        /// sent; the image is enlarged for that question alone. Unset, the
+        /// smallest size the file's heads were measured to pass on enlarged:
+        /// on Qwen4-35B-A3B 2,304 (a 1,536 px square) for its trellis file
+        /// and 1,024 (1,024 px) for its NVFP4 file, and the same for the
+        /// uncensored file of each. It only raises that size: a value under it
+        /// refuses the load. At the head size or over, and where
+        /// `model.point_head_cells` is set past the file's own size, nothing
+        /// is enlarged and the digit chain answers a smaller image. A file
+        /// whose heads answer no enlarged image (the 27B's answer every image
+        /// as it is), and a load without vision, ignore it.
+        point_enlarge_cells: Opt<ImageCells> = None, at_least(1), VISION_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// Whether structured output describes a `json_schema` request's
         /// schema to the model, in a block after the conversation where the
         /// assistant's turn opens (ADR 0089): a model that has not read the

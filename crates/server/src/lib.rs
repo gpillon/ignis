@@ -571,6 +571,21 @@ impl Server {
         refused.map_or(Ok(self), Err)
     }
 
+    /// Enlarge a `point`'s image for the heads from this many image cells
+    /// (see [`ActiveModel::with_point_enlarge_cells`], GitHub #1027), or the
+    /// refusal a load gives a size under the smallest measured to pass.
+    pub fn with_point_enlarge_cells(
+        self,
+        cells: Option<u32>,
+    ) -> Result<Self, ignis_core::pointing::EnlargeCellsUnmeasured> {
+        let mut refused = None;
+        self.update_active(|model| match model.clone().with_point_enlarge_cells(cells) {
+            Ok(moved) => *model = moved,
+            Err(refusal) => refused = Some(refusal),
+        });
+        refused.map_or(Ok(self), Err)
+    }
+
     /// The content-part check every endpoint runs before admission (GitHub
     /// #175, #179): an image is refused on a load without vision, a video on
     /// every one, naming the model (GitHub #827), and on a model with no

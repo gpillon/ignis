@@ -106,7 +106,8 @@ pub struct PreparedMedia {
     pub grid: Grid,
     /// Row-major `[raw_patches, PATCH_FEATURES]` BF16 bits.
     pub patches: Vec<u16>,
-    /// SHA-256 of the acquired (encoded) bytes.
+    /// SHA-256 of the acquired (encoded) bytes, or [`enlarged_digest`]'s of
+    /// it for an image prepared enlarged.
     pub content_digest: [u8; 32],
     /// Size of the acquired bytes.
     pub encoded_bytes: usize,
@@ -125,6 +126,19 @@ pub struct PreparedMedia {
     /// ([`ProcessorOptions::resize_bounds`]): equal to `grid.vision_tokens()`
     /// unless the budget shrank the image (GitHub #248).
     pub natural_vision_tokens: u64,
+}
+
+/// The digest of the image whose bytes hash to `digest`, enlarged to at least
+/// `tokens` merged tokens (GitHub #1027). Not the image's own: the same bytes
+/// at another size are other placeholders and other patches, which a media
+/// cache, a shared prefix and the encoder's kept embeddings tell apart by
+/// their digest.
+pub fn enlarged_digest(digest: [u8; 32], tokens: u32) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(digest);
+    hash.update(b"enlarged to");
+    hash.update(tokens.to_le_bytes());
+    hash.finalize().into()
 }
 
 /// A prepared image placed in the prompt.
@@ -206,6 +220,15 @@ impl ProcessorOptions {
     pub fn resize_bounds(&self) -> (u64, u64) {
         let max_pixels = self.max_pixels.min(self.max_vision_tokens.saturating_mul((FACTOR * FACTOR) as u64));
         (self.min_pixels.min(max_pixels), max_pixels)
+    }
+
+    /// These options with the lower pixel bound raised to the area of
+    /// `tokens` merged tokens (GitHub #1027): an image under it is enlarged to
+    /// at least that many, its aspect ratio kept to the grid's rounding, by
+    /// the same resize. The upper bound and the budgets stay, so where they
+    /// are smaller the image comes out under `tokens`.
+    pub fn enlarging_to(&self, tokens: u32) -> Self {
+        Self { min_pixels: u64::from(tokens) * (FACTOR * FACTOR) as u64, ..self.clone() }
     }
 
     /// The size `smart_resize` gives an image under [`Self::resize_bounds`],
@@ -529,6 +552,15 @@ impl VisionProcessor {
             encoded_bytes: bytes.len(),
             natural_vision_tokens,
         })
+    }
+
+    /// [`Self::prepare_media`] of an image enlarged to at least `tokens`
+    /// merged tokens ([`ProcessorOptions::enlarging_to`]), its digest
+    /// [`enlarged_digest`]'s: another image to everything that compares two.
+    pub fn prepare_enlarged(&self, item: usize, bytes: &[u8], tokens: u32) -> Result<PreparedMedia, ProcessorError> {
+        let enlarging = Self { options: self.options.enlarging_to(tokens) };
+        let media = enlarging.prepare_media(item, bytes)?;
+        Ok(PreparedMedia { content_digest: enlarged_digest(media.content_digest, tokens), ..media })
     }
 
     /// Lay prepared media out in `rendered` (the chat template's output,

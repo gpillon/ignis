@@ -110,4 +110,9 @@ impl Preparer for Gated {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+
+    fn prepare_enlarged(&self, item: usize, bytes: &[u8], cells: u32, _: &dyn Fn() -> bool) -> Result<PreparedMedia, ProcessorError> {
+        self.builds.fetch_add(1, Ordering::SeqCst);
+        self.inner.prepare_enlarged(item, bytes, cells)
+    }
 }

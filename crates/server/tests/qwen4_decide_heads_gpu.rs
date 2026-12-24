@@ -17,10 +17,12 @@
 //!   are held to the study's floors and to the chain's count on the same
 //!   scenes, by the study's rule: on each set at least its floor and at least
 //!   the chain's count, and more than the chain over the two sets together.
-//! - **Below**: each scene asked a `point` with no `method`, which the chain
-//!   answers on every one; its count is printed, not floored (no bar was
-//!   written for it). The heads asked by name there are refused
-//!   (`image_outside_head_size`).
+//! - **Below**: each scene asked a `point` with no `method`, which the heads
+//!   answer on every one since GitHub #1027, on the image the server enlarges
+//!   to the file's size; its count is printed, not floored (no bar was
+//!   written for this set: `qwen4_decide_enlarged_gpu.rs` holds the floors on
+//!   enlarged images, and the chain under the size they are enlarged from).
+//!   The heads asked by name there answer too.
 //! - A `box` is the chain's on every file: with no `method` it answers
 //!   `chain` over an image the heads answer a `point` on, and asked of the
 //!   heads it is refused (`pointing_head_unavailable`).
@@ -71,7 +73,7 @@ struct Sets {
 /// GitHub #1011's set `name`: `T` (trellis) or `N` (NVFP4), the side, `B`
 /// (buttons) or `R` (rectangles).
 const fn set(name: &'static str, side: u32, seed: u64, scenes: usize, kind: Kind) -> Set {
-    Set { ticket: 1011, name, side, seed, scenes, kind }
+    Set { ticket: 1011, name, width: side, height: side, seed, scenes, kind }
 }
 
 /// The sets, written before the first run. The trellis file is served from
@@ -142,7 +144,7 @@ async fn above(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) -> 
         file.name,
         set.name,
         scenes.len(),
-        set.side,
+        set.width,
         started.elapsed().as_secs_f64(),
         floor(set.kind, scenes.len()),
     );
@@ -152,22 +154,22 @@ async fn above(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) -> 
 
 async fn below(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) {
     let started = Instant::now();
-    let mut chain = 0;
+    let mut heads = 0;
     let mut rows = Vec::with_capacity(scenes.len());
     for scene in scenes {
         let questions = format!(r#""q":{{"type":"point","instructions":{}}}"#, quoted(&scene.instruction));
         let (status, response, _) = decide(app, body(&set.png(scene), &questions)).await;
         let answer = &response["answers"]["q"];
-        assert_eq!((status, answer["method"].as_str()), (200, Some("chain")), "{} {} {}: {response}", file.name, set.name, scene.id);
-        chain += usize::from(inside(pixels(answer), scene.blue_box));
-        rows.push(json!({"id": scene.id, "box": scene.blue_box, "chain": answer}));
+        assert_eq!((status, answer["method"].as_str()), (200, Some("head")), "{} {} {}: {response}", file.name, set.name, scene.id);
+        heads += usize::from(inside(pixels(answer), scene.blue_box));
+        rows.push(json!({"id": scene.id, "box": scene.blue_box, "heads": answer}));
     }
     println!(
-        "{} {} ({} scenes, {} px, {:.0} s): every one the chain's, {chain} inside (reported, not floored)",
+        "{} {} ({} scenes, {} px, {:.0} s): every one the heads', on the image enlarged, {heads} inside (reported, not floored)",
         file.name,
         set.name,
         scenes.len(),
-        set.side,
+        set.width,
         started.elapsed().as_secs_f64()
     );
     write_out(set.name, &rows);
@@ -175,8 +177,8 @@ async fn below(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) {
     let named = format!(r#""q":{{"type":"point","instructions":{},"method":"head"}}"#, quoted(&scene.instruction));
     let (status, response, _) = decide(app, body(&set.png(scene), &named)).await;
     assert_eq!(
-        (status, response["error"]["code"].as_str()),
-        (422, Some("image_outside_head_size")),
+        (status, response["answers"]["q"]["method"].as_str()),
+        (200, Some("head")),
         "{} {}: the heads by name under the file's size: {response}",
         file.name,
         set.name
@@ -232,12 +234,12 @@ async fn holds(sets: &Sets) {
 
 #[test]
 #[ignore = "needs Qwen4-35B-A3B's trellis file, its fresh scenes and a GPU; run via the GPU profile (ADR 0006)"]
-fn the_trellis_files_heads_hold_their_floors_above_its_size_and_the_chain_answers_below() {
+fn the_trellis_files_heads_hold_their_floors_above_its_size_and_answer_below_it() {
     tokio::runtime::Runtime::new().expect("a runtime").block_on(holds(&SETS[0]));
 }
 
 #[test]
 #[ignore = "needs Qwen4-35B-A3B's NVFP4 file, its fresh scenes and a GPU; run via the GPU profile (ADR 0006)"]
-fn the_nvfp4_files_heads_hold_their_floors_above_its_size_and_the_chain_answers_below() {
+fn the_nvfp4_files_heads_hold_their_floors_above_its_size_and_answer_below_it() {
     tokio::runtime::Runtime::new().expect("a runtime").block_on(holds(&SETS[1]));
 }

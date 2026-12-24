@@ -32,9 +32,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ignis_artifact::vision::{
-    Budget, DecodeFailure, Grid, InvalidMedia, PreparedMedia, ProcessorError, ProcessorOptions, VisionProcessor,
+    enlarged_digest, Budget, DecodeFailure, Grid, InvalidMedia, PreparedMedia, ProcessorError, ProcessorOptions,
+    VisionProcessor,
 };
 use ignis_core::image::{ImageSize, RgbaImage};
+use ignis_core::pointing::Enlargement;
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Semaphore};
 
@@ -145,6 +147,16 @@ pub trait Preparer: Send + Sync + 'static {
         bytes: &[u8],
         cancelled: &dyn Fn() -> bool,
     ) -> Result<PreparedMedia, ProcessorError>;
+
+    /// [`Self::prepare_media`] of the item enlarged to at least `cells` image
+    /// cells, under [`enlarged_digest`] (GitHub #1027).
+    fn prepare_enlarged(
+        &self,
+        item: usize,
+        bytes: &[u8],
+        cells: u32,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PreparedMedia, ProcessorError>;
 }
 
 /// The processor has no checkpoint inside one image's decode and resize;
@@ -157,6 +169,16 @@ impl Preparer for VisionProcessor {
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<PreparedMedia, ProcessorError> {
         VisionProcessor::prepare_media(self, item, bytes)
+    }
+
+    fn prepare_enlarged(
+        &self,
+        item: usize,
+        bytes: &[u8],
+        cells: u32,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<PreparedMedia, ProcessorError> {
+        VisionProcessor::prepare_enlarged(self, item, bytes, cells)
     }
 }
 
@@ -643,6 +665,14 @@ impl CacheState {
     }
 }
 
+/// One item to prepare: its place in the prompt, its bytes and, for an image
+/// prepared enlarged (GitHub #1027), the image cells it is enlarged to.
+struct Source {
+    item: usize,
+    bytes: Vec<u8>,
+    enlarge_to: Option<u32>,
+}
+
 /// Prepared patch payloads keyed by (content digest, modality), LRU under a
 /// byte capacity, with single-flight for concurrent identical misses.
 struct MediaCache {
@@ -697,13 +727,12 @@ impl MediaCache {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Claim `bytes` (digest `digest`): a hit, a join onto an identical
+    /// Claim `source` (digest `digest`): a hit, a join onto an identical
     /// in-flight preparation, or a new preparation on `pool`.
     fn begin(
         self: &Arc<Self>,
         digest: [u8; 32],
-        item: usize,
-        bytes: Vec<u8>,
+        source: Source,
         preparer: &Arc<dyn Preparer>,
         pool: &Arc<Semaphore>,
     ) -> Ticket {
@@ -720,7 +749,7 @@ impl MediaCache {
         let flight = Arc::new(Flight { interested: AtomicUsize::new(1), done: watch::Sender::new(None) });
         state.inflight.insert(key, Arc::clone(&flight));
         drop(state);
-        tokio::spawn(produce(Arc::clone(self), key, item, bytes, Arc::clone(&flight), Arc::clone(preparer), Arc::clone(pool)));
+        tokio::spawn(produce(Arc::clone(self), key, source, Arc::clone(&flight), Arc::clone(preparer), Arc::clone(pool)));
         ticket(Disposition::Produced, None, Some(flight))
     }
 
@@ -743,12 +772,12 @@ impl MediaCache {
 async fn produce(
     cache: Arc<MediaCache>,
     key: CacheKey,
-    item: usize,
-    bytes: Vec<u8>,
+    source: Source,
     flight: Arc<Flight>,
     preparer: Arc<dyn Preparer>,
     pool: Arc<Semaphore>,
 ) {
+    let Source { item, bytes, enlarge_to } = source;
     let Ok(permit) = pool.acquire_owned().await else { return };
     if cache.abandon_if_unwanted(&key, &flight) {
         return;
@@ -767,7 +796,10 @@ async fn produce(
                     }
                     unwanted
                 };
-                let built = preparer.prepare_media(item, &bytes, &cancelled);
+                let built = match enlarge_to {
+                    None => preparer.prepare_media(item, &bytes, &cancelled),
+                    Some(cells) => preparer.prepare_enlarged(item, &bytes, cells, &cancelled),
+                };
                 if cache.abandon_if_unwanted(&key, &flight) {
                     return;
                 }
@@ -946,6 +978,20 @@ impl MediaAcquirer {
     /// prepared. What would refuse an image alone refuses the request
     /// wherever the image is.
     pub async fn acquire(&self, messages: &[ChatMessage], deadline: Instant) -> Result<AcquiredMedia, MediaRejection> {
+        self.acquire_enlarging(messages, deadline, None).await
+    }
+
+    /// [`Self::acquire`], the first image the model sees enlarged where
+    /// `enlargement` takes its size (GitHub #1027): the image a `point`
+    /// answers about. An image the request's budgets have no room for once
+    /// enlarged is prepared as it is, as is every other image, and none is
+    /// dropped for it.
+    pub async fn acquire_enlarging(
+        &self,
+        messages: &[ChatMessage],
+        deadline: Instant,
+        enlargement: Option<Enlargement>,
+    ) -> Result<AcquiredMedia, MediaRejection> {
         let parts = image_parts(messages);
         let limits = &self.limits;
         let max_items = (limits.max_raw_patches / 4).min(limits.max_vision_tokens);
@@ -994,6 +1040,7 @@ impl MediaAcquirer {
             .collect::<Result<Vec<_>, _>>()?;
         let limit = Weight { raw_patches: limits.max_raw_patches, vision_tokens: limits.max_vision_tokens, bytes: budget };
         let dropped = dropped_images(&weights, limit);
+        let enlarge_to = enlargement.and_then(|enlargement| self.enlarge_first(enlargement, &sources, &weights, dropped, limit));
         let mut stats = MediaStats {
             items: (parts.len() - dropped) as u32,
             dropped_items: dropped as u32,
@@ -1014,7 +1061,10 @@ impl MediaAcquirer {
             })
             .await
             .expect("hashing does not panic");
-            tickets.push((item, self.cache.begin(digest, item, bytes, &self.preparer, &self.pool)));
+            let enlarge_to = enlarge_to.filter(|_| item == dropped);
+            let digest = enlarge_to.map_or(digest, |cells| enlarged_digest(digest, cells));
+            let source = Source { item, bytes, enlarge_to };
+            tickets.push((item, self.cache.begin(digest, source, &self.preparer, &self.pool)));
         }
         let (mut raw_patches, mut vision_tokens, mut natural_vision_tokens) = (0u64, 0u64, 0u64);
         let mut media = Vec::with_capacity(tickets.len());
@@ -1061,6 +1111,28 @@ impl MediaAcquirer {
         stats.natural_vision_tokens = natural_vision_tokens;
         let media = media.into_iter().map(|m| Arc::try_unwrap(m).unwrap_or_else(|m| (*m).clone())).collect();
         Ok(AcquiredMedia { media, stats, dropped })
+    }
+
+    /// The image cells the first kept image, `sources[dropped]`, is enlarged
+    /// to (GitHub #1027), read from its header: `None` where `enlargement`
+    /// does not take its size, and where the load's pixel bound or `limit`
+    /// has no room for it enlarged.
+    fn enlarge_first(
+        &self,
+        enlargement: Enlargement,
+        sources: &[Vec<u8>],
+        weights: &[Weight],
+        dropped: usize,
+        limit: Weight,
+    ) -> Option<u32> {
+        let (bytes, weight) = (sources.get(dropped)?, weights.get(dropped)?);
+        if !enlargement.takes(weight.vision_tokens) {
+            return None;
+        }
+        let grid = self.limits.enlarging_to(enlargement.to_cells).header_grid(dropped, bytes).ok()?;
+        let enlarged = Weight::of(grid, bytes.len());
+        let total = weights[dropped + 1..].iter().fold(enlarged, |sum, &weight| sum.plus(weight));
+        (grid.vision_tokens() >= u64::from(enlargement.to_cells) && total.within(limit)).then_some(enlargement.to_cells)
     }
 }
 

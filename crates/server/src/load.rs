@@ -121,7 +121,9 @@ pub enum LoadError {
     /// `model.point_head_cells` or `model.box_head_cells` is set past the
     /// largest image the loaded file's heads were measured to answer on
     /// (`ignis.config.head_cells_unmeasured`, GitHub #1011): it would serve
-    /// a size nobody measured. The refusal names the field and the bound.
+    /// a size nobody measured. Or `model.point_enlarge_cells` is set under the
+    /// smallest they were measured to pass on enlarged (GitHub #1027). The
+    /// refusal names the field and the bound.
     HeadCellsUnmeasured(String),
     /// A host plan refused the load -- Flash-Next's, or the 27B's (ADR
     /// 0062): not enough RAM for its pinned lines and the margin
@@ -449,15 +451,20 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     crate::thinking::validate_defaults(&defaults, &provider.thinking_capabilities())
         .map_err(LoadError::ThinkingInvalid)?;
     // GitHub #1011: a head size past the largest its file's heads were
-    // measured on, before anything loads.
-    if config.vision.is_some() && (config.point_head_cells.is_some() || config.box_head_cells.is_some()) {
+    // measured on, and an enlarging floor under the smallest (GitHub #1027),
+    // before anything loads.
+    if config.vision.is_some()
+        && (config.point_head_cells.is_some() || config.box_head_cells.is_some() || config.point_enlarge_cells.is_some())
+    {
         let hash = ignis_artifact::Reader::open(artifact)
             .map(|reader| ignis_core::ArtifactHash::from_bytes(reader.content_hash()))
             .map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
         if let Some(calibration) = ignis_core::pointing::calibration(hash) {
             calibration
                 .with_head_cells(config.point_head_cells, config.box_head_cells)
-                .map_err(|refused| head_cells_unmeasured(&config, refused))?;
+                .map_err(|refused| head_cells_unmeasured(&config, refused))?
+                .with_point_enlarge_cells(config.point_enlarge_cells)
+                .map_err(|refused| enlarge_cells_unmeasured(&config, refused))?;
         }
     }
 
@@ -609,7 +616,9 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
     if config.vision.is_some() {
         active = active
             .with_head_cells(config.point_head_cells, config.box_head_cells)
-            .map_err(|refused| head_cells_unmeasured(&config, refused))?;
+            .map_err(|refused| head_cells_unmeasured(&config, refused))?
+            .with_point_enlarge_cells(config.point_enlarge_cells)
+            .map_err(|refused| enlarge_cells_unmeasured(&config, refused))?;
     }
     if let Some(acquirer) = acquirer {
         active = active.with_media(acquirer);
@@ -628,6 +637,17 @@ fn head_cells_unmeasured(config: &crate::config::Config, refused: ignis_core::po
     LoadError::HeadCellsUnmeasured(format!(
         "`{field}` is {} image cells, past the {} the loaded file's heads were measured to answer a {} on (the largest size measured); set it at most {}, or leave it unset for the file's own size",
         refused.cells, refused.largest_cells, refused.reading, refused.largest_cells
+    ))
+}
+
+/// The refusal of an enlarging floor under the smallest image the loaded
+/// file's heads were measured to pass on enlarged (GitHub #1027), naming the
+/// field as the operator gave it and the bound.
+fn enlarge_cells_unmeasured(config: &crate::config::Config, refused: ignis_core::pointing::EnlargeCellsUnmeasured) -> LoadError {
+    let field = config.basis.resolution().spelled("model", "point_enlarge_cells");
+    LoadError::HeadCellsUnmeasured(format!(
+        "`{field}` is {} image cells, under the {} the loaded file's heads were measured to answer a point on enlarged (the smallest size that passed); set it at least {}, or leave it unset for the file's own size",
+        refused.cells, refused.smallest_cells, refused.smallest_cells
     ))
 }
 

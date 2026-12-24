@@ -3,7 +3,8 @@
 //! with the calibration GitHub #1018 recorded for each, `main`'s load of a
 //! file, and a request through the route. `qwen4_decide_heads_gpu.rs` holds
 //! the served heads with it, and `qwen4_enlarged_point_gpu.rs` is the study
-//! of the enlarged image (GitHub #1023).
+//! of the enlarged image (GitHub #1023); `qwen4_decide_enlarged_gpu.rs` holds
+//! the image the server enlarges (GitHub #1027).
 //!
 //! The rule a set is held to (the floors, the edge rule, the verdict, the
 //! median) is [`rule`], which the server's CPU suite holds on CI.
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME;
+use ignis_core::ArtifactHash;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
 use ignis_core::pointing::{Calibration, PointingHead};
@@ -43,7 +45,8 @@ pub struct Set {
     /// The ticket that registered it, which its directory's name begins with.
     pub ticket: u32,
     pub name: &'static str,
-    pub side: u32,
+    pub width: u32,
+    pub height: u32,
     pub seed: u64,
     pub scenes: usize,
     pub kind: Kind,
@@ -61,9 +64,13 @@ impl Set {
             Kind::Rectangles => "rectangles.py",
             Kind::Buttons => "scenes.py --varied",
         };
+        let size = match self.width == self.height {
+            true => format!("--side {}", self.width),
+            false => format!("--width {} --height {}", self.width, self.height),
+        };
         format!(
-            "python tools/pointing-scenes/{maker} --side {} --seed {} --n {} --out <IGNIS_QWEN4_POINT_SCENES>/{}-{}",
-            self.side, self.seed, self.scenes, self.ticket, self.name
+            "python tools/pointing-scenes/{maker} {size} --seed {} --n {} --out <IGNIS_QWEN4_POINT_SCENES>/{}-{}",
+            self.seed, self.scenes, self.ticket, self.name
         )
     }
 
@@ -82,8 +89,8 @@ impl Set {
             false => Kind::Buttons,
         };
         assert_eq!(
-            (manifest.side, manifest.seed, manifest.scenes.len(), kind),
-            (self.side, Some(self.seed), self.scenes, self.kind),
+            (manifest.width.unwrap_or(manifest.side), manifest.height.unwrap_or(manifest.side), manifest.seed, manifest.scenes.len(), kind),
+            (self.width, self.height, Some(self.seed), self.scenes, self.kind),
             "{} is not the registered set {}: make it with `{}`",
             path.display(),
             self.name,
@@ -101,6 +108,10 @@ impl Set {
 #[derive(Deserialize)]
 struct Manifest {
     side: u32,
+    /// A scene that is not square's own sides, `side` then the square's of
+    /// its area.
+    width: Option<u32>,
+    height: Option<u32>,
     seed: Option<u64>,
     #[serde(default)]
     source: Option<String>,
@@ -118,7 +129,7 @@ pub struct Scene {
 
 // ── the files ───────────────────────────────────────────────────────────
 
-/// One standard file and its calibration as GitHub #1018 recorded it.
+/// One file and its calibration as GitHub #1018 recorded it.
 #[derive(Debug, Clone, Copy)]
 pub struct File {
     pub name: &'static str,
@@ -126,6 +137,8 @@ pub struct File {
     pub head: PointingHead,
     /// Its head size, in image cells.
     pub head_cells: u32,
+    /// Its content hash.
+    pub hash: &'static str,
 }
 
 /// The served trellis file, the catalog's `qwen4_35b_a3b.ignis`: the
@@ -137,6 +150,7 @@ pub const TRELLIS: File = File {
     path: || ignis_core::flash_next::qwen4_nvfp4_dir().join("qwen4_35b_a3b.ignis"),
     head: PointingHead { gqa_ordinal: 4, query_head: 4 },
     head_cells: 6_400,
+    hash: "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508",
 };
 
 pub const NVFP4: File = File {
@@ -144,13 +158,48 @@ pub const NVFP4: File = File {
     path: || ignis_core::flash_next::qwen4_nvfp4_dir().join(QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME),
     head: PointingHead { gqa_ordinal: 3, query_head: 3 },
     head_cells: 4_096,
+    hash: "a090c0140040e45d099bf668772e6a742db34bbdcbd5312dce57d9a3b8b957e5",
+};
+
+/// The uncensored trellis file, read by hand at the trellis file's path: a
+/// hard link under its name in a directory of its own, which
+/// `IGNIS_QWEN4_NVFP4_DIR` names for the run, removed after.
+pub const UNCENSORED_TRELLIS: File = File {
+    name: "uncensored trellis",
+    hash: "c05fa615d8e360ac80ba7a65f489ce5c6eea96f8e9f494e90633f409f834654e",
+    ..TRELLIS
+};
+
+/// The uncensored NVFP4 file, read at the NVFP4 file's path the same way.
+/// Its own check passed from one size above its standard file's.
+pub const UNCENSORED_NVFP4: File = File {
+    name: "uncensored nvfp4",
+    head_cells: 6_400,
+    hash: "6aa9216c2da81ea13c1968c930b62f18819351aba7be4aa8ff7da394a200453f",
+    ..NVFP4
 };
 
 impl File {
+    fn artifact(&self) -> ArtifactHash {
+        ArtifactHash::from_hex(self.hash).expect("a content hash")
+    }
+
+    /// Whether the file at this one's path is this one, by its content hash,
+    /// read from the container's header; false where the path has none.
+    pub fn is_on_disk(&self) -> bool {
+        let path = (self.path)();
+        path.exists() && {
+            let reader = ignis_artifact::Reader::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            ArtifactHash::from_bytes(reader.content_hash()) == self.artifact()
+        }
+    }
+
     /// [`load`] of this file, its calibration checked against the record's:
     /// the pointing head and the head size.
     pub fn load(&self) -> Option<(Loaded, Calibration)> {
-        let (loaded, calibration) = load(&(self.path)())?;
+        let (loaded, calibration, hash) = load(&(self.path)())?;
+        assert_eq!(hash, self.artifact(), "{}: the file loaded", self.name);
+        println!("{}: loaded, content hash {}", self.name, self.hash);
         let calibration = calibration.unwrap_or_else(|| panic!("{}: the file's content hash has no calibration", self.name));
         assert_eq!(calibration.head, self.head, "{}: the pointing head #1018 chose", self.name);
         assert_eq!(
@@ -186,7 +235,7 @@ impl Drop for Loaded {
 
 /// `main`'s load of `path` under `--profile rtx5090`, no config file read;
 /// `None` where the profile allows a skip.
-fn load(path: &Path) -> Option<(Loaded, Option<Calibration>)> {
+fn load(path: &Path) -> Option<(Loaded, Option<Calibration>, ArtifactHash)> {
     if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
@@ -209,7 +258,8 @@ fn load(path: &Path) -> Option<(Loaded, Option<Calibration>)> {
     };
     let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(180));
     let calibration = server.active().calibration;
-    Some((Loaded { app: Some(server.app()), model: Some(loaded.model) }, calibration))
+    let hash = server.active().text_engine().artifact();
+    Some((Loaded { app: Some(server.app()), model: Some(loaded.model) }, calibration, hash))
 }
 
 // ── the requests ────────────────────────────────────────────────────────

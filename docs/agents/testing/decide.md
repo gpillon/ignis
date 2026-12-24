@@ -166,9 +166,11 @@ the server's.
 The same scenario asks two more sets, `--sets pointing,locate`, once each
 (not under each `undetermined` and effort): `fixtures/pointing/acceptance/`,
 rectangles at 1,536, 2,048, 2,560 and 3,072 px under and over each served
-head size, and `fixtures/locate/acceptance.json`, logs, records and prose at
+head size (every one a size the heads answer, as it is or enlarged, since
+#1027), and `fixtures/locate/acceptance.json`, logs, records and prose at
 several lengths, present and absent. They detect errors in what the server
-routes and refuses; the GPU tests (`qwen4_decide_heads_gpu.rs` for `point`)
+routes and refuses; the GPU tests (`qwen4_decide_heads_gpu.rs` for `point`, `qwen4_decide_enlarged_gpu.rs` on an
+image the server enlarges)
 hold the floors. What each asks, the seeds, how to regenerate them and how to
 read the table against the GPU tests' counts:
 [bench.md](bench.md#the-decisions-table-scripted-github-999). Their shape and

@@ -954,15 +954,17 @@ server runs with `--model-tool-arguments held`: set it to `as-sent`
 ### `422 image_outside_head_size` on a `point` asked with `"method": "head"`
 
 From 0.12.2. The loaded file's attention heads answer a `point` from a size,
-in image cells, and the image is under it or past the largest image they were
-measured on; the message names both. On Qwen4-35B-A3B the heads answer from
-6,400 cells (a 2,560 px square) on its trellis file and 4,096 (2,048 px) on
-its NVFP4 file, up to 16,384. Send the image at a larger size, ask for
-`"method": "chain"`, or leave `method` out: on an image the heads do not
-answer, the digit chain does. The Playground's Decide tab shrinks an image to
-1,568 px on its longest side, under every Qwen4-35B-A3B file's size, so there
-a `point` is the chain's
-([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).
+in image cells, and on a smaller image enlarged to it from the file's
+enlarging floor, and the image is under that floor or past the largest image
+they were measured on; the message names them. On Qwen4-35B-A3B the heads
+answer from 6,400 cells (a 2,560 px square) on its trellis file and 4,096
+(2,048 px) on its NVFP4 file, up to 16,384, and on an enlarged image from
+2,304 cells (1,536 px) and 1,024 (1,024 px). Send the image at a larger size,
+ask for `"method": "chain"`, or leave `method` out: on an image the heads do
+not answer, the digit chain does. A message that names the load's vision
+budget is about an image of a size the heads answer, which the load has no
+room for enlarged: raise `vision.max_tokens`, send fewer images, or ask for
+the chain ([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).
 
 ### A load refuses a head size past the largest measured
 
@@ -971,7 +973,11 @@ is … image cells, past the 16384 the loaded file's heads were measured to
 answer a point on (the largest size measured)". The field sets the size the
 heads answer from; the largest image they answer on is the file's own, the
 largest its study measured, and no field moves it. Set the field at most that
-size, or leave it unset for the file's own size. The message names the field
+size, or leave it unset for the file's own size. The same ERROR names
+`model.point_enlarge_cells` set "under the … the loaded file's heads were
+measured to answer a point on enlarged": the field raises the smallest image
+the server enlarges for the heads and never lowers it, so set it at least that
+size, or leave it unset. The message names the field
 as you gave it (flag, environment variable or file key). Without
 `--vision-enabled` the fields are ignored
 ([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).

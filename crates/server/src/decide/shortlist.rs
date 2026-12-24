@@ -866,7 +866,7 @@ pub(super) async fn answer_all(
         let labels: Vec<String> = step.options.iter().map(|option| option.name.clone()).collect();
         let lines: Vec<String> = kept.iter().map(|&t| one_line(&folded.fold.level1[t])).collect();
         let evidence = Evidence::Json(OrderedValue::String(labelled(&lines, &labels)));
-        match render(server, &evidence, &step, model.clone(), false).await {
+        match render(server, &evidence, &step, model.clone(), false, None).await {
             Ok(ready) => {
                 spent = spent.saturating_add(ready.prompt_tokens);
                 question.tokens = question.tokens.saturating_add(ready.prompt_tokens);
@@ -1032,7 +1032,7 @@ pub(super) async fn answer_all(
             continue;
         };
         let step = picked_step(&question.id, &question.instruction, &last.labels[pick(&p)], &server.active().alphabet);
-        match render(server, &last.evidence, &step, model.clone(), false).await {
+        match render(server, &last.evidence, &step, model.clone(), false, None).await {
             Ok(ready) => {
                 spent = spent.saturating_add(ready.prompt_tokens);
                 question.tokens = question.tokens.saturating_add(ready.prompt_tokens);
@@ -1165,7 +1165,7 @@ async fn last_request(
     let evidence = Evidence::Json(OrderedValue::String(text));
     let mut prompts = Vec::with_capacity(steps.len());
     for step in &steps {
-        let ready = render(server, &evidence, step, model.clone(), false)
+        let ready = render(server, &evidence, step, model.clone(), false, None)
             .await
             .map_err(|refusal| failed(refusal.code, refusal.message))?;
         prompts.push(ready);

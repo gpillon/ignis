@@ -1043,7 +1043,7 @@ pub(crate) async fn prepare_request(
     description: Option<&str>,
 ) -> Result<(RequestInput, String, u32, Option<MediaStats>), Response> {
     let prepared =
-        prepare_input(server, model, messages, params, thinking, tools, Structure::Tokens, description).await?;
+        prepare_input(server, model, messages, params, thinking, tools, Structure::Tokens, description, None).await?;
     Ok((prepared.input, prepared.model, prepared.prompt_tokens, prepared.media))
 }
 
@@ -1059,6 +1059,7 @@ async fn prepare_input(
     tools: &[JsonValue],
     structure: Structure,
     description: Option<&str>,
+    enlargement: Option<ignis_core::pointing::Enlargement>,
 ) -> Result<PreparedRequest, Response> {
     // GitHub #209: instruction messages are placed under the server's
     // policies before any template sees the conversation, on both paths;
@@ -1075,7 +1076,7 @@ async fn prepare_input(
     // The request's own deadline (ADR 0058): at 0, none, and only each
     // fetch's timeout bounds the acquisition.
     let deadline = crate::deadline::after(server.live().request_timeout).into_std();
-    let acquired = acquirer.acquire(messages, deadline).await.map_err(media_rejection)?;
+    let acquired = acquirer.acquire_enlarging(messages, deadline, enlargement).await.map_err(media_rejection)?;
     // GitHub #673: images dropped past the budgets render as text where they
     // were, and the template pairs the kept ones with their parts in order.
     let messages = &*acquired.omit_dropped(messages);
@@ -1109,6 +1110,10 @@ async fn prepare_input(
 /// which is what its reuse boundaries are cut from; with
 /// [`Structure::Text`], the rendered text and each token's place in it,
 /// which is what a `locate` maps its segments by (GitHub #275).
+///
+/// With an `enlargement`, the question's first image is prepared enlarged
+/// where it takes its size (GitHub #1027): for this question alone, since
+/// each prepares its own media.
 pub(crate) async fn prepare_decision_request(
     server: &Server,
     model: Option<String>,
@@ -1116,8 +1121,9 @@ pub(crate) async fn prepare_decision_request(
     params: DecodeParams,
     thinking: &ThinkingOptions,
     structure: Structure,
+    enlargement: Option<ignis_core::pointing::Enlargement>,
 ) -> Result<PreparedRequest, (&'static str, String)> {
-    prepare_input(server, model, messages, params, thinking, &[], structure, None)
+    prepare_input(server, model, messages, params, thinking, &[], structure, None, enlargement)
         .await
         .map_err(|response| {
             // The shared path answers with a rendered `Response`, which is

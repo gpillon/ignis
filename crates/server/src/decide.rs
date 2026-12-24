@@ -597,7 +597,10 @@ pub struct Question {
     /// alone, spec 14 § Acceptance 6), the chain otherwise; every point and box
     /// answer says which ran. Where a file's heads answer from a size
     /// (GitHub #1011: Qwen4-35B-A3B's, from 4,096 or 6,400 image cells up to
-    /// 16,384, `model.point_head_cells`), an image outside it is the chain's,
+    /// 16,384, `model.point_head_cells`), a smaller image of the file's
+    /// enlarging floor or more is enlarged to that size for the `point`
+    /// (GitHub #1027, `model.point_enlarge_cells`), its answer in the pixels
+    /// of the image sent; any other image outside it is the chain's,
     /// and `head` asked by name over it is refused
     /// (`image_outside_head_size`). A head `point` is read off the **head set**
     /// where the load has one — the object's centre, with its extent — and
@@ -955,6 +958,9 @@ pub struct LoadMethods {
     /// (GitHub #1011), and `None` where the heads answer every image or
     /// none.
     pub point_cells: Option<u32>,
+    /// The smallest image enlarged to that size for them to read it on
+    /// (GitHub #1027), in image cells, and `None` where none is.
+    pub point_enlarge_cells: Option<u32>,
     /// The largest image they read it on, in image cells, `None` where no
     /// size bounds it.
     pub point_largest_cells: Option<u32>,
@@ -1016,6 +1022,7 @@ pub fn load_methods(calibration: Option<ignis_core::pointing::Calibration>, visi
         box_methods: "chain",
         box_default,
         point_cells,
+        point_enlarge_cells: point_served.and_then(|served| served.enlargement(false)).map(|enlargement| enlargement.from_cells),
         point_largest_cells: point_served.and_then(|served| served.largest_cells),
         box_cells,
         box_largest_cells: box_served.and_then(|served| served.largest_cells),
@@ -1027,6 +1034,7 @@ pub fn load_methods(calibration: Option<ignis_core::pointing::Calibration>, visi
             box_methods: "none",
             box_default: "none",
             point_cells: None,
+            point_enlarge_cells: None,
             point_largest_cells: None,
             box_cells: None,
             box_largest_cells: None,
@@ -1040,6 +1048,7 @@ pub fn load_methods(calibration: Option<ignis_core::pointing::Calibration>, visi
             },
             summary: match box_served {
                 Some(_) => "`point` and `box` answer in one pass off the calibrated head set, anchored on the pointing head, on an image from `point_cells` and `box_cells` up to their largest image cells, and by the digit chain on any other",
+                None if sized.point_enlarge_cells.is_some() => "`point` answers in one pass off the calibrated head set, anchored on the pointing head, on an image from `point_cells` up to `point_largest_cells` image cells and on a smaller one from `point_enlarge_cells` enlarged to the file's head size, and by the digit chain on any other; `box` answers with the digit chain",
                 None => "`point` answers in one pass off the calibrated head set, anchored on the pointing head, on an image from `point_cells` up to `point_largest_cells` image cells, and by the digit chain on any other; `box` answers with the digit chain",
             },
             ..sized
@@ -1085,6 +1094,7 @@ pub fn log_load_heads(model: &crate::ActiveModel) {
         head = model.calibration.map(|calibration| calibration.head.to_string()),
         set_heads = model.calibration.and_then(|calibration| calibration.set).map(|set| set.heads.len()),
         point_cells = methods.point_cells,
+        point_enlarge_cells = methods.point_enlarge_cells,
         point_largest_cells = methods.point_largest_cells,
         box_cells = methods.box_cells,
         box_largest_cells = methods.box_largest_cells,
@@ -1911,7 +1921,9 @@ fn cells_text(cells: u32) -> String {
 /// the digit chain (`Ok(false)`) — the image under the size the loaded
 /// file's heads answer from (its calibrated size, or `model.point_head_cells`
 /// / `model.box_head_cells`), or past the largest image they were measured
-/// on. Asked of the heads by name, such an image is refused before any
+/// on. An image the file's heads answer enlarged comes here enlarged, of the
+/// head size at least (GitHub #1027). Asked of the heads by name, an image
+/// outside is refused before any
 /// prefill (`image_outside_head_size`), naming both; and a question with no
 /// `method` the heads do answer is refused the undetermined option it asked
 /// for itself, as [`prepare`] refuses it where no size decides.
@@ -1944,6 +1956,23 @@ fn head_size(
         QuestionKind::Box => "model.box_head_cells",
         _ => "model.point_head_cells",
     };
+    // GitHub #1027: an image the heads answer enlarged comes here as it is
+    // only where the load has no room for it enlarged.
+    let enlargement = served.enlargement(named);
+    if let Some(enlargement) = enlargement.filter(|enlargement| enlargement.takes(u64::from(cells))) {
+        return Err(Refusal::new(
+            "image_outside_head_size",
+            format!(
+                "question {id:?} asks for a {primitive} with `\"method\": \"head\"` over an image of {} image cells, which the loaded artifact's heads answer enlarged to {}, and this load's vision budget (`vision.max_tokens`, its context, the request's other images) has no room for it enlarged; ask for \"chain\", or omit `method` to be answered by the chain",
+                cells_text(cells),
+                cells_text(enlargement.to_cells)
+            ),
+        ));
+    }
+    let enlarged = match enlargement {
+        Some(ignis_core::pointing::Enlargement { from_cells, .. }) => format!(", and on a smaller one from {} enlarged to it (`model.point_enlarge_cells`)", cells_text(from_cells)),
+        None => String::new(),
+    };
     let range = match served.largest_cells {
         Some(largest) => format!("from {} up to {} image cells", cells_text(served.named_cells), cells_text(largest)),
         None => format!("from {} image cells", cells_text(served.named_cells)),
@@ -1951,7 +1980,7 @@ fn head_size(
     Err(Refusal::new(
         "image_outside_head_size",
         format!(
-            "question {id:?} asks for a {primitive} with `\"method\": \"head\"` over an image of {} image cells, and the loaded artifact's heads answer a {primitive} on an image {range} (its head size, `{field}`); send an image of that size, ask for \"chain\", or omit `method` to be answered by the chain",
+            "question {id:?} asks for a {primitive} with `\"method\": \"head\"` over an image of {} image cells, and the loaded artifact's heads answer a {primitive} on an image {range} (its head size, `{field}`){enlarged}; send an image of that size, ask for \"chain\", or omit `method` to be answered by the chain",
             cells_text(cells)
         ),
     ))
@@ -3630,7 +3659,24 @@ async fn serve(
                 let system = question.prompt_kind().system_text(question.digits);
                 let first_of_kind = systems.insert(system.clone());
                 let part_ends = first_of_kind && matches!(evidence, Evidence::Parts(_));
-                let mut ready = render(server, &evidence, question, model.clone(), part_ends).await?;
+                let (id, asked) = &request.questions.entries()[slot];
+                // GitHub #1027: an image under the file's head size that its
+                // heads answer enlarged is enlarged here, for this question's
+                // own prompt and no other's.
+                let enlargement = question
+                    .head
+                    .and_then(|calibration| served_for(calibration, question.kind))
+                    .and_then(|served| served.enlargement(asked.method.is_some()));
+                let ready = render(server, &evidence, question, model.clone(), part_ends, enlargement).await;
+                // The enlarged image's tokens may be what passes the context,
+                // where the image as sent fits: with no `method` it is the
+                // chain's, as on an image the budgets have no room to enlarge.
+                let mut ready = match ready {
+                    Err(refusal) if enlargement.is_some() && asked.method.is_none() && refusal.code == "context_exceeded" => {
+                        render(server, &evidence, question, model.clone(), part_ends, None).await?
+                    }
+                    ready => ready?,
+                };
                 // GitHub #1011: a file's heads answer from a size, counted in
                 // the cells of the image as prepared, which only the render
                 // knows. A question its image gives to the chain is the
@@ -3639,7 +3685,6 @@ async fn serve(
                 // its own system text: a head box's (the point's) is left to
                 // the next question that renders under it.
                 if let (Some(calibration), Some((rows, cols))) = (question.head, ready.grid) {
-                    let (id, asked) = &request.questions.entries()[slot];
                     if !head_size(id, asked, question, calibration, rows * cols)? {
                         let chain = to_the_chains_question(id, asked, &server.active().alphabet, &encode, &undetermined, question)?;
                         if first_of_kind {
@@ -3647,7 +3692,7 @@ async fn serve(
                         }
                         let first_of_kind = systems.insert(chain.prompt_kind().system_text(chain.digits));
                         let part_ends = first_of_kind && matches!(evidence, Evidence::Parts(_));
-                        ready = render(server, &evidence, &chain, model.clone(), part_ends).await?;
+                        ready = render(server, &evidence, &chain, model.clone(), part_ends, None).await?;
                         to_the_chain.push((slot, chain));
                     }
                 }
@@ -4458,12 +4503,15 @@ impl ReadAfterReasoning {
 ///
 /// `part_ends` asks the render where the `state`'s parts end (GitHub #270),
 /// which only a question whose reuse boundaries are cut from them needs.
+/// `enlargement` enlarges the first image where it takes its size (GitHub
+/// #1027), for a question the heads read alone.
 async fn render(
     server: &crate::Server,
     evidence: &Evidence,
     question: &PreparedQuestion,
     model: Option<String>,
     part_ends: bool,
+    enlargement: Option<ignis_core::pointing::Enlargement>,
 ) -> Result<Rendered, Refusal> {
     let messages = messages_for(evidence, question);
     let thinking = crate::thinking::ThinkingOptions {
@@ -4488,7 +4536,7 @@ async fn render(
         Some(_) => (crate::api::Structure::Tokens, structure),
     };
     let crate::api::PreparedRequest { mut input, model, mut prompt_tokens, media, part_ends, .. } =
-        crate::api::prepare_decision_request(server, model, &messages, params, &thinking, structure)
+        crate::api::prepare_decision_request(server, model, &messages, params, &thinking, structure, enlargement)
             .await
             .map_err(|(code, message)| {
                 Refusal::new(code, format!("question {:?}: {message}", question.id))
@@ -4574,7 +4622,7 @@ async fn render(
                     // heads are read after a reasoning, at the same scaffold
                     // — and a question answered here reasons for nothing.
                     return match (question.reasoning, &read.answered) {
-                        (Some(effort), None) => render_reasoned(server, &messages, question, effort, read, reasoning_structure).await,
+                        (Some(effort), None) => render_reasoned(server, &messages, question, effort, read, reasoning_structure, enlargement).await,
                         _ => Ok(read),
                     };
                 }
@@ -4584,7 +4632,7 @@ async fn render(
     let read = Rendered { input, model, prompt_tokens, media, grid: None, part_ends, answered: None, reasoned: None };
     match question.reasoning {
         None => Ok(read),
-        Some(effort) => render_reasoned(server, &messages, question, effort, read, reasoning_structure).await,
+        Some(effort) => render_reasoned(server, &messages, question, effort, read, reasoning_structure, enlargement).await,
     }
 }
 
@@ -4603,6 +4651,7 @@ async fn render_reasoned(
     effort: crate::thinking::ReasoningEffort,
     read: Rendered,
     structure: crate::api::Structure,
+    enlargement: Option<ignis_core::pointing::Enlargement>,
 ) -> Result<Rendered, Refusal> {
     let template = &server.active().template;
     let unsupported = |why: &str| {
@@ -4643,7 +4692,7 @@ async fn render_reasoned(
         ..params
     };
     let crate::api::PreparedRequest { input, model, prompt_tokens, media, part_ends, .. } =
-        crate::api::prepare_decision_request(server, Some(read.model.clone()), messages, params, &thinking, structure)
+        crate::api::prepare_decision_request(server, Some(read.model.clone()), messages, params, &thinking, structure, enlargement)
             .await
             .map_err(|(code, message)| Refusal::new(code, format!("question {:?}: {message}", question.id)))?;
     // GitHub #1003: heads read after a reasoning read the keys their query
@@ -4955,7 +5004,7 @@ async fn render_locate(
     // its baseline is the one every vote over the state reads.
     if let (Some(effort), None) = (question.reasoning, &prompt.ready.answered) {
         prompt.ready =
-            render_reasoned(server, &prompt.messages, question, effort, prompt.ready, crate::api::Structure::Tokens).await?;
+            render_reasoned(server, &prompt.messages, question, effort, prompt.ready, crate::api::Structure::Tokens, None).await?;
     }
     Ok((prompt.ready, LocatePlan { kind, keys: prompt.keys, values: prompt.values, baseline }))
 }
@@ -5051,7 +5100,7 @@ async fn render_reading(
     };
     let params = ignis_core::types::DecodeParams::default();
     let crate::api::PreparedRequest { mut input, model, mut prompt_tokens, media, text, .. } =
-        crate::api::prepare_decision_request(server, model, &messages, params, &thinking, crate::api::Structure::Text)
+        crate::api::prepare_decision_request(server, model, &messages, params, &thinking, crate::api::Structure::Text, None)
             .await
             .map_err(|(code, message)| Refusal::new(code, format!("question {id:?}: {message}")))?;
     let unsupported = || {

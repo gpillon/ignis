@@ -288,6 +288,20 @@ impl ActiveModel {
         Ok(self)
     }
 
+    /// Enlarge a `point`'s image for the heads from this many image cells
+    /// (GitHub #1027): the load's `model.point_enlarge_cells`, in place of
+    /// its file's calibrated floor where set, or the refusal of one under it
+    /// ([`ignis_core::pointing::Calibration::with_point_enlarge_cells`]). On a
+    /// load whose calibration enlarges nothing, and with none, it does
+    /// nothing.
+    pub fn with_point_enlarge_cells(
+        mut self,
+        cells: Option<u32>,
+    ) -> Result<Self, ignis_core::pointing::EnlargeCellsUnmeasured> {
+        self.calibration = self.calibration.map(|calibration| calibration.with_point_enlarge_cells(cells)).transpose()?;
+        Ok(self)
+    }
+
     /// Acquire image parts with `acquirer` (a `--vision-enabled` load, GitHub #179).
     pub fn with_media(mut self, acquirer: Arc<MediaAcquirer>) -> Self {
         self.media = Some(acquirer);

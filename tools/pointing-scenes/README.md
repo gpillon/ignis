@@ -292,7 +292,10 @@ size is read. Hold it about 30 minutes a run.
     `largest_cells` measured, or `null` where nothing passed; an image cell
     is 32 px, so a side of `s` px is `(s / 32)` squared cells), the
     thresholds (`rule`) and the held-out counts (`held_out`, with
-    `by_grid`). A load with no record keeps the digit chain.
+    `by_grid`). A load with no record keeps the digit chain. `enlarged_point`,
+    the smallest image the server enlarges for the heads and the size it
+    enlarges it to, in image cells, is written by hand from the route test's
+    verdict (GitHub #1027, `crates/server/tests/qwen4_decide_enlarged_gpu.rs`).
 
 Note that the 27B serves a head `box` read in the `point`'s pass (the
 question is put under `point_system` and `{"x":`, `decide.rs`

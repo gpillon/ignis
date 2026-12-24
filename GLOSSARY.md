@@ -2035,14 +2035,27 @@ _Avoid_: image token (for a size), pixel size
 The fewest **image cells** on which a file's attention heads answer a
 `point`, or a head `box`, with no `method` (GitHub #1011, ADR 0117): the
 smallest size at which they held the 27B's floors and beat the digit chain
-there and at every larger size measured. Below it, and past the largest image
-measured, the digit chain answers and the heads asked by name are refused.
+there and at every larger size measured. A smaller image from the
+**enlarging floor** up is enlarged to it; below the floor, and past the
+largest image measured, the digit chain answers and the heads asked by name
+are refused.
 Keyed to the file's content hash with its heads; `model.point_head_cells` and
 `model.box_head_cells` move a size the calibration serves, never the largest
 and never a reading it does not serve. Qwen4-35B-A3B's are 6,400 (trellis
 file) and 4,096 (NVFP4 file); the 27B's heads have none, and answer every
 image.
 _Avoid_: served size, pointing threshold
+
+**Enlarging floor**:
+The fewest **image cells** from which the server enlarges an image under the
+**head size** to it, for a `point` its file's heads then answer in the pixels
+of the image sent (GitHub #1027, ADR 0117): the smallest size at which the
+heads held their floors and beat the digit chain that way, through the
+endpoint. The enlarged image is that question's own; every other question
+reads the image as sent. `model.point_enlarge_cells` raises it, never lowers
+it. Qwen4-35B-A3B's are 2,304 (trellis file) and 1,024 (NVFP4 file); the
+27B's heads answer every image as it is and have none.
+_Avoid_: upscale threshold, minimum image size
 
 **Sub-cell peak**:
 Where a **head set**'s head looks hardest *inside* its image cell, not just

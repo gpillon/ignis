@@ -104,7 +104,7 @@ answer.
 | Model | What it answers |
 |---|---|
 | Qwen3.8-27B | every question |
-| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, a `point` read off its attention heads on an image of at least its file's size and by the digit chain on a smaller one ([below](#pointing-from-the-heads-on-qwen4-35b-a3b)), and a `box` by the digit chain, on a text `state` and on an image; a `locate` over the kinds each file serves, logs on both standard files and records on all four files ([its own](#a-locate-on-qwen4-35b-a3b)) |
+| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, a `point` read off its attention heads on an image of at least its file's size, or on one the server enlarges to it, and by the digit chain on a smaller one ([below](#pointing-from-the-heads-on-qwen4-35b-a3b)), and a `box` by the digit chain, on a text `state` and on an image; a `locate` over the kinds each file serves, logs on both standard files and records on all four files ([its own](#a-locate-on-qwen4-35b-a3b)) |
 | Qwen3.8-Flash-Next, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, and a `point` or `box` by the digit chain, on a text `state` and on an image |
 
 On Flash-Next no attention head is calibrated, so a `locate` is refused with
@@ -114,7 +114,7 @@ On Flash-Next no attention head is calibrated, so a `locate` is refused with
 after the first. On Qwen4-35B-A3B a `locate` is answered over the kinds each
 file serves ([below](#a-locate-on-qwen4-35b-a3b)), a `box` asked of the heads
 is refused `pointing_head_unavailable`, and its heads answer a `point` from
-the size its file was measured to pass at.
+the size its file was measured to pass at, a smaller image enlarged first.
 0.12.1 answers `model_unsupported` to every decision on these two models.
 
 Each model's answers are its own. On the 144 authored decisions the 27B
@@ -136,27 +136,32 @@ A threshold on `confidence` tuned on one model is measured again on another.
 From 0.12.2. On an image of at least its file's **head size**, counted in
 image cells, Qwen4-35B-A3B answers a `point` with no `method` from its
 attention heads in one pass, with the 27B's answer: `"method": "head"`, the
-`region` with its `share`, and the object's `extent`. On a smaller image the
-digit chain answers, as before, and its answer says `"method": "chain"`. An
-image cell is one merged image token, 32 by 32 pixels of the image as the
-server prepares it, so a square of side `s` pixels has `(s / 32)²` cells and
-an image of any shape its own count: a 2,560 px square is 6,400.
+`region` with its `share`, and the object's `extent`. A smaller image, down to
+the file's **enlarging floor**, the server enlarges to the head size for that
+`point` alone, and the same heads answer, the `pixels`, `extent` and
+`uncertainty` in the image you sent
+([what it costs](#a-smaller-image-enlarged-for-the-heads)). On an image under
+the floor the digit chain answers, as before, and its answer says
+`"method": "chain"`. An image cell is one merged image token, 32 by 32 pixels
+of the image as the server prepares it, so a square of side `s` pixels has
+`(s / 32)²` cells and an image of any shape its own count: a 2,560 px square
+is 6,400, a 1,920 by 1,080 px screenshot 2,040.
 
-| File | A `point` from the heads | A `box` |
-|---|---|---|
-| Trellis | from 6,400 cells (a 2,560 px square) to 16,384 (4,096 px) | the digit chain |
-| NVFP4 | from 4,096 cells (2,048 px) to 16,384 | the digit chain |
-| Uncensored trellis | from 6,400 cells, the trellis file's heads | the digit chain |
-| Uncensored NVFP4 | from 6,400 cells, the NVFP4 file's heads | the digit chain |
+| File | A `point` from the heads | From a smaller image, enlarged | A `box` |
+|---|---|---|---|
+| Trellis | from 6,400 cells (a 2,560 px square) to 16,384 (4,096 px) | from 2,304 cells (a 1,536 px square) | the digit chain |
+| NVFP4 | from 4,096 cells (2,048 px) to 16,384 | from 1,024 cells (1,024 px) | the digit chain |
+| Uncensored trellis | from 6,400 cells, the trellis file's heads | from 2,304 cells | the digit chain |
+| Uncensored NVFP4 | from 6,400 cells, the NVFP4 file's heads | from 1,024 cells | the digit chain |
 
 Past 16,384 cells, the largest image measured, the chain answers too. Each
 file's heads are keyed to its content hash, so a file of its own (a
 fine-tune, a requantization) answers by the chain until it is calibrated.
-`"method": "chain"` is the chain on every image. `"method": "head"` on an
-image outside the file's sizes is refused before any prefill,
-`422 image_outside_head_size`, naming the file's size and the image's cells:
-send a larger image, or ask for the chain. No file's head `box` was
-admitted, so a `box` with no `method` is the chain's on every image and one
+`"method": "chain"` is the chain on every image, read as you sent it.
+`"method": "head"` on an image under the floor or past the largest is refused
+before any prefill, `422 image_outside_head_size`, naming the file's sizes and
+the image's cells: send a larger image, or ask for the chain. No file's head
+`box` was admitted, so a `box` with no `method` is the chain's on every image and one
 asked of the heads is refused `422 pointing_head_unavailable`. With a
 `reasoning_effort` the heads do not answer: a `point` with no `method` is the
 chain's, and one asked of the heads is refused
@@ -165,20 +170,23 @@ answer refuses its own `undetermined: hidden` or `answer` (`422
 undetermined_unsupported`), and the request's value and the server's pass it
 by; a `point` the chain answers takes them as any chain answer does.
 
-The sizes are the load's `model.point_head_cells` and `model.box_head_cells`
+The sizes are the load's `model.point_head_cells`, `model.point_enlarge_cells`
+and `model.box_head_cells`
 ([configuration](../reference/configuration.md#modelpoint_head_cells)),
 patchable with a reload: unset, the file's own, as in the table; set, the
-heads answer from that many cells instead. A field moves only what the file's
+heads answer from that many cells instead, and an image is enlarged from that
+many. A field moves only what the file's
 calibration serves: no Qwen4-35B-A3B file serves a head `box`, so there
 `model.box_head_cells` does nothing and a `box` stays the chain's. The
 largest image is the file's own, 16,384 cells, the largest size measured: a
-field set past it refuses the load, naming the field and the bound
+field set past it refuses the load, naming the field and the bound, and so
+does an enlarging floor set under the file's own, the smallest that passed
 ([troubleshooting](../troubleshooting.md#a-load-refuses-a-head-size-past-the-largest-measured)).
 On a file with no calibrated heads, and on a load without vision, they do
 nothing.
 The load says the heads and the sizes at start, on
-`ignis.decide.pointing_head` (`point_cells`, `point_largest_cells`,
-`box_cells`).
+`ignis.decide.pointing_head` (`point_cells`, `point_enlarge_cells`,
+`point_largest_cells`, `box_cells`).
 
 The sizes were measured on 240 fresh button scenes and 240 rectangle scenes
 at each size, against the 27B's admission floors (230 of 240 buttons and
@@ -204,6 +212,30 @@ buttons and 239 of 240 rectangles at 3,072 px against the chain's 209 and
 233, and the NVFP4 file's 237 and 240 at 2,560 px against 219 and 236. Their box, read in the point's pass, missed the buttons'
 floor at 4,096 px (213 and 211 of 240), though it lands inside more boxes
 than the chain's box.
+
+#### A smaller image, enlarged for the heads
+
+A `point` the heads answer on an enlarged image needs nothing from you: the
+image you send is resized by the server to the file's head size, its aspect
+ratio kept, and the answer is in your image's pixels. What changes is the
+cost, and only for that question:
+
+- **Time and context.** The question's prompt holds the enlarged image's
+  tokens, at least 6,400 (4,096 on the NVFP4 file), whatever the image you
+  sent.
+- **What it shares.** The enlarged image is the `point`'s own. The other
+  questions of the request, a `box` and a `point` asked with
+  `"method": "chain"` included, read the image as you sent it, so they do not
+  share its prefill with the `point`, and neither does a chat over the same
+  image; two `point`s the heads answer share the enlarged one, in one request
+  or in two.
+- **Room.** Where the load's `vision.max_tokens`, its context or the request's
+  other images leave no room for the enlarged image, the image is read as you
+  sent it, by the chain; asked of the heads by name it is refused, saying so.
+
+Name `"method": "chain"` for the faster answer. To turn the enlargement off
+for every request, set `model.point_enlarge_cells` to the file's head size:
+a smaller image is then the chain's, as in the table's first column.
 
 ## When the evidence does not settle the question
 
