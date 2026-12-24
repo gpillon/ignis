@@ -840,6 +840,11 @@ struct ignis_model_load_options {
    * verify calls follow their rows, and every other load read none. Appended at the end: the struct
    * grew by one uint32 and its tail padding. */
   uint32_t verify_launch_from;
+  /* GitHub #1024: beside prefill_graph_bytes, what one node of a prompt chunk graph's exec is planned to
+   * take of that line, in bytes: an exec takes its nodes times it, in whole 2 MiB pages and one more
+   * (kernel/src/flash_next/graph_budget.h). Read by a Flash-Next program alone, with a line. In the
+   * tail padding: the struct's size is unchanged. */
+  uint32_t prefill_graph_node_bytes;
 };
 
 #ifdef __cplusplus
@@ -897,7 +902,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_wide_cost) == 276 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_wide_row_cost) == 280 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_rows) == 284 &&
-                  offsetof(struct ignis_model_load_options, verify_launch_from) == 288,
+                  offsetof(struct ignis_model_load_options, verify_launch_from) == 288 &&
+                  offsetof(struct ignis_model_load_options, prefill_graph_node_bytes) == 292,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

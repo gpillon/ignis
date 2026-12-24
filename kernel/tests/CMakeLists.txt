@@ -360,6 +360,13 @@ add_executable(ignis_kernel_flash_next_kept_columns_test test_flash_next_kept_co
 target_include_directories(ignis_kernel_flash_next_kept_columns_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 add_test(NAME ignis_kernel_flash_next_kept_columns_test COMMAND ignis_kernel_flash_next_kept_columns_test)
 
+# GitHub #1024: OURS -- what a prompt chunk's graph exec takes of the VRAM plan's line, by its node
+# count, and whether it fits beside the ones kept (kernel/src/flash_next/graph_budget.h). Header-only
+# and linked against nothing, like the kept columns' test above.
+add_executable(ignis_kernel_flash_next_graph_budget_test test_flash_next_graph_budget.cpp)
+target_include_directories(ignis_kernel_flash_next_graph_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+add_test(NAME ignis_kernel_flash_next_graph_budget_test COMMAND ignis_kernel_flash_next_graph_budget_test)
+
 # P4-03 (GitHub #119): the hq-e8-2b row codec's own op-level oracle. It was
 # FOUND in the reference at `tools/test_kv/`, not `tests/ops/` — that is why
 # no hq arm existed in the vendored `test_gqa_attention.cpp` (P1-15, GitHub

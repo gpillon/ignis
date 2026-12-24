@@ -400,6 +400,11 @@ pub const DEFAULT_PREFILL_GRAPH_SLOTS: u32 = ignis_core::vram::PREFILL_GRAPH_SLO
 /// (`ignis_core::vram::DEFAULT_PREFILL_GRAPH_EXEC_BYTES`).
 pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = ignis_core::vram::DEFAULT_PREFILL_GRAPH_EXEC_BYTES;
 
+/// `vram.prefill_graph_node_bytes`' default (GitHub #1024): what a node of
+/// an exec is planned to take of the line
+/// (`ignis_core::vram::DEFAULT_PREFILL_GRAPH_NODE_BYTES`).
+pub const DEFAULT_PREFILL_GRAPH_NODE_BYTES: u64 = ignis_core::vram::DEFAULT_PREFILL_GRAPH_NODE_BYTES;
+
 /// `--model-prefill-chunk-solo-wait`'s default (GitHub #935), a field no
 /// load reads since GitHub #954's review of #946: it was the width ratio of a
 /// prefill chunk a Qwen4-35B-A3B read under the `auto` solo width took before

@@ -42,9 +42,9 @@
 // line (set_budget). The driver keeps what an instantiation takes for later execs of their kind and
 // gives none of it back at a destroy (kernel/tests/bench_prefill_graph_launch.cu, `memory`), growing
 // it only when the execs alive need more, so the line holds the execs alive at once: an exec is
-// estimated at its node count times what a node took, the memory over the nodes alive when it last
-// grew (one exec alone is always instantiated; beside others, only while the driver's memory would
-// stay within the line were none of it reused), and a readiness whose exec would pass the line
+// planned at its node count times a node's planned bytes (GitHub #1024, graph_budget.h: the same
+// choice at every start; one exec alone is always instantiated), and a readiness whose exec would
+// pass the line
 // beside the kept ones leaves its chunk to run eagerly at its call -- cheaper for the card than an
 // instantiation there -- before which, the card idle, the execs the room needs are destroyed
 // (make_room, before a launch too): a destroy while the card works waits for that work in the served process (round 3's
@@ -82,6 +82,7 @@
 #include <mutex>
 #include <string>
 
+#include "graph_budget.h"
 #include "ignis_step.h"
 
 struct ignis_residency;
@@ -150,8 +151,9 @@ class PrefillGraphs {
   ~PrefillGraphs();
 
   // GitHub #951: the VRAM plan's line for the load's execs, in bytes (ignis_model_load_options's
-  // prefill_graph_bytes); 0, none. An exec alone is instantiated whatever its size.
-  void set_budget(uint64_t bytes) { budget_ = bytes; }
+  // prefill_graph_bytes); 0, none. An exec alone is instantiated whatever its size. GitHub #1024: and
+  // what a node of an exec is planned to take of it (prefill_graph_node_bytes).
+  void set_budget(uint64_t bytes, uint64_t node_bytes) { budget_ = GraphBudget{bytes, node_bytes}; }
 
   // Whether the next chunk of a graphed shape runs as a graph: on from the load, off once a graph
   // failed (fail) or when a test turns it off. set_on(true) also forgets a failure. Either drops
@@ -238,9 +240,8 @@ class PrefillGraphs {
   // `slot` launched on `stream`, after its upload.
   cudaError_t launch(Slot &slot, cudaStream_t stream, const std::function<void()> &before_fresh_launch);
   void remember(Slot &slot, const Key &key);
-  // GitHub #951: what an exec of `nodes` nodes is estimated to take of the card; the kept execs'
-  // estimates but `except`'s; `slot`'s exec destroyed.
-  uint64_t estimate(std::size_t nodes) const;
+  // GitHub #951: what the kept execs but `except`'s are planned to take of the card; `slot`'s exec
+  // destroyed.
   uint64_t kept_bytes(const Slot *except) const;
   void retire(Slot &slot);
   // The slot an exec of `nodes` is instantiated in within the budget, never `keep`'s: with
@@ -248,7 +249,7 @@ class PrefillGraphs {
   // least recently used first; without, an empty slot the exec fits in beside the kept ones. Null
   // when it does not fit beside `keep`'s.
   Slot *room_for(std::size_t nodes, const Slot *keep, bool may_destroy);
-  // Whether an exec of `nodes` fits the budget beside the kept execs but `replaced`'s.
+  // Whether an exec of `nodes` fits the budget, and the card, beside the kept execs but `replaced`'s.
   bool fits_beside(std::size_t nodes, const Slot *replaced) const;
   // GitHub #951: the card idle, `keep` the exec about to launch (or none): the kept execs but `keep`
   // destroyed, the least recently used first, as the room a readiness found missing needs, and one
@@ -271,13 +272,10 @@ class PrefillGraphs {
     std::size_t nodes = 0;
   } ahead_;
   ignis_prefill_graph_stats counted_{};
-  // GitHub #951: the budget (0: none), the most a node took of the card at an instantiation, what
-  // the instantiations took of it in all (the driver keeps it), and the stream readied execs are
-  // uploaded on, with the event a launch waits for.
-  uint64_t budget_ = 0;
+  // GitHub #951: the budget, and the stream readied execs are uploaded on, with the event a launch
+  // waits for.
+  GraphBudget budget_;
   std::size_t wanted_ = 0;  // the nodes of an exec a readiness found no room for (make_room)
-  double node_bytes_ = 0;
-  uint64_t taken_ = 0;
   cudaStream_t upload_stream_ = nullptr;
   cudaEvent_t uploaded_ = nullptr;
   bool upload_pending_ = false;

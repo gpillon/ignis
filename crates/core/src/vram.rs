@@ -151,6 +151,12 @@ pub const PREFILL_GRAPH_SLOTS_MAX: u32 = 2;
 /// planned at half as much again since the reading moves with what the
 /// driver already holds.
 pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = 12 << 20;
+/// `vram.prefill_graph_node_bytes`' default, what one node of such an exec is
+/// planned to take of the line (GitHub #1024), an exec its nodes times it in
+/// whole pages and one page more: every reading of the RTX 5090, from 1,217
+/// nodes (4 MiB) to 5,367 (14 MiB), alone and in pairs, is planned at no
+/// less than the server's process took for it.
+pub const DEFAULT_PREFILL_GRAPH_NODE_BYTES: u64 = 2_000;
 /// The driver's pages the line is counted in.
 pub const PREFILL_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
 
@@ -158,16 +164,23 @@ pub const PREFILL_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
 /// them (GitHub #951, the review of spec #954: config fields, since the leaf
 /// holds its execs to the line): the shapes it keeps an exec of
 /// (`vram.prefill_graph_slots`, at most [`PREFILL_GRAPH_SLOTS_MAX`]) at an
-/// exec's planned bytes (`vram.prefill_graph_exec_bytes`).
+/// exec's planned bytes (`vram.prefill_graph_exec_bytes`), and what a node of
+/// an exec takes of that line (`vram.prefill_graph_node_bytes`, GitHub
+/// #1024), by which the leaf chooses the execs that fit it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillGraphBudget {
     pub slots: u32,
     pub exec_bytes: u64,
+    pub node_bytes: u64,
 }
 
 impl Default for PrefillGraphBudget {
     fn default() -> Self {
-        Self { slots: PREFILL_GRAPH_SLOTS_MAX, exec_bytes: DEFAULT_PREFILL_GRAPH_EXEC_BYTES }
+        Self {
+            slots: PREFILL_GRAPH_SLOTS_MAX,
+            exec_bytes: DEFAULT_PREFILL_GRAPH_EXEC_BYTES,
+            node_bytes: DEFAULT_PREFILL_GRAPH_NODE_BYTES,
+        }
     }
 }
 
@@ -1250,7 +1263,7 @@ mod tests {
     /// shapes never more than the leaf keeps.
     #[test]
     fn the_prefill_graphs_line_follows_its_fields() {
-        let line = |slots, exec_bytes| PrefillGraphBudget { slots, exec_bytes }.bytes();
+        let line = |slots, exec_bytes| PrefillGraphBudget { slots, exec_bytes, ..PrefillGraphBudget::default() }.bytes();
         assert_eq!(line(1, 12 * MIB), 12 * MIB);
         assert_eq!(line(2, 5 * MIB), 10 * MIB);
         assert_eq!(line(1, 5 * MIB + 1), 6 * MIB, "whole pages");

@@ -230,6 +230,11 @@ pub(crate) mod ffi {
         /// the leaf's 9. Appended at the end: the struct grew by one uint32
         /// and its tail padding.
         pub verify_launch_from: u32,
+        /// GitHub #1024: beside `prefill_graph_bytes`, what one node of a
+        /// prompt chunk graph's exec is planned to take of that line
+        /// ([`crate::vram::PrefillGraphBudget::node_bytes`]); 0 on every
+        /// other load, which reads none. In the tail padding.
+        pub prefill_graph_node_bytes: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -743,6 +748,7 @@ fn load_options(
             mtp_chain_rows: 0,
             // GitHub #987: a verify call's one launch is Flash-Next's program's alone.
             verify_launch_from: 0,
+            prefill_graph_node_bytes: 0,
             // GitHub #880: FP8 prompt activations are Qwen4-35B-A3B's.
             prefill_dense_activations: 0,
             // GitHub #944: and so are the hyper-connection mixes'.
@@ -1573,6 +1579,13 @@ fn prefill_graph_line(budget: crate::vram::PrefillGraphBudget) -> Result<u32, St
     u32::try_from(line).map_err(|_| format!("the prompt chunk graphs' line of {line} bytes does not fit the leaf's uint32"))
 }
 
+/// GitHub #1024: what a node of a prompt chunk graph's exec takes of that
+/// line at `budget` ([`crate::vram::PrefillGraphBudget::node_bytes`]).
+fn prefill_graph_node(budget: crate::vram::PrefillGraphBudget) -> Result<u32, String> {
+    let node = budget.node_bytes;
+    u32::try_from(node).map_err(|_| format!("a prompt chunk graph's node of {node} bytes does not fit the leaf's uint32"))
+}
+
 /// A Flash-Next load's options: its decode lanes, its borrowed residency
 /// (null when only planning), its speculation (spec flash-next/07), its
 /// rotary table (ADR 0059) and its vision (GitHub #557: the envelope, the
@@ -1637,6 +1650,8 @@ fn flash_next_options(
         mtp_chain_rows: speculation.map_or(0, |s| s.mtp_chain().rows),
         // GitHub #987: the rows its verify rounds take one launch from.
         verify_launch_from: speculation.map_or(0, |s| s.launch_from()),
+        // GitHub #1024: set from the shape's budget.
+        prefill_graph_node_bytes: 0,
         // GitHub #880, #944: set from the shape (`with_prompt_activations`).
         prefill_dense_activations: 0,
         // GitHub #846: set from the records (`with_expert_formats`).
@@ -1810,6 +1825,8 @@ pub fn load_flash_next(
     options.solo_narrow_tokens = solo_narrow_tokens;
     // GitHub #951: the plan's line for its prompt chunk graphs, the most their execs take at once.
     options.prefill_graph_bytes = prefill_graph_line(prefill_graphs)?;
+    // GitHub #1024: and what a node of an exec takes of it.
+    options.prefill_graph_node_bytes = prefill_graph_node(prefill_graphs)?;
     // GitHub #949: whether its prompt calls attend their rows in pairs.
     options.prefill_attention_pairs = prefill_attention_pairs.for_family(family).abi_code();
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
@@ -2667,6 +2684,8 @@ mod tests {
         // uint32 appended at the end, padded to the pointer's alignment.
         assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 296);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, verify_launch_from), 288);
+        // GitHub #1024: then what a node of a prompt chunk graph's exec takes, a uint32 in the padding.
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_graph_node_bytes), 292);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_attention_pairs), 272);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_wide_cost), 276);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_wide_row_cost), 280);

@@ -140,7 +140,13 @@ include:
   at most 8 MiB each at the 2,048-token chunk; the graphs alive at once stay
   within the 24 MiB, so a chunk whose graph would not fit beside the running
   one runs kernel by kernel, and the chunk after it finds its graph ready.
-  Both are fields: `vram.prefill_graph_slots`
+  What a graph takes of the 24 MiB is its kernels times
+  `vram.prefill_graph_node_bytes` (`--vram-prefill-graph-node-bytes`, 2,000 bytes by
+  default), in whole 2 MiB pages and one more, not what the card's free memory lost while it
+  was made, which other programs move: the same load runs the same chunks as
+  graphs at every start. A card without the free memory for a second graph
+  runs that chunk kernel by kernel.
+  The line's two factors are fields: `vram.prefill_graph_slots`
   (`--vram-prefill-graph-slots`, 1 or 2, 2 by default) the graphs kept and
   `vram.prefill_graph_exec_bytes` (`--vram-prefill-graph-exec-bytes`, 12 MiB
   by default) each one's planned bytes, the line their product in whole

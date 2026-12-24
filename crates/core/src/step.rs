@@ -892,10 +892,9 @@ pub struct PrefillGraphs {
     /// load's chunks run eagerly; and why the first one failed.
     pub failed: u64,
     pub off_reason: String,
-    /// The device memory the kept execs take (GitHub #951: estimated, their
-    /// nodes at the most a node took), and the most the execs took of the
-    /// card: what the driver took for them, which it keeps for later execs,
-    /// or the kept ones' at once if more.
+    /// The device memory the kept execs are planned to take (GitHub #1024:
+    /// their nodes at [`crate::vram::PrefillGraphBudget::node_bytes`]), and
+    /// the most the ones kept at once were since the load.
     pub exec_bytes: u64,
     pub peak_exec_bytes: u64,
     /// The host's time capturing, updating and instantiating, before a

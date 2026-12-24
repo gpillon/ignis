@@ -913,6 +913,15 @@ config_group! {
         /// driver already holds. Counted in whole 2 MiB pages.
         prefill_graph_exec_bytes: Bytes = super::DEFAULT_PREFILL_GRAPH_EXEC_BYTES, at_least(1), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
+        /// What one node (one kernel launch) of a prompt chunk's graph is
+        /// planned to take of that line, in bytes (GitHub #1024): the load
+        /// keeps two graphs at once where they fit the line, each at its
+        /// nodes times this in whole 2 MiB pages and one page more, so it
+        /// runs the same chunks as graphs at every start. 2,000 bytes, at
+        /// which every reading of the RTX 5090 is planned at no less than
+        /// it took.
+        prefill_graph_node_bytes: Bytes = super::DEFAULT_PREFILL_GRAPH_NODE_BYTES, between(1, u32::MAX as i64), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
     }
 }
 

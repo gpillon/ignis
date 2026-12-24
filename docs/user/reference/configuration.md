@@ -1371,6 +1371,21 @@ The prompt chunk graphs' line of the VRAM plan (GitHub #951): the shapes of a pr
 
 The device memory one exec of a prompt chunk's graph is planned to take on the VRAM plan's line (GitHub #951): 12 MiB, the 8 MiB the RTX 5090 measured an instantiation at 2,048 tokens to take at most, and half as much again, since the reading moves with what the driver already holds. Counted in whole 2 MiB pages.
 
+### `vram.prefill_graph_node_bytes`
+
+| | |
+|---|---|
+| Flag | `--vram-prefill-graph-node-bytes` |
+| Env var | `IGNIS_VRAM_PREFILL_GRAPH_NODE_BYTES` |
+| Kind | `bytes` |
+| Default | `2000` |
+| Rule | 1..=4294967295 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-prefill-graph-node-bytes`, `--qwen435ba3b-vram-prefill-graph-node-bytes` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+What one node (one kernel launch) of a prompt chunk's graph is planned to take of that line, in bytes (GitHub #1024): the load keeps two graphs at once where they fit the line, each at its nodes times this in whole 2 MiB pages and one page more, so it runs the same chunks as graphs at every start. 2,000 bytes, at which every reading of the RTX 5090 is planned at no less than it took.
+
 ## reuse
 
 ### `reuse.prompt`
