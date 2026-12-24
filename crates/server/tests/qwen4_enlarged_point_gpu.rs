@@ -64,55 +64,24 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, to_bytes};
-use axum::http::Request;
-use ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME;
-use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
-use ignis_core::pointing::PointingHead;
-use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
-use tower::ServiceExt;
 
-#[path = "support/media.rs"]
-mod media;
-#[path = "support/qwen4_enlarged_point.rs"]
-mod enlarged_point;
+#[path = "support/qwen4_point_scenes.rs"]
+mod point_scenes;
 
-use enlarged_point::{enlarge, inside, median_ms, native_point, verdict, Kind, Tally};
+use point_scenes::rule::{enlarge, inside, median_ms, native_point, verdict, Kind, Tally};
+use point_scenes::{body, decide, media, pixels, quoted, Scene, Set, NVFP4, TRELLIS};
 
 // ── the sets and the files, written before the first run ────────────────
 
 /// The scenes in every set.
 const SCENES: usize = 240;
 
-/// One fresh set.
-#[derive(Debug, Clone, Copy)]
-struct Set {
-    /// `T` (trellis) or `N` (NVFP4), the native side, `B` (buttons) or `R`
-    /// (rectangles).
-    name: &'static str,
-    side: u32,
-    seed: u64,
-    kind: Kind,
-}
-
-impl Set {
-    fn dir(&self) -> PathBuf {
-        ignis_artifact::machine_path("IGNIS_QWEN4_POINT_SCENES").join(format!("1023-{}", self.name))
-    }
-
-    /// The command that makes it, run from the repository's root.
-    fn command(&self) -> String {
-        let maker = match self.kind {
-            Kind::Rectangles => "rectangles.py",
-            Kind::Buttons => "scenes.py --varied",
-        };
-        format!(
-            "python tools/pointing-scenes/{maker} --side {} --seed {} --n {SCENES} --out <IGNIS_QWEN4_POINT_SCENES>/1023-{}",
-            self.side, self.seed, self.name
-        )
-    }
+/// GitHub #1023's set `name`: `T` (trellis) or `N` (NVFP4), the native side,
+/// `B` (buttons) or `R` (rectangles).
+const fn set(name: &'static str, side: u32, seed: u64, kind: Kind) -> Set {
+    Set { ticket: 1023, name, side, seed, scenes: SCENES, kind }
 }
 
 /// One native size of a file: its two sets.
@@ -121,38 +90,17 @@ struct Rung {
     rectangles: Set,
 }
 
-/// One standard file, its calibration as #1018 recorded it, its head size
-/// and its native sizes, largest first.
+/// One standard file, its head size in pixels and its native sizes, largest
+/// first.
 struct File {
-    name: &'static str,
-    path: fn() -> PathBuf,
-    head: PointingHead,
-    head_cells: u32,
+    file: point_scenes::File,
     head_side: u32,
     rungs: [Option<Rung>; 3],
 }
 
-/// The served trellis file, the catalog's `qwen4_35b_a3b.ignis`, beside the
-/// NVFP4 file (not the `.ninfer` source in `IGNIS_QWEN4_DIR`, which no
-/// calibration names).
-fn trellis_path() -> PathBuf {
-    ignis_core::flash_next::qwen4_nvfp4_dir().join("qwen4_35b_a3b.ignis")
-}
-
-fn nvfp4_path() -> PathBuf {
-    ignis_core::flash_next::qwen4_nvfp4_dir().join(QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)
-}
-
-const fn set(name: &'static str, side: u32, seed: u64, kind: Kind) -> Set {
-    Set { name, side, seed, kind }
-}
-
 const FILES: [File; 2] = [
     File {
-        name: "trellis",
-        path: trellis_path,
-        head: PointingHead { gqa_ordinal: 4, query_head: 4 },
-        head_cells: 6_400,
+        file: TRELLIS,
         head_side: 2_560,
         rungs: [
             Some(Rung { buttons: set("T2048B", 2048, 202_612_232_301, Kind::Buttons), rectangles: set("T2048R", 2048, 202_612_232_302, Kind::Rectangles) }),
@@ -161,10 +109,7 @@ const FILES: [File; 2] = [
         ],
     },
     File {
-        name: "nvfp4",
-        path: nvfp4_path,
-        head: PointingHead { gqa_ordinal: 3, query_head: 3 },
-        head_cells: 4_096,
+        file: NVFP4,
         head_side: 2_048,
         rungs: [
             Some(Rung { buttons: set("N1536B", 1536, 202_612_232_307, Kind::Buttons), rectangles: set("N1536R", 1536, 202_612_232_308, Kind::Rectangles) }),
@@ -181,120 +126,17 @@ fn out_dir() -> Option<PathBuf> {
 }
 
 fn summary_path(out: &Path, file: &File, side: u32) -> PathBuf {
-    out.join(format!("1023-{}-{side}.json", file.name))
-}
-
-#[derive(Deserialize)]
-struct Manifest {
-    side: u32,
-    seed: Option<u64>,
-    #[serde(default)]
-    source: Option<String>,
-    scenes: Vec<Scene>,
-}
-
-#[derive(Deserialize)]
-struct Scene {
-    id: String,
-    image: String,
-    blue_box: [f64; 4],
-    instruction: String,
-}
-
-/// `set`'s scenes, `None` where the profile allows a skip; a manifest that
-/// is not the registered set's is refused.
-fn scenes(set: &Set) -> Option<Vec<Scene>> {
-    let path = set.dir().join("manifest.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        gpu_profile::skip_or_fail(&format!("scenes absent: {}; make them with `{}`", path.display(), set.command()));
-        return None;
-    };
-    let manifest: Manifest = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let kind = match manifest.source.as_deref().is_some_and(|source| source.starts_with("rectangles.py")) {
-        true => Kind::Rectangles,
-        false => Kind::Buttons,
-    };
-    assert_eq!(
-        (manifest.side, manifest.seed, manifest.scenes.len(), kind),
-        (set.side, Some(set.seed), SCENES, set.kind),
-        "{} is not the registered set {}: make it with `{}`",
-        path.display(),
-        set.name,
-        set.command()
-    );
-    Some(manifest.scenes)
-}
-
-/// The model loaded; dropping it shuts it down, which releases the card.
-struct Loaded {
-    app: Option<axum::Router>,
-    model: Option<ignis_server::ActiveModel>,
-}
-
-impl Drop for Loaded {
-    fn drop(&mut self) {
-        drop(self.app.take());
-        if let Some(model) = self.model.take() {
-            model.shut_down();
-        }
-    }
-}
-
-/// `main`'s load of `path` under `--profile rtx5090`, no config file read;
-/// `None` where the profile allows a skip.
-fn load(path: &Path) -> Option<(Loaded, Option<ignis_core::pointing::Calibration>)> {
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
-        return None;
-    }
-    let args: Vec<String> =
-        ["--profile", "rtx5090", "--reuse-retained-host", "0", "--model-idle-unload", "0", "--model-loop-guard", "off"]
-            .map(String::from)
-            .to_vec();
-    let ignis_server::config::ConfigOutcome::Config(config) =
-        ignis_server::config::resolve(&args, |_| None).expect("the options resolve")
-    else {
-        unreachable!("flags without --help are a config")
-    };
-    let model = ModelFamily::Qwen4_35bA3b.model_id().to_owned();
-    let config = ignis_server::config::Config { model, model_named: true, ..config };
-    let loaded = match ignis_server::load::prepare_model(&config, path).and_then(ignis_server::load::load_model) {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            gpu_profile::skip_or_fail(&format!("load {}: {e}", path.display()));
-            return None;
-        }
-    };
-    let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(180));
-    let calibration = server.active().calibration;
-    Some((Loaded { app: Some(server.app()), model: Some(loaded.model) }, calibration))
+    out.join(format!("1023-{}-{side}.json", file.file.name))
 }
 
 /// One `point` over `png`, the whole `state`, with `fields` beside its
 /// instruction; the status, the answer and the request's time.
 async fn point(app: &axum::Router, png: &[u8], instruction: &str, fields: &str) -> (u16, JsonValue, Duration) {
-    let quoted = |value: &str| serde_json::to_string(value).expect("a string serializes");
-    let body = format!(
-        r#"{{"model":{},"state":[{{"type":"image_url","image_url":{{"url":{}}}}}],"questions":{{"q":{{"type":"point","instructions":{}{fields}}}}}}}"#,
-        quoted(ModelFamily::Qwen4_35bA3b.model_id()),
-        quoted(&media::data_uri(png)),
-        quoted(instruction),
-    );
-    let started = Instant::now();
-    let request = Request::builder().method("POST").uri("/v1/decide").header("content-type", "application/json");
-    let response = app.clone().oneshot(request.body(Body::from(body)).expect("a request")).await.expect("an answer");
-    let status = response.status().as_u16();
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("a body");
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    let response: JsonValue = serde_json::from_str(&text).unwrap_or_else(|e| panic!("the response is JSON: {e}\n{text}"));
-    (status, response, started.elapsed())
+    decide(app, body(png, &format!(r#""q":{{"type":"point","instructions":{}{fields}}}"#, quoted(instruction)))).await
 }
 
 const HEADS: &str = r#","method":"head""#;
 const CHAIN: &str = r#","method":"chain","undetermined":"off""#;
-
-fn pixels(answer: &JsonValue) -> Option<(f64, f64)> {
-    Some((answer["pixels"]["x"].as_f64()?, answer["pixels"]["y"].as_f64()?))
-}
 
 /// The times of one set's questions.
 #[derive(Default)]
@@ -311,7 +153,7 @@ async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out:
     let mut times = Times::default();
     let mut rows = Vec::with_capacity(scenes.len());
     for scene in scenes {
-        let native = std::fs::read(set.dir().join(&scene.image)).unwrap_or_else(|e| panic!("{}: {e}", scene.image));
+        let native = set.png(scene);
         let (enlarged, enlarging) = enlarge(&native, file.head_side);
         let (h_status, h, h_time) = point(app, &enlarged, &scene.instruction, HEADS).await;
         let (c_status, c, c_time) = point(app, &native, &scene.instruction, CHAIN).await;
@@ -320,7 +162,7 @@ async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out:
             (h_status, h["method"].as_str(), c_status, c["method"].as_str()),
             (200, Some("head"), 200, Some("chain")),
             "{} {} {}: heads {h}, chain {c}",
-            file.name,
+            file.file.name,
             set.name,
             scene.id
         );
@@ -340,7 +182,7 @@ async fn read(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene], out:
     }
     println!(
         "{} {} ({} scenes, {} px enlarged to {} px, {:.0} s): enlarged heads {} inside (floor {}), chain {} on the native image; median ms: heads {:.0}, chain {:.0}, enlargement {:.0}",
-        file.name,
+        file.file.name,
         set.name,
         scenes.len(),
         set.side,
@@ -373,30 +215,22 @@ async fn read_rung(file: &File, index: usize) {
             .unwrap_or_else(|e| panic!("{}: {e}: the sizes are read largest first", path.display()));
         let summary: JsonValue = serde_json::from_str(&text).expect("a summary");
         if summary["clear_miss"].as_bool().expect("the summary says whether it was a clear miss") {
-            println!("{} {side} px: not read, the ladder ended at {} px on a clear miss", file.name, larger.buttons.side);
+            println!("{} {side} px: not read, the ladder ended at {} px on a clear miss", file.file.name, larger.buttons.side);
             return;
         }
     }
     let summary = summary_path(&out, file, side);
     assert!(!summary.exists(), "{}: this size was read already, and a set is read once", summary.display());
-    let Some(buttons) = scenes(&rung.buttons) else { return };
-    let Some(rectangles) = scenes(&rung.rectangles) else { return };
-    let Some((loaded, calibration)) = load(&(file.path)()) else { return };
-    let calibration = calibration.unwrap_or_else(|| panic!("{}: the file's content hash has no calibration", file.name));
-    assert_eq!(calibration.head, file.head, "{}: the pointing head #1018 chose", file.name);
-    assert_eq!(
-        calibration.point_served.and_then(|served| served.default_cells),
-        Some(file.head_cells),
-        "{}: the head size #1018 served",
-        file.name
-    );
-    let app = loaded.app.as_ref().expect("the app");
+    let Some(buttons) = rung.buttons.scenes() else { return };
+    let Some(rectangles) = rung.rectangles.scenes() else { return };
+    let Some((loaded, _)) = file.file.load() else { return };
+    let app = loaded.app();
     // One question each way on a flat image, untimed and unjudged, so the
     // first scene's times hold no first-use costs.
     let (status, ..) = point(app, &media::shade(file.head_side, file.head_side, 200), "Where is the blue button?", HEADS).await;
-    assert_eq!(status, 200, "{}: the warm-up heads question", file.name);
+    assert_eq!(status, 200, "{}: the warm-up heads question", file.file.name);
     let (status, ..) = point(app, &media::shade(side, side, 200), "Where is the blue button?", CHAIN).await;
-    assert_eq!(status, 200, "{}: the warm-up chain question", file.name);
+    assert_eq!(status, 200, "{}: the warm-up chain question", file.file.name);
     let (b, b_times) = read(app, file, &rung.buttons, &buttons, &out).await;
     let (r, r_times) = read(app, file, &rung.rectangles, &rectangles, &out).await;
     let v = verdict(&b, &r);
@@ -405,7 +239,7 @@ async fn read_rung(file: &File, index: usize) {
         (median_ms(&every(|t| &t.heads)), median_ms(&every(|t| &t.chain)), median_ms(&every(|t| &t.enlarge)));
     let set_json = |t: &Tally| json!({"scenes": t.scenes, "heads": t.heads, "chain": t.chain, "floor": t.floor()});
     let summary_json = json!({
-        "file": file.name, "native_side": side, "enlarged_side": file.head_side,
+        "file": file.file.name, "native_side": side, "enlarged_side": file.head_side,
         "buttons": set_json(&b), "rectangles": set_json(&r),
         "verdict": v.word(), "floors": v.floors, "beats_chain": v.beats, "clear_miss": v.clear_miss,
         "median_ms": {"heads_request": heads_ms, "chain_request": chain_ms, "enlargement": enlarge_ms},
@@ -413,7 +247,7 @@ async fn read_rung(file: &File, index: usize) {
     std::fs::write(&summary, serde_json::to_vec_pretty(&summary_json).expect("a summary serializes")).expect("the summary is written");
     println!(
         "{} {side} px -> {} px: {}: buttons {} / {} (floor {}), rectangles {} / {} (floor {}); median ms over {} questions: enlarged heads {heads_ms:.0} (+ enlargement {enlarge_ms:.0}), chain {chain_ms:.0}{}",
-        file.name,
+        file.file.name,
         file.head_side,
         v.word(),
         b.heads,

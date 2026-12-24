@@ -50,238 +50,52 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::Instant;
 
-use axum::body::{Body, to_bytes};
-use axum::http::Request;
-use ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME;
-use ignis_core::compute::ModelFamily;
-use ignis_core::gpu_profile;
-use ignis_core::pointing::PointingHead;
-use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
-use tower::ServiceExt;
 
-#[path = "support/media.rs"]
-mod media;
+#[path = "support/qwen4_point_scenes.rs"]
+mod point_scenes;
 
-fn model() -> &'static str {
-    ModelFamily::Qwen4_35bA3b.model_id()
-}
+use point_scenes::rule::{Kind, floor, inside};
+use point_scenes::{File, NVFP4, Scene, Set, TRELLIS, body, decide, pixels, quoted};
 
-fn scenes_root() -> PathBuf {
-    ignis_artifact::machine_path("IGNIS_QWEN4_POINT_SCENES")
-}
-
-/// One pre-registered fresh set.
-#[derive(Debug, Clone, Copy)]
-struct Set {
-    /// The study's name for it: `T` (trellis) or `N` (NVFP4), the side, `B`
-    /// (buttons) or `R` (rectangles).
-    name: &'static str,
-    side: u32,
-    seed: u64,
-    scenes: usize,
-    rectangles: bool,
-}
-
-impl Set {
-    /// Its directory under `IGNIS_QWEN4_POINT_SCENES`.
-    fn dir(&self) -> PathBuf {
-        scenes_root().join(format!("1011-{}", self.name))
-    }
-
-    /// The command that makes it, run from the repository's root.
-    fn command(&self) -> String {
-        match self.rectangles {
-            true => format!(
-                "python tools/pointing-scenes/rectangles.py --side {} --seed {} --n {} --out <IGNIS_QWEN4_POINT_SCENES>/1011-{}",
-                self.side, self.seed, self.scenes, self.name
-            ),
-            false => format!(
-                "python tools/pointing-scenes/scenes.py --varied --side {} --seed {} --n {} --out <IGNIS_QWEN4_POINT_SCENES>/1011-{}",
-                self.side, self.seed, self.scenes, self.name
-            ),
-        }
-    }
-}
-
-/// One standard file, its calibration as GitHub #1018 recorded it, and its
-/// sets: two above its size, one below.
-struct File {
-    name: &'static str,
-    path: fn() -> PathBuf,
-    head: PointingHead,
-    served_cells: u32,
+/// One standard file's sets: two above its size, one below.
+struct Sets {
+    file: File,
     above: [Set; 2],
     below: Set,
 }
 
-/// The served trellis file, the catalog's `qwen4_35b_a3b.ignis`: the
-/// container the study calibrated and keyed, not the `.ninfer` source in
-/// `IGNIS_QWEN4_DIR` it was converted from, whose content hash is another.
-/// It is read beside the NVFP4 file, where the model's two served files sit.
-const SERVED_TRELLIS_FILE_NAME: &str = "qwen4_35b_a3b.ignis";
-
-fn trellis_path() -> PathBuf {
-    ignis_core::flash_next::qwen4_nvfp4_dir().join(SERVED_TRELLIS_FILE_NAME)
-}
-
-fn nvfp4_path() -> PathBuf {
-    ignis_core::flash_next::qwen4_nvfp4_dir().join(QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)
+/// GitHub #1011's set `name`: `T` (trellis) or `N` (NVFP4), the side, `B`
+/// (buttons) or `R` (rectangles).
+const fn set(name: &'static str, side: u32, seed: u64, scenes: usize, kind: Kind) -> Set {
+    Set { ticket: 1011, name, side, seed, scenes, kind }
 }
 
 /// The sets, written before the first run. The trellis file is served from
 /// 2,560 px (6,400 cells): above, 3,072 px (9,216 cells); below, 2,048 px
 /// (4,096). The NVFP4 file from 2,048 px (4,096 cells): above, 2,560 px
 /// (6,400); below, 1,536 px (2,304).
-const SETS: [File; 2] = [
-    File {
-        name: "trellis",
-        path: trellis_path,
-        head: PointingHead { gqa_ordinal: 4, query_head: 4 },
-        served_cells: 6_400,
+const SETS: [Sets; 2] = [
+    Sets {
+        file: TRELLIS,
         above: [
-            Set { name: "T3072B", side: 3072, seed: 202_612_231_101, scenes: 240, rectangles: false },
-            Set { name: "T3072R", side: 3072, seed: 202_612_231_102, scenes: 240, rectangles: true },
+            set("T3072B", 3072, 202_612_231_101, 240, Kind::Buttons),
+            set("T3072R", 3072, 202_612_231_102, 240, Kind::Rectangles),
         ],
-        below: Set { name: "T2048B", side: 2048, seed: 202_612_231_103, scenes: 60, rectangles: false },
+        below: set("T2048B", 2048, 202_612_231_103, 60, Kind::Buttons),
     },
-    File {
-        name: "nvfp4",
-        path: nvfp4_path,
-        head: PointingHead { gqa_ordinal: 3, query_head: 3 },
-        served_cells: 4_096,
+    Sets {
+        file: NVFP4,
         above: [
-            Set { name: "N2560B", side: 2560, seed: 202_612_231_104, scenes: 240, rectangles: false },
-            Set { name: "N2560R", side: 2560, seed: 202_612_231_105, scenes: 240, rectangles: true },
+            set("N2560B", 2560, 202_612_231_104, 240, Kind::Buttons),
+            set("N2560R", 2560, 202_612_231_105, 240, Kind::Rectangles),
         ],
-        below: Set { name: "N1536B", side: 1536, seed: 202_612_231_106, scenes: 60, rectangles: false },
+        below: set("N1536B", 1536, 202_612_231_106, 60, Kind::Buttons),
     },
 ];
-
-/// The floor a set of `scenes` is held to: the head set's point at a size
-/// between 1,024 and 4,096 px, as GitHub #1018 read the 27B's admission
-/// (buttons 230 of 240, rectangles 216 of 240), rounded up.
-fn floor(rectangles: bool, scenes: usize) -> usize {
-    let (inside, of) = match rectangles {
-        true => (216, 240),
-        false => (230, 240),
-    };
-    (inside * scenes).div_ceil(of)
-}
-
-#[derive(Deserialize)]
-struct Manifest {
-    side: u32,
-    seed: Option<u64>,
-    #[serde(default)]
-    source: Option<String>,
-    scenes: Vec<Scene>,
-}
-
-#[derive(Deserialize)]
-struct Scene {
-    id: String,
-    image: String,
-    blue_box: [f64; 4],
-    instruction: String,
-}
-
-/// `set`'s scenes, `None` where the profile allows a skip; a manifest that
-/// is not the registered set's fails.
-fn scenes(set: &Set) -> Option<Vec<Scene>> {
-    let path = set.dir().join("manifest.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        gpu_profile::skip_or_fail(&format!("scenes absent: {}; make them with `{}`", path.display(), set.command()));
-        return None;
-    };
-    let manifest: Manifest = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let rectangles = manifest.source.as_deref().is_some_and(|source| source.starts_with("rectangles.py"));
-    assert_eq!(
-        (manifest.side, manifest.seed, manifest.scenes.len(), rectangles),
-        (set.side, Some(set.seed), set.scenes, set.rectangles),
-        "{} is not the registered set {}: make it with `{}`",
-        path.display(),
-        set.name,
-        set.command()
-    );
-    Some(manifest.scenes)
-}
-
-/// The model loaded; dropping it shuts it down, which releases the card.
-struct Loaded {
-    app: Option<axum::Router>,
-    model: Option<ignis_server::ActiveModel>,
-}
-
-impl Drop for Loaded {
-    fn drop(&mut self) {
-        drop(self.app.take());
-        if let Some(model) = self.model.take() {
-            model.shut_down();
-        }
-    }
-}
-
-/// `main`'s load of `path` under `--profile rtx5090`, no config file read.
-fn load(path: &Path) -> Option<(Loaded, Option<ignis_core::pointing::Calibration>)> {
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
-        return None;
-    }
-    let args: Vec<String> =
-        ["--profile", "rtx5090", "--reuse-retained-host", "0", "--model-idle-unload", "0", "--model-loop-guard", "off"]
-            .map(String::from)
-            .to_vec();
-    let ignis_server::config::ConfigOutcome::Config(config) =
-        ignis_server::config::resolve(&args, |_| None).expect("the options resolve")
-    else {
-        unreachable!("flags without --help are a config")
-    };
-    let config = ignis_server::config::Config { model: model().to_owned(), model_named: true, ..config };
-    let loaded = match ignis_server::load::prepare_model(&config, path).and_then(ignis_server::load::load_model) {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            gpu_profile::skip_or_fail(&format!("load {}: {e}", path.display()));
-            return None;
-        }
-    };
-    let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(180));
-    let calibration = server.active().calibration;
-    Some((Loaded { app: Some(server.app()), model: Some(loaded.model) }, calibration))
-}
-
-async fn decide(app: &axum::Router, body: String) -> (u16, JsonValue) {
-    let request = Request::builder().method("POST").uri("/v1/decide").header("content-type", "application/json");
-    let response = app.clone().oneshot(request.body(Body::from(body)).expect("a request")).await.expect("an answer");
-    let status = response.status().as_u16();
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("a body");
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    (status, serde_json::from_str(&text).unwrap_or_else(|e| panic!("the response is JSON: {e}\n{text}")))
-}
-
-fn quoted(value: &str) -> String {
-    serde_json::to_string(value).expect("a string serializes")
-}
-
-/// `questions` over `scene`'s image, the image the whole `state`.
-fn body(set: &Set, scene: &Scene, questions: &str) -> String {
-    let png = std::fs::read(set.dir().join(&scene.image)).unwrap_or_else(|e| panic!("{}: {e}", scene.image));
-    format!(
-        r#"{{"model":{},"state":[{{"type":"image_url","image_url":{{"url":{}}}}}],"questions":{{{questions}}}}}"#,
-        quoted(model()),
-        quoted(&media::data_uri(&png)),
-    )
-}
-
-/// Whether `answer`'s point falls inside `scene`'s target, edges included
-/// (the study's `inside`).
-fn inside(answer: &JsonValue, scene: &Scene) -> bool {
-    let (x, y) = (answer["pixels"]["x"].as_f64(), answer["pixels"]["y"].as_f64());
-    let [left, top, right, bottom] = scene.blue_box;
-    matches!((x, y), (Some(x), Some(y)) if x >= left && x <= right && y >= top && y <= bottom)
-}
 
 fn write_out(name: &str, rows: &[JsonValue]) {
     if let Ok(dir) = std::env::var("IGNIS_POINT_OUT") {
@@ -305,7 +119,7 @@ async fn above(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) -> 
         let questions = format!(
             r#""heads":{{"type":"point","instructions":{instruction}}},"chain":{{"type":"point","instructions":{instruction},"method":"chain","undetermined":"off"}}"#
         );
-        let (status, response) = decide(app, body(set, scene, &questions)).await;
+        let (status, response, _) = decide(app, body(&set.png(scene), &questions)).await;
         let (h, c) = (&response["answers"]["heads"], &response["answers"]["chain"]);
         assert_eq!(
             (status, h["method"].as_str(), c["method"].as_str()),
@@ -315,7 +129,7 @@ async fn above(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) -> 
             set.name,
             scene.id
         );
-        let (h_in, c_in) = (inside(h, scene), inside(c, scene));
+        let (h_in, c_in) = (inside(pixels(h), scene.blue_box), inside(pixels(c), scene.blue_box));
         heads += usize::from(h_in);
         chain += usize::from(c_in);
         if !h_in {
@@ -330,7 +144,7 @@ async fn above(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) -> 
         scenes.len(),
         set.side,
         started.elapsed().as_secs_f64(),
-        floor(set.rectangles, scenes.len()),
+        floor(set.kind, scenes.len()),
     );
     write_out(set.name, &rows);
     Read { heads, chain }
@@ -342,10 +156,10 @@ async fn below(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) {
     let mut rows = Vec::with_capacity(scenes.len());
     for scene in scenes {
         let questions = format!(r#""q":{{"type":"point","instructions":{}}}"#, quoted(&scene.instruction));
-        let (status, response) = decide(app, body(set, scene, &questions)).await;
+        let (status, response, _) = decide(app, body(&set.png(scene), &questions)).await;
         let answer = &response["answers"]["q"];
         assert_eq!((status, answer["method"].as_str()), (200, Some("chain")), "{} {} {}: {response}", file.name, set.name, scene.id);
-        chain += usize::from(inside(answer, scene));
+        chain += usize::from(inside(pixels(answer), scene.blue_box));
         rows.push(json!({"id": scene.id, "box": scene.blue_box, "chain": answer}));
     }
     println!(
@@ -359,7 +173,7 @@ async fn below(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) {
     write_out(set.name, &rows);
     let scene = &scenes[0];
     let named = format!(r#""q":{{"type":"point","instructions":{},"method":"head"}}"#, quoted(&scene.instruction));
-    let (status, response) = decide(app, body(set, scene, &named)).await;
+    let (status, response, _) = decide(app, body(&set.png(scene), &named)).await;
     assert_eq!(
         (status, response["error"]["code"].as_str()),
         (422, Some("image_outside_head_size")),
@@ -373,49 +187,42 @@ async fn below(app: &axum::Router, file: &File, set: &Set, scenes: &[Scene]) {
 /// `point` on, and refused asked of the heads.
 async fn boxes(app: &axum::Router, file: &File, set: &Set, scene: &Scene) {
     let question = format!(r#""b":{{"type":"box","instructions":{}}}"#, quoted(&scene.instruction));
-    let (status, response) = decide(app, body(set, scene, &question)).await;
+    let (status, response, _) = decide(app, body(&set.png(scene), &question)).await;
     assert_eq!((status, response["answers"]["b"]["method"].as_str()), (200, Some("chain")), "{}: {response}", file.name);
     let named = format!(r#""b":{{"type":"box","instructions":{},"method":"head"}}"#, quoted(&scene.instruction));
-    let (status, response) = decide(app, body(set, scene, &named)).await;
+    let (status, response, _) = decide(app, body(&set.png(scene), &named)).await;
     assert_eq!((status, response["error"]["code"].as_str()), (422, Some("pointing_head_unavailable")), "{}: {response}", file.name);
 }
 
-async fn holds(file: &File) {
-    let Some(above_scenes) = file.above.iter().map(scenes).collect::<Option<Vec<_>>>() else {
+async fn holds(sets: &Sets) {
+    let file = &sets.file;
+    let Some(above_scenes) = sets.above.iter().map(Set::scenes).collect::<Option<Vec<_>>>() else {
         return;
     };
-    let Some(below_scenes) = scenes(&file.below) else {
+    let Some(below_scenes) = sets.below.scenes() else {
         return;
     };
-    let Some((loaded, calibration)) = load(&(file.path)()) else {
+    let Some((loaded, calibration)) = file.load() else {
         return;
     };
-    let calibration = calibration.unwrap_or_else(|| panic!("{}: the file's content hash has no calibration", file.name));
-    assert_eq!(calibration.head, file.head, "{}: the pointing head the study chose", file.name);
-    assert_eq!(
-        calibration.point_served.and_then(|served| served.default_cells),
-        Some(file.served_cells),
-        "{}: the size the study served",
-        file.name
-    );
     assert_eq!(calibration.box_served, None, "{}: no head box", file.name);
-    let app = loaded.app.as_ref().expect("the app");
+    let app = loaded.app();
     let mut reads = Vec::new();
-    for (set, scenes) in file.above.iter().zip(&above_scenes) {
+    for (set, scenes) in sets.above.iter().zip(&above_scenes) {
         reads.push((set, scenes.len(), above(app, file, set, scenes).await));
     }
-    boxes(app, file, &file.above[0], &above_scenes[0][0]).await;
-    below(app, file, &file.below, &below_scenes).await;
+    boxes(app, file, &sets.above[0], &above_scenes[0][0]).await;
+    below(app, file, &sets.below, &below_scenes).await;
     // The bars: each set at its floor and at the chain's count, and the two
     // sets together over the chain's.
     for (set, scenes, read) in &reads {
         assert!(
-            read.heads >= floor(set.rectangles, *scenes),
+            read.heads >= floor(set.kind, *scenes),
             "MISS {} {}: the heads land inside {} of {scenes}, under the floor {}",
             file.name,
             set.name,
             read.heads,
-            floor(set.rectangles, *scenes)
+            floor(set.kind, *scenes)
         );
         assert!(read.heads >= read.chain, "MISS {} {}: the heads {} under the chain's {}", file.name, set.name, read.heads, read.chain);
     }
