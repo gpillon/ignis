@@ -15,10 +15,13 @@
 //! of their own (below).
 //!
 //! **Of the logs, the first [`REGRESSION_LOGS`] in the file's order are
-//! asked** (the thirteen of 3,000 lines and one of 10,500; every short log),
-//! at the same floors: the whole set gave GitHub #1029's verdict once, and
-//! takes about 1,760 s for the file's tests (a sum of parts, never one run)
-//! where this is about 750 s (estimated from the same parts).
+//! asked** (the thirteen of 3,000 lines and seven of 10,500; every short
+//! log), at the same floors. Their number was chosen for a margin of 3
+//! answers on every log floor on the saved answers of the whole set's run, so
+//! they are a regression check and no measurement: the measurement is that
+//! run, GitHub #1029's verdict, recorded in its finding. The whole set takes
+//! about 1,760 s for the file's tests (a sum of parts, never one run), these
+//! about 1,150 s (estimated from the same parts).
 //! `IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole set, the one that reads a
 //! folded log of 30,000 lines. The finding says what these logs gave of the
 //! whole set's run.

@@ -133,21 +133,22 @@ The logs are `.scratch/1029/leg1-trellis.log`, `leg2-nvfp4.log` and
 `answers-uncensored-nvfp4.jsonl`.
 
 **The same answers over the regression logs**: from these runs on, the GPU
-test asks the set's short logs and its first 14 long ones in the file's order
-(thirteen of 3,000 lines, one of 10,500), at the same floors, unless
-`IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole set. The number was fixed by
-the time it takes, about 750 s for the file's tests against about 1,760 s,
-both sums of parts and never one run, before these figures were computed
-(`answers_at_cuts.py --first-logs 14`). They are what that test is expected
-to read:
+test asks the set's short logs and its first 20 long ones in the file's order
+(thirteen of 3,000 lines, seven of 10,500), at the same floors, unless
+`IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole set. The number was chosen on
+these saved answers, the smallest at which every log floor holds by at least
+3, so this is a regression check and no measurement: the measurement is the
+whole set's run above. It takes about 1,150 s for the file's tests against
+about 1,760 s, both sums of parts and never one run. What that test is
+expected to read (`answers_at_cuts.py --first-logs 20`):
 
 | File | Route | Right | Short states right | `found` kept | Removed flagged | Written absent flagged |
 |---|---|---|---|---|---|---|
-| trellis | read whole | 84/84 (+12) | 67/67 (+6) | 84/84 (+4) | 83/84 (+15) | 28/28 (+7) |
-| trellis | folded | 84/84 (+12) | 67/67 (+6) | 84/84 (+4) | 76/84 (+8) | 26/28 (+5) |
-| NVFP4 | read whole | 84/84 (+12) | 67/67 (+6) | 84/84 (+4) | 81/84 (+13) | 27/28 (+6) |
-| NVFP4 | folded | 84/84 (+12) | 67/67 (+6) | 84/84 (+4) | 69/84 (+1) | 25/28 (+4) |
-| uncensored NVFP4 | folded | 83/84 (+11) | 67/67 (+6) | 83/84 (+3) | 72/84 (+4) | 23/28 (+2) |
+| trellis | read whole | 120/120 (+18) | 67/67 (+6) | 120/120 (+6) | 118/120 (+22) | 40/40 (+10) |
+| trellis | folded | 120/120 (+18) | 67/67 (+6) | 120/120 (+6) | 107/120 (+11) | 38/40 (+8) |
+| NVFP4 | read whole | 120/120 (+18) | 67/67 (+6) | 120/120 (+6) | 116/120 (+20) | 39/40 (+9) |
+| NVFP4 | folded | 120/120 (+18) | 67/67 (+6) | 120/120 (+6) | 100/120 (+4) | 34/40 (+4) |
+| uncensored NVFP4 | folded | 116/120 (+14) | 67/67 (+6) | 116/118 (+3) | 104/120 (+8) | 34/40 (+4) |
 
 ## Finding
 
@@ -208,8 +209,7 @@ target rates, not from the signal.
   there: every reading of these runs claimed its prefix.
 - The uncensored NVFP4 file's folded logs were read on no load without
   retained slots, at any cut: there it keeps the one it served.
-- The GPU test's regression logs hold no folded log of 30,000 lines, and
-  hold the NVFP4 file's folded removed floor by one question.
+- The GPU test's regression logs hold no folded log of 30,000 lines.
 - The uncensored file read the standard file's questions and cut.
 
 ## Follow-ups

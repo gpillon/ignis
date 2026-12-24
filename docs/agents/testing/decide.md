@@ -37,8 +37,10 @@ questions on the card through `/v1/decide`, one of them past a window.
 through `/v1/decide` on each standard file and holds every kind it serves to
 the floors of `support/locate_floors.rs`, whose rule and regression logs
 `server_cpu`'s `locate_floors.rs` holds on CPU. Of the logs it asks the short
-ones and the first 14 long ones of the fixture, in its order: about 750 s for
-the file's tests (estimated from parts). Its variables:
+ones and the first 20 long ones of the fixture, in its order, a number chosen
+for a margin of 3 answers on every log floor on the saved answers of the whole
+set's run: a regression check, no measurement. About 1,150 s for the file's
+tests (estimated from parts). Its variables:
 
 - `IGNIS_QWEN4_LOCATE_ALL_LOGS=1` asks the whole log set, the one with folded
   logs of 30,000 lines, about 1,760 s (a sum of parts, never one run): for a

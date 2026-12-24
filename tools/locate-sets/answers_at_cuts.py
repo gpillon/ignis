@@ -2,7 +2,7 @@
 request asked (GitHub #1028, #1029).
 
     python tools/locate-sets/answers_at_cuts.py <answers.jsonl> --kind log --compression none 0.00299 0.9929
-    python tools/locate-sets/answers_at_cuts.py <answers.jsonl> --kind log --compression none --first-logs 14 0.9929
+    python tools/locate-sets/answers_at_cuts.py <answers.jsonl> --kind log --compression none --first-logs 20 0.9929
 
 `answers.jsonl` is what `crates/server/tests/qwen4_locate_gpu.rs` appends
 under `IGNIS_QWEN4_LOCATE_ANSWERS`: one line a question, with its pick and its

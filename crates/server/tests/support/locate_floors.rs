@@ -30,9 +30,9 @@ pub const LEAST: usize = 10;
 
 /// The logs of GitHub #1029's fresh set the GPU test reads as a regression
 /// check: the first this many in the file's order, its thirteen of 3,000
-/// lines and one of 10,500, chosen by the time they take and for the longest
-/// log read whole, before what they give was computed.
-pub const REGRESSION_LOGS: usize = 14;
+/// lines and seven of 10,500, the fewest at which every log floor held by at
+/// least 3 answers on the saved answers of its verdict's run.
+pub const REGRESSION_LOGS: usize = 20;
 
 /// The log a long question is over, which its removed twin and its
 /// written-absent questions share: `l10500-00` of `l10500-00-pool~removed`.

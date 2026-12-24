@@ -26,10 +26,10 @@ fn the_regression_logs_are_the_fresh_sets_first_in_file_order() {
         .collect();
     let logs = first_logs(long.iter().map(|&(id, _)| id), REGRESSION_LOGS);
     let mut expected: Vec<String> = (0..13).map(|n| format!("l03000-{n:02}")).collect();
-    expected.push("l10500-00".to_owned());
+    expected.extend((0..7).map(|n| format!("l10500-{n:02}")));
     assert_eq!(logs, expected);
     let asked = |variant: &str| long.iter().filter(|&&(id, v)| v == variant && logs.contains(&log_of(id))).count();
-    assert_eq!((asked("present"), asked("removed"), asked("authored")), (84, 84, 28));
+    assert_eq!((asked("present"), asked("removed"), asked("authored")), (120, 120, 40));
     assert_eq!(first_logs(long.iter().map(|&(id, _)| id), usize::MAX).len(), 30, "the whole set");
 }
 
