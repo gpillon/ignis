@@ -394,6 +394,35 @@ async fn a_records_question_that_claims_no_baseline_prefix_fails_rather_than_ans
     check_shape(&response["answers"]["q"], "log", "none", Some(0.002994983996525924));
 }
 
+/// GitHub #1025: every request a decision asks after one of its own is
+/// counted by whether it claimed the prompt that one kept: a records
+/// question's reading over its baseline, and its `found` over its `choice`'s
+/// records on the NVFP4 file (the trellis file's, with no `found`, asks
+/// none); a folded log's yes/no on its pick. A load that keeps no prefix
+/// counts them as reading a prompt never kept.
+#[tokio::test]
+async fn a_decisions_follower_steps_are_counted_by_what_they_claimed() {
+    use ignis_server::metrics::{FollowerPrefix, FollowerStep};
+    let counts = |server: &Server| {
+        let metrics = server.metrics.clone().expect("metrics on");
+        [FollowerStep::Reading, FollowerStep::Found]
+            .map(|step| [FollowerPrefix::Claimed, FollowerPrefix::Lost, FollowerPrefix::Unkept].map(|prefix| metrics.follower_steps(step, prefix)))
+    };
+    let (records, log) = (records(12), log(3, 4));
+    let slots = SchedulerConfig::default().retained_slots;
+    for (what, file, slots, state, expected) in [
+        ("NVFP4 records", NVFP4, slots, &records, [[1, 0, 0], [1, 0, 0]]),
+        ("trellis records", TRELLIS, slots, &records, [[1, 0, 0], [0, 0, 0]]),
+        ("a trellis folded log", TRELLIS, slots, &log, [[0, 0, 0], [1, 0, 0]]),
+        ("a trellis folded log, nothing kept", TRELLIS, 0, &log, [[0, 0, 0], [0, 0, 1]]),
+    ] {
+        let server = server_with(compute(file), slots).with_metrics();
+        let (status, response) = decide(&server.app(), &body(state, "")).await;
+        assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{what}: {response}");
+        assert_eq!(counts(&server), expected, "{what}: [reading, found] by [claimed, lost, unkept]");
+    }
+}
+
 /// A field moves its file's value: a length shorter than the target
 /// refuses it, a cut of 1 leaves every answer unnamed with its ranking kept.
 /// On a route with no `found`, a cut does nothing; on the 27B, which keeps

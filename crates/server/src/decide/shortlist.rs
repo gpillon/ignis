@@ -542,11 +542,8 @@ async fn read_windows(
                 questions[*who].tokens = questions[*who].tokens.saturating_add(ready.prompt_tokens);
                 // GitHub #1012: a route measured only on its baseline's
                 // prefix is read on it, or not at all.
-                let collect = match questions[*who].route.whole_prompt {
-                    true => Collect::Rows,
-                    false => Collect::RowsOnPrefix,
-                };
-                items.push((1 + i, ready, collect));
+                let must = !questions[*who].route.whole_prompt;
+                items.push((1 + i, ready, Collect::RowsOnPrefix { must }));
             }
         }
         for (slot, reply) in led(server, items, class).await {
@@ -1044,7 +1041,7 @@ pub(super) async fn answer_all(
     }
     let answered = {
         let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
-        let followers: Vec<_> = followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
+        let followers: Vec<_> = followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::StepOnPrefix(step_of(slot)))).collect();
         in_waves(server, followers, class).await
     };
     take(answered, &mut replies);

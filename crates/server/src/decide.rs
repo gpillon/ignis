@@ -3699,7 +3699,10 @@ async fn serve(
     // question, and leads its own kind (GitHub #275).
     let collect = |slot: usize| match prepared.get(slot) {
         Some(question) if question.kind != QuestionKind::Locate => Collect::Answer(question),
-        _ => Collect::Rows,
+        Some(_) => Collect::Rows,
+        // A vote's content-free baseline, over the state its question kept;
+        // it was measured either way.
+        None => Collect::RowsOnPrefix { must: false },
     };
     let first_asked = main_slots.first().copied();
     let first_vote = main_slots
@@ -5143,15 +5146,20 @@ enum Collect<'a> {
     /// any readout, and never counted as a decision of its own: the caller
     /// asked one `locate`.
     Step(&'a PreparedQuestion),
+    /// GitHub #1025: a [`Collect::Step`] asked once the shortlist's last
+    /// labelled `choice` has picked, over the prompt that `choice` kept: a
+    /// **follower step**.
+    StepOnPrefix(&'a PreparedQuestion),
     Rows,
-    /// GitHub #1012: a shortlist question's rows on a route measured only
-    /// with each question claiming the prefix its content-free baseline kept
+    /// A reading over the prefix an earlier one of the same `locate` kept, a
+    /// follower step too. GitHub #1012: `must` on a route measured only with
+    /// each question claiming the prefix its content-free baseline kept
     /// ([`ignis_core::locate::Route::whole_prompt`]). A question that claimed
     /// none — its retained slot given up meanwhile, or none free when the
     /// baseline came to keep it — read its whole prompt, a reading the route
     /// missed under, and fails (`locate_prefix_lost`) rather than answer
     /// from it.
-    RowsOnPrefix,
+    RowsOnPrefix { must: bool },
 }
 
 /// What one asked prompt came back with.
@@ -5188,7 +5196,8 @@ enum Wrote {
     /// The tokens the model wrote, and whether it closed the reasoning
     /// itself, its `</think>` last; a reasoning that reached its limit or
     /// ended any other way is closed for it.
-    Done { tokens: Vec<TokenId>, closed: bool },
+    /// `reused` is what its prompt claimed of one kept before it.
+    Done { tokens: Vec<TokenId>, closed: bool, reused: u32 },
 }
 
 impl Reply {
@@ -5196,8 +5205,8 @@ impl Reply {
     /// in the slot its collection would have filled.
     fn failed(collect: Collect<'_>, failure: Answer) -> Self {
         match collect {
-            Collect::Answer(_) | Collect::Step(_) => Self::Answer(failure),
-            Collect::Rows | Collect::RowsOnPrefix => Self::Rows(Err(failure)),
+            Collect::Answer(_) | Collect::Step(_) | Collect::StepOnPrefix(_) => Self::Answer(failure),
+            Collect::Rows | Collect::RowsOnPrefix { .. } => Self::Rows(Err(failure)),
         }
     }
 
@@ -5210,6 +5219,44 @@ impl Reply {
             (Self::Rows(rows), Some(reasoning)) => Self::ReasonedRows(rows, reasoning),
             (reply, _) => reply,
         }
+    }
+}
+
+/// Count one follower step (GitHub #1025) that claimed `reused` tokens of a
+/// prompt kept to `kept`, 0 where none is ever kept for it.
+fn count_follower(server: &crate::Server, step: crate::metrics::FollowerStep, kept: u32, reused: u32) {
+    use crate::metrics::FollowerPrefix;
+    let prefix = match kept {
+        0 => FollowerPrefix::Unkept,
+        kept if reused >= kept => FollowerPrefix::Claimed,
+        _ => FollowerPrefix::Lost,
+    };
+    if let Some(metrics) = &server.metrics {
+        metrics.record_follower_step(step, prefix);
+    }
+}
+
+/// Up to where `input`'s evidence in its system block is kept for a later
+/// step over the same evidence: 0 where `engine` keeps none of it.
+fn kept_block(engine: &crate::engine::Engine, input: &ignis_core::types::RequestInput) -> u32 {
+    match engine.retained_prefix_slots() {
+        0 => 0,
+        _ => input.retained_block(engine.kv_page_tokens()),
+    }
+}
+
+/// Up to where `input`, a reasoning's prompt, holds the evidence its read
+/// claims: past its last image, else its system block, else — a state of
+/// text parts — its opener's page. 0 where `engine` keeps none of it.
+fn kept_reasoning(engine: &crate::engine::Engine, input: &ignis_core::types::RequestInput) -> u32 {
+    if engine.retained_prefix_slots() == 0 {
+        return 0;
+    }
+    let media = input.multimodal.as_ref().and_then(|multimodal| multimodal.media.last());
+    match (media, kept_block(engine, input)) {
+        (Some(item), _) => u32::try_from(item.token_span.begin + item.token_span.count).unwrap_or(u32::MAX),
+        (None, 0) => input.opener_tokens.map_or(0, |opener| input.prefix_floor(opener, engine.kv_page_tokens())),
+        (None, block) => block,
     }
 }
 
@@ -5245,17 +5292,29 @@ async fn ask(
     // counted from its submission.
     let asked = crate::deadline::after(server.live().request_timeout);
     let mut reasoning = None;
+    // GitHub #1025: the step this prompt is of its decision, where it follows
+    // one that kept a prompt for it, and what it claimed: reasoned, its
+    // reasoning is what reads the evidence.
+    let follows = match collect {
+        Collect::StepOnPrefix(_) => Some(crate::metrics::FollowerStep::Found),
+        Collect::RowsOnPrefix { .. } => Some(crate::metrics::FollowerStep::Reading),
+        Collect::Answer(_) | Collect::Step(_) | Collect::Rows => None,
+    };
+    let kept = kept_block(&engine, &ready.input);
     let submitted = match &ready.reasoned {
         None => engine.submit_with_media(ready.input.clone(), class, ready.media).await,
         Some(plan) => {
-            let (tokens, closed) = match write_reasoning(&engine, &ready.input, plan.think_end, class, ready.media, asked).await {
+            let (tokens, closed, reused) = match write_reasoning(&engine, &ready.input, plan.think_end, class, ready.media, asked).await {
                 Wrote::Full => return Attempt::Full(ready),
                 Wrote::Failed { answer, written } => {
                     let wrote = (written > 0).then(|| Reasoning { written, fed: 0, text: String::new() });
                     return Attempt::Answered(Reply::failed(collect, answer).carrying(wrote));
                 }
-                Wrote::Done { tokens, closed } => (tokens, closed),
+                Wrote::Done { tokens, closed, reused } => (tokens, closed, reused),
             };
+            if let Some(step) = follows {
+                count_follower(server, step, kept, reused);
+            }
             let text = tokens.iter().copied().filter(|&token| token != plan.think_end).collect::<Vec<_>>();
             let mut wrote = Reasoning {
                 written: u32::try_from(tokens.len()).unwrap_or(u32::MAX),
@@ -5296,18 +5355,29 @@ async fn ask(
     };
     // The engine keeps working on a request whose caller has gone until it
     // is told otherwise, and a fan-out is twenty of them.
-    let mut guard = crate::api::CancelOnDrop::new(engine, id);
+    let mut guard = crate::api::CancelOnDrop::new(engine.clone(), id);
+    let decided = crate::engine::collect_decision(&mut events, timeout).await;
+    if let Ok(decided) = &decided {
+        match (&ready.reasoned, follows) {
+            (Some(_), _) => {
+                let kept = kept_reasoning(&engine, &ready.input);
+                count_follower(server, crate::metrics::FollowerStep::Reasoned, kept, decided.reused);
+            }
+            (None, Some(step)) => count_follower(server, step, kept, decided.reused),
+            (None, None) => {}
+        }
+    }
     // GitHub #275: a `locate`'s completion, or its baseline's, carries the
     // heads' rows, which are an answer only beside the other's.
     // GitHub #278: a shortlist's step is a readout the caller did not ask
     // for, and is counted with the `locate` it answers, not beside it.
     let counted = matches!(collect, Collect::Answer(_));
     let question = match collect {
-        Collect::Answer(question) | Collect::Step(question) => question,
-        Collect::Rows | Collect::RowsOnPrefix => {
-            let on_prefix = matches!(collect, Collect::RowsOnPrefix);
+        Collect::Answer(question) | Collect::Step(question) | Collect::StepOnPrefix(question) => question,
+        Collect::Rows | Collect::RowsOnPrefix { .. } => {
+            let on_prefix = matches!(collect, Collect::RowsOnPrefix { must: true });
             return Attempt::Answered(reply(Reply::Rows(
-                match crate::engine::collect_attention_reused(&mut events, timeout).await {
+                match decided.map(|decided| (decided.attention, decided.reused)) {
                     Ok((Some(_), 0)) if on_prefix => {
                         guard.completed();
                         Err(failed(
@@ -5337,7 +5407,7 @@ async fn ask(
     if let (Some(_), Some(grid)) = (question.head, ready.grid) {
         let pixels = ready.media.and_then(|stats| stats.source_pixels);
         return Attempt::Answered(reply(Reply::Answer(
-            match crate::engine::collect_attention(&mut events, timeout).await {
+            match decided.map(|decided| decided.attention) {
                 Ok(Some(attention)) => {
                     guard.completed();
                     if let Some(metrics) = &server.metrics {
@@ -5363,12 +5433,11 @@ async fn ask(
         )));
     }
     // GitHub #242: a run's completion carries a trace, not a readout,
-    // so `collect_readout` would report every one of them as never
-    // completed.
+    // which reading it as a readout would report as never completed.
     if question.kind.is_constrained() {
         let pixels = ready.media.and_then(|stats| stats.source_pixels);
         return Attempt::Answered(reply(Reply::Answer(
-            match crate::engine::collect_draws(&mut events, timeout).await {
+            match decided.and_then(|decided| decided.drawn.ok_or(crate::engine::CollectError::EngineGaveUp)) {
                 Ok(drawn) => {
                     guard.completed();
                     if let Some(metrics) = &server.metrics {
@@ -5385,7 +5454,7 @@ async fn ask(
         )));
     }
     Attempt::Answered(reply(Reply::Answer(
-        match crate::engine::collect_readout(&mut events, timeout).await {
+        match decided.and_then(|decided| decided.readout.ok_or(crate::engine::CollectError::EngineGaveUp)) {
             Ok(readout) => {
                 guard.completed();
                 // GitHub #241. Here rather than in `serve` because this is
@@ -5423,6 +5492,7 @@ async fn write_reasoning(
     };
     let mut guard = crate::api::CancelOnDrop::new(engine.clone(), id);
     let mut tokens = Vec::new();
+    let mut reused = 0;
     let written = |tokens: &Vec<TokenId>| u32::try_from(tokens.len()).unwrap_or(u32::MAX);
     loop {
         match tokio::time::timeout_at(deadline, events.recv()).await {
@@ -5430,7 +5500,7 @@ async fn write_reasoning(
                 tokens.push(token);
                 if token == think_end {
                     guard.stop(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
-                    return Wrote::Done { tokens, closed: true };
+                    return Wrote::Done { tokens, closed: true, reused };
                 }
             }
             Ok(Some(SchedEvent::Done { reason: FinishReason::Error, .. })) | Ok(None) => {
@@ -5440,9 +5510,9 @@ async fn write_reasoning(
             }
             Ok(Some(SchedEvent::Done { .. })) => {
                 guard.completed();
-                return Wrote::Done { tokens, closed: false };
+                return Wrote::Done { tokens, closed: false, reused };
             }
-            Ok(Some(_)) => {}
+            Ok(Some(other)) => reused = reused.max(crate::engine::reused_prompt_tokens(&other).unwrap_or(0)),
             Err(_) => {
                 guard.timed_out();
                 let answer = failed("not_completed", "the engine did not end this question's reasoning in time".to_owned());

@@ -1213,6 +1213,20 @@ pub trait Scheduler: Send {
         crate::N_DECODE_LANES
     }
 
+    /// How many retained slots hold this load's **retained prefixes** (GitHub
+    /// #1025), the state one request leaves for a later one: 0 where it keeps
+    /// none -- no slot, or prompt reuse off -- and from a scheduler that says
+    /// nothing of them (the default).
+    fn retained_prefix_slots(&self) -> u32 {
+        0
+    }
+
+    /// The tokens of one KV page, whole pages of which a retained prefix
+    /// covers.
+    fn kv_page_tokens(&self) -> u32 {
+        crate::KV_PAGE_TOKENS
+    }
+
     /// The load's **solo width** (GitHub #489), for `GET /v1/models`: the
     /// prefill chunk a prompt takes while no lane is decode-ready -- the
     /// prefill chunk itself on a load with no wider one. `None` from a

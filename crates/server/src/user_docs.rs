@@ -22,7 +22,7 @@ use crate::config::field::FieldMeta;
 use crate::config::profile::{built_in, CardClass, CardReading, AUTO_PROFILE, DEFAULT_PROFILE, LEGACY_16GB_PROFILE, NONE_PROFILE};
 use crate::config::schema::GROUPS;
 use crate::download::catalog::{Catalog, Unavailable};
-use crate::metrics::{LoadReservations, LocateFound, Metrics, Primitive, TokenizeRoute};
+use crate::metrics::{FollowerPrefix, FollowerStep, LoadReservations, LocateFound, Metrics, Primitive, TokenizeRoute};
 use ignis_core::flash_next_counters::FlashNextCounters;
 use ignis_core::locate::{Compression, Kind as LocateKind, Method as LocateMethod};
 
@@ -343,6 +343,10 @@ const ACTIVATIONS: &[Activation] = &[
     Activation {
         when: "after the first `locate`",
         activate: |m| m.record_locate(LocateKind::Prose, LocateMethod::Shortlist, Compression::None, LocateFound::False),
+    },
+    Activation {
+        when: "after the first request a decision asks after one of its own",
+        activate: |m| m.record_follower_step(FollowerStep::Found, FollowerPrefix::Claimed),
     },
     Activation { when: "once the thinking budget has closed a reasoning block", activate: |m| m.record_thinking_forced_close() },
     Activation {

@@ -58,7 +58,8 @@
 //!
 //! Prints the loaded file's content hash, the one its calibration is looked
 //! up by, then, per file and route, each floor's hits over its questions and
-//! the wall time. `IGNIS_QWEN4_LOCATE_KINDS` (a comma list of `log` and
+//! the wall time, and how many of the route's **follower steps** claimed the
+//! prompt an earlier request of their question kept (GitHub #1025). `IGNIS_QWEN4_LOCATE_KINDS` (a comma list of `log` and
 //! `records`) asks those kinds alone; unset, every kind the file serves. So
 //! GitHub #1022 checked the uncensored NVFP4 file, loaded under the standard
 //! file's name, on its records alone. Machine-local: CI has neither the
@@ -90,6 +91,10 @@ use locate_floors::{
     FLAGGED_AUTHORED, FLAGGED_RECORDS, FLAGGED_REMOVED, KEPT, RIGHT_LOGS, RIGHT_RECORDS, SHORT_LOGS, SHORT_RECORDS, Tally,
 };
 
+#[path = "support/follower_steps.rs"]
+mod follower_steps;
+use follower_steps::FollowerSteps;
+
 /// The served trellis container, beside the NVFP4 one.
 const TRELLIS_FILE: &str = "qwen4_35b_a3b.ignis";
 
@@ -116,12 +121,15 @@ const RECORDS_APART: Route = Route {
 /// card before the next load.
 struct Loaded {
     app: Option<axum::Router>,
+    /// Kept for its counts; its app is `app`.
+    server: Option<ignis_server::Server>,
     model: Option<ignis_server::ActiveModel>,
 }
 
 impl Drop for Loaded {
     fn drop(&mut self) {
         drop(self.app.take());
+        drop(self.server.take());
         if let Some(model) = self.model.take() {
             model.shut_down();
         }
@@ -150,8 +158,8 @@ fn load(path: &PathBuf) -> Option<Loaded> {
             return None;
         }
     };
-    let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(1800));
-    Some(Loaded { app: Some(server.app()), model: Some(loaded.model) })
+    let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(1800)).with_metrics();
+    Some(Loaded { app: Some(server.app()), server: Some(server), model: Some(loaded.model) })
 }
 
 async fn decide(app: &axum::Router, body: String) -> (u16, JsonValue) {
@@ -256,6 +264,7 @@ async fn ask(app: &axum::Router, states: &[JsonValue], questions: &[&Question], 
 /// hold it to the floors; the floors' lines, and whether every one held.
 async fn judge(
     app: &axum::Router,
+    server: &ignis_server::Server,
     file: &str,
     states: &[JsonValue],
     questions: &[Question],
@@ -270,6 +279,7 @@ async fn judge(
     let long: Vec<&Question> = questions.iter().filter(|q| q.set == family && q.segments <= most).collect();
     let short: Vec<&Question> = questions.iter().filter(|q| q.set == "short" && q.family == family && q.variant == "present").collect();
     let fields = format!(r#","kind":"{}","compression":"{}""#, kind.label(), compression.label());
+    let before = FollowerSteps::of(server);
     let started = Instant::now();
     let said_long = ask(app, states, &long, &fields).await;
     let said_short = ask(app, states, &short, &fields).await;
@@ -338,6 +348,8 @@ async fn judge(
         line.push_str(&format!(" absent named {}/{} (no floor);", absent.n - absent.hits, absent.n));
     }
     println!("{line} {seconds:.0} s");
+    let followed = FollowerSteps::of(server).since(before);
+    println!("{file} {} {}: {}", kind.label(), compression.label(), followed.line());
     holds
 }
 
@@ -377,7 +389,7 @@ async fn file(name: &str, path: PathBuf) {
             }
             _ => &fresh,
         };
-        holds &= judge(app, name, states, questions, route).await;
+        holds &= judge(app, loaded.server.as_ref().unwrap(), name, states, questions, route).await;
     }
     println!("{name}: {:.0} s in all", started.elapsed().as_secs_f64());
     assert!(holds, "{name}: a floor missed on fresh questions (above)");

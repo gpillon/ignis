@@ -532,8 +532,10 @@ impl LocateFound {
 
 /// Every `ignis_locates_total` series that can move (GitHub #278, spec 22):
 /// the routes the endpoint serves — a fold of prose and a fold under the
-/// vote are refused — each with the `found` values it can report.
-const LOCATE_SERIES: [(Kind, Method, Compression, LocateFound); 11] = {
+/// vote are refused — each with the `found` values it can report, on any
+/// model: Qwen4-35B-A3B's logs read whole report one where the 27B's do not,
+/// and its trellis file's records none.
+const LOCATE_SERIES: [(Kind, Method, Compression, LocateFound); 14] = {
     use Compression::{None as Whole, TemplateFold as Fold};
     use Kind::{Log, Prose, Records};
     use LocateFound::{False, True, Unmeasured};
@@ -541,15 +543,82 @@ const LOCATE_SERIES: [(Kind, Method, Compression, LocateFound); 11] = {
     [
         (Log, Shortlist, Fold, True),
         (Log, Shortlist, Fold, False),
+        (Log, Shortlist, Whole, True),
+        (Log, Shortlist, Whole, False),
         (Log, Shortlist, Whole, Unmeasured),
         (Prose, Shortlist, Whole, True),
         (Prose, Shortlist, Whole, False),
         (Records, Shortlist, Whole, True),
         (Records, Shortlist, Whole, False),
+        (Records, Shortlist, Whole, Unmeasured),
         (Records, Shortlist, Fold, Unmeasured),
         (Log, Vote, Whole, Unmeasured),
         (Prose, Vote, Whole, Unmeasured),
         (Records, Vote, Whole, Unmeasured),
+    ]
+};
+
+/// A **follower step** of a decision (GitHub #1025): a request it asks after
+/// an earlier one of its own, over the prompt that one kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowerStep {
+    /// A `locate`'s heads reading, over the prefix its content-free baseline
+    /// kept.
+    Reading,
+    /// What a shortlist reads its `found` from once its last labelled
+    /// `choice` has picked, over that `choice`'s candidates.
+    Found,
+    /// A reasoned question's read, over the prompt its reasoning was written
+    /// after.
+    Reasoned,
+}
+
+impl FollowerStep {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reading => "reading",
+            Self::Found => "found",
+            Self::Reasoned => "reasoned",
+        }
+    }
+}
+
+/// What a [`FollowerStep`] found of the prompt kept for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowerPrefix {
+    /// It claimed it, and read only what follows.
+    Claimed,
+    /// It was gone, or never found room: the step read its whole prompt.
+    Lost,
+    /// Nothing is ever kept for it: a load with no retained prefix, or a
+    /// prompt under one KV page.
+    Unkept,
+}
+
+impl FollowerPrefix {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::Lost => "lost",
+            Self::Unkept => "unkept",
+        }
+    }
+}
+
+/// Every `ignis_decide_follower_steps_total` series.
+const FOLLOWER_SERIES: [(FollowerStep, FollowerPrefix); 9] = {
+    use FollowerPrefix::{Claimed, Lost, Unkept};
+    use FollowerStep::{Found, Reading, Reasoned};
+    [
+        (Reading, Claimed),
+        (Reading, Lost),
+        (Reading, Unkept),
+        (Found, Claimed),
+        (Found, Lost),
+        (Found, Unkept),
+        (Reasoned, Claimed),
+        (Reasoned, Lost),
+        (Reasoned, Unkept),
     ]
 };
 
@@ -883,6 +952,7 @@ pub struct Metrics {
     /// Per [`LOCATE_SERIES`] (GitHub #278). Absent from the exposition until
     /// the first `locate`, like the decision family.
     locates: [AtomicU64; LOCATE_SERIES.len()],
+    follower_steps: [AtomicU64; FOLLOWER_SERIES.len()],
     /// Image jobs (GitHub #324): by [`ImageOutcome::ALL`], the images made,
     /// each phase's milliseconds, the duration of the completed ones, and
     /// the queue as the jobs last set it. Absent from the exposition until
@@ -1159,6 +1229,7 @@ impl Metrics {
             speed_option_values: Default::default(),
             tokenize_calls: Default::default(),
             locates: Default::default(),
+            follower_steps: Default::default(),
             image_jobs: Default::default(),
             image_images: AtomicU64::new(0),
             image_phase_ms: Default::default(),
@@ -1210,6 +1281,20 @@ impl Metrics {
         if let Some(at) = at {
             self.locates[at].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// A decision's follower step was read (GitHub #1025): over the prompt
+    /// kept for it, or whole.
+    pub fn record_follower_step(&self, step: FollowerStep, prefix: FollowerPrefix) {
+        let at = FOLLOWER_SERIES.iter().position(|&series| series == (step, prefix)).expect("every pair has its series");
+        self.follower_steps[at].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many follower steps `step` found `prefix`, since the server
+    /// started.
+    pub fn follower_steps(&self, step: FollowerStep, prefix: FollowerPrefix) -> u64 {
+        let at = FOLLOWER_SERIES.iter().position(|&series| series == (step, prefix)).expect("every pair has its series");
+        self.follower_steps[at].load(Ordering::Relaxed)
     }
 
     /// One question of a decision was answered (GitHub #241, ADR 0034):
@@ -1978,6 +2063,25 @@ impl Metrics {
                 );
             }
         }
+        // GitHub #1025: absent until the first follower step, for the
+        // decision family's reason.
+        if self.follower_steps.iter().map(read).sum::<u64>() > 0 {
+            declare(
+                &mut out,
+                "ignis_decide_follower_steps_total",
+                "counter",
+                "Requests a decision asked after an earlier one of its own, by step (a locate's heads reading, what its found is read from, a reasoned question's read) and by whether the prompt kept for it was claimed, was lost (the step read its whole prompt) or is never kept.",
+            );
+            for ((step, prefix), series) in FOLLOWER_SERIES.iter().zip(&self.follower_steps) {
+                let _ = writeln!(
+                    out,
+                    "ignis_decide_follower_steps_total{{step=\"{}\",prefix=\"{}\"}} {}",
+                    step.label(),
+                    prefix.label(),
+                    read(series)
+                );
+            }
+        }
         // Spec server/08: absent until the thinking budget has forced a
         // close, for the decision family's reason — a load whose traffic
         // never reaches its budget is a normal one, and says nothing by
@@ -2631,6 +2735,10 @@ mod tests {
         let located = Metrics::new();
         located.record_locate(Kind::Prose, Method::Shortlist, Compression::None, LocateFound::False);
         declared_once(&located.render(), &[("ignis_locates_total", "counter")]);
+        // And the follower steps (GitHub #1025), on the same terms.
+        let followed = Metrics::new();
+        followed.record_follower_step(FollowerStep::Found, FollowerPrefix::Claimed);
+        declared_once(&followed.render(), &[("ignis_decide_follower_steps_total", "counter")]);
         // And the forced-close counter (spec server/08), on the same terms.
         let forced = Metrics::new();
         forced.record_thinking_forced_close();
