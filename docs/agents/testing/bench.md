@@ -549,10 +549,13 @@ make stop
     four files (on the NVFP4 files `found` read apart from the plain
     `choice`'s pick, cut 0.11, GitHub #1022), prose refused
     `locate_kind_unserved` everywhere. Read `found`
-    against the file's own cut, not 0.5: on Qwen4 a cut is 0.003 to 0.03 on
-    logs and 0.11 on the NVFP4 files' records, so a present question's
-    `found` sits over it and an absent one's under it, and a row's figures
-    near 0.01 are no sign of trouble (the guide's table gives each cut,
+    against the file's own cut, not 0.5: on Qwen4 a log's is 0.9929
+    (trellis) or 0.9991 (NVFP4) read whole and 0.3924 or 0.1966 folded, and
+    the NVFP4 files' records' 0.11, so a present question's `found` sits over
+    it and an absent one's under it: a present log row near 0.01 is a miss,
+    and an absent one read whole can sit at 0.99 and be right (GitHub #1029).
+    On a load with no retained slot a log's cuts are 0.003 to 0.03 instead
+    (the guide's table gives each cut,
     `docs/user/api/decide.md`, "A `locate` on Qwen4-35B-A3B"); the trellis
     records carry none and always name a record. On the 27B every kind is
     served and the cut is 0.5. An `auto` row that resolves a short log to

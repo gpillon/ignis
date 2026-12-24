@@ -623,19 +623,7 @@ impl Request {
     /// I just published the retained one?" instead of re-deriving a condition
     /// that could disagree with the one the chunk was cut at.
     pub fn retained_prefix_point(&self, page_tokens: u32) -> u32 {
-        if page_tokens == 0 {
-            return 0;
-        }
-        // Never past what the request may publish at all (GitHub #260): a
-        // head point holds back an attention readout's tail, and a retained
-        // head published inside it would both be an entry no head point can
-        // claim and cut this request's own reading chunk below what the leaf
-        // can read. `publish_reach` is the whole prompt for every request
-        // that holds nothing back, so for them this is the block itself.
-        let reach = u32::try_from(self.input.publish_reach()).unwrap_or(u32::MAX);
-        self.input
-            .system_block_tokens
-            .map_or(0, |block| self.input.prefix_floor(block.min(reach), page_tokens))
+        self.input.retained_block(page_tokens)
     }
 
     /// The **capture point** (GitHub #186, ADR 0029): the prefill position at

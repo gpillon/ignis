@@ -17,7 +17,7 @@
     [`tools/locate-sets/found_rules.py`](../../tools/locate-sets/found_rules.py); the procedure,
     [`tools/locate-sets/locate_found.py`](../../tools/locate-sets/locate_found.py)
 - Superseded by: none
-- Corrected by: [the served `locate` on fresh questions](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md), [the NVFP4 records' second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)
+- Corrected by: [the served `locate` on fresh questions](2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md), [the NVFP4 records' second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md), [the logs' higher cuts](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md)
 - Summary: RTX 5090, fresh sets: logs pass by the heads' shortlist on both files (10,500 lines whole, 30,000 folded), records by the fallback on trellis; NVFP4 records passed, missed through the endpoint, then held by a second arm; prose misses.
 
 ## Question
@@ -401,7 +401,9 @@ The pass above stands as this study's reading. Corrected again 2026-12-23
 ([the second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md),
 GitHub #1022): picked by the plain `choice`, `found` read apart from it at
 the cut chosen here, they held every floor on fresh questions of their own
-and are served so.
+and are served so. Corrected 2026-12-24 ([the logs' higher cuts](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md),
+GitHub #1029): the logs are served at other cuts, the largest that keep every
+right pick of this calibration, which flag far more of the absent questions.
 
 `found` measured on this model works on logs and records where the 27B's
 "none" did not: the rule each standard file chose keeps every right pick on

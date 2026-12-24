@@ -1021,7 +1021,7 @@ Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the load rewrites 
 | Per model | `--qwen38-model-locate-log-cut`, `--qwen38flashnext-model-locate-log-cut`, `--qwen435ba3b-model-locate-log-cut` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The cut on `found` under which a `locate` over a log read whole (`compression: none`) names no segment, where the loaded file's study chose one (GitHub #1019). Unset, the file's own: on Qwen4-35B-A3B 0.002995 on the trellis file and 0.01173 on the NVFP4 file. A file whose rule chose none ignores it: the 27B keeps spec 22's 0.5, and a route that carries no `found` has no cut.
+The cut on `found` under which a `locate` over a log read whole (`compression: none`) names no segment, where the loaded file's study chose one (GitHub #1019, #1029). Unset, the file's own: on Qwen4-35B-A3B 0.9929 on the trellis file and 0.9991 on the NVFP4 file. On a load that keeps no retained slot, where every question reads its whole prompt, they are 0.002995 and 0.01173. Set, it is the cut on either load. A file whose rule chose none ignores it: the 27B keeps spec 22's 0.5, and a route that carries no `found` has no cut.
 
 ### `model.locate_folded_log_cut`
 
@@ -1035,7 +1035,7 @@ The cut on `found` under which a `locate` over a log read whole (`compression: n
 | Per model | `--qwen38-model-locate-folded-log-cut`, `--qwen38flashnext-model-locate-folded-log-cut`, `--qwen435ba3b-model-locate-folded-log-cut` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The same for a folded log (`template_fold`): on Qwen4-35B-A3B 0.02763 on the trellis file, read on the yes/no on the pick, and 0.01537 on the NVFP4 file and its uncensored twin.
+The same for a folded log (`template_fold`): on Qwen4-35B-A3B 0.3924 on the trellis file, read on the yes/no on the pick, and 0.1966 on the NVFP4 file and its uncensored twin; with no retained slot, 0.02763 and 0.01537. Set, it is the cut on either load.
 
 ### `model.locate_records_cut`
 

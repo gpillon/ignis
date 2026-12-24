@@ -237,7 +237,7 @@ fn qwen4_trellis() -> Server {
 /// serves it by — the arm, the `found` rule and cut, the length — or that it
 /// is refused, and that the vote is not served; a setting the load read
 /// moves what it says, and a load that keeps no retained slot logs its
-/// records refused.
+/// records refused and its logs' cuts for that load (GitHub #1029).
 #[tokio::test]
 async fn qwen4s_load_names_each_kinds_route_found_rule_and_length() {
     let sink = Arc::new(MemorySink::new());
@@ -263,12 +263,14 @@ async fn qwen4s_load_names_each_kinds_route_found_rule_and_length() {
     let at_start = &events[0];
     assert_eq!(at_start["available"], true, "{at_start}");
     assert_eq!(at_start["vote"], false, "{at_start}");
-    assert_eq!(at_start["log"], "shortlist found=undetermined cut=0.002994983996525924 segments=10500", "{at_start}");
-    assert_eq!(at_start["folded_log"], "shortlist found=picked cut=0.02763479397457661 segments=30000", "{at_start}");
+    assert_eq!(at_start["log"], "shortlist found=undetermined cut=0.9929252313509408 segments=10500", "{at_start}");
+    assert_eq!(at_start["folded_log"], "shortlist found=picked cut=0.3924370344220374 segments=30000", "{at_start}");
     assert_eq!(at_start["records"], "shortlist found=none segments=3300", "{at_start}");
     assert_eq!((at_start["prose"].as_str(), at_start["folded_records"].as_str()), (Some("refused"), Some("refused")), "{at_start}");
-    assert_eq!(events[1]["log"], "shortlist found=undetermined cut=0.002994983996525924 segments=9000", "{:?}", events[1]);
-    assert_eq!((events[2]["records"].as_str(), events[2]["log"].as_str()), (Some("refused"), events[1]["log"].as_str()), "{:?}", events[2]);
+    assert_eq!(events[1]["log"], "shortlist found=undetermined cut=0.9929252313509408 segments=9000", "{:?}", events[1]);
+    assert_eq!(events[2]["records"], "refused", "{:?}", events[2]);
+    assert_eq!(events[2]["log"], "shortlist found=undetermined cut=0.002994983996525924 segments=9000", "{:?}", events[2]);
+    assert_eq!(events[2]["folded_log"], "shortlist found=picked cut=0.02763479397457661 segments=30000", "{:?}", events[2]);
 }
 
 /// A `locate` whose `found` is read by the undetermined option logs that

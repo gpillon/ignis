@@ -69,6 +69,7 @@ use ignis_core::compute::ModelKind;
 use ignis_core::decision::{AnswerAlphabet, AnswerToken, Readout};
 use ignis_core::types::TokenId;
 
+use crate::metrics::{FollowerPrefix, FollowerStep};
 use crate::template::{ChatMessage, ContentPart, MessageContent};
 
 mod shortlist;
@@ -984,7 +985,7 @@ pub fn locate_summary(calibration: Option<ignis_core::locate::LocateCalibration>
 
 /// What the `ignis.decide.locate` event says of one kind read one way
 /// (GitHub #1012): `refused`, or its arm, its `found` rule and cut and its
-/// length — `shortlist found=undetermined cut=0.002994983996525924 segments=10500`.
+/// length — `shortlist found=undetermined cut=0.9929252313509408 segments=10500`.
 pub fn route_summary(route: Option<ignis_core::locate::Route>) -> String {
     let Some(route) = route else {
         return "refused".to_owned();
@@ -3776,7 +3777,10 @@ async fn serve(
     // question, and leads its own kind (GitHub #275).
     let collect = |slot: usize| match prepared.get(slot) {
         Some(question) if question.kind != QuestionKind::Locate => Collect::Answer(question),
-        _ => Collect::Rows,
+        Some(_) => Collect::Rows,
+        // A vote's content-free baseline, over the state its question kept;
+        // it was measured either way.
+        None => Collect::RowsOnPrefix { must_claim: false },
     };
     let first_asked = main_slots.first().copied();
     let first_vote = main_slots
@@ -5224,15 +5228,44 @@ enum Collect<'a> {
     /// any readout, and never counted as a decision of its own: the caller
     /// asked one `locate`.
     Step(&'a PreparedQuestion),
+    /// GitHub #1025: a [`Collect::Step`] asked once the shortlist's last
+    /// labelled `choice` has picked, over the prompt that `choice` kept: a
+    /// **follower step**. One that finds it gone would read its whole prompt,
+    /// which reads otherwise than a claimed one, and fails
+    /// (`locate_prefix_lost`) instead; where nothing is ever kept
+    /// ([`kept_block`]) it reads its whole prompt, as every question of such
+    /// a load does.
+    StepOnPrefix(&'a PreparedQuestion),
     Rows,
-    /// GitHub #1012: a shortlist question's rows on a route measured only
+    /// A reading over the prefix an earlier one of the same `locate` kept, a
+    /// follower step too. GitHub #1012: `must_claim` on a route measured only
     /// with each question claiming the prefix its content-free baseline kept
-    /// ([`ignis_core::locate::Route::whole_prompt`]). A question that claimed
-    /// none — its retained slot given up meanwhile, or none free when the
+    /// ([`ignis_core::locate::Route::whole_prompt`]). A question that found it
+    /// gone — its retained slot given up meanwhile, or none free when the
     /// baseline came to keep it — read its whole prompt, a reading the route
     /// missed under, and fails (`locate_prefix_lost`) rather than answer
-    /// from it.
-    RowsOnPrefix,
+    /// from it. One whose evidence is under one KV page has nothing a
+    /// baseline could keep: it reads its whole prompt every time, as its
+    /// baseline did, and is answered (GitHub #1025).
+    RowsOnPrefix { must_claim: bool },
+}
+
+impl Collect<'_> {
+    /// The **follower step** it is of its decision (GitHub #1025), or `None`
+    /// for a prompt that follows none.
+    fn follows(self) -> Option<FollowerStep> {
+        match self {
+            Self::StepOnPrefix(_) => Some(FollowerStep::Found),
+            Self::RowsOnPrefix { .. } => Some(FollowerStep::Reading),
+            Self::Answer(_) | Self::Step(_) | Self::Rows => None,
+        }
+    }
+
+    /// Whether it is refused ([`prefix_lost`]) where the prompt kept for it
+    /// is lost, rather than answered from its whole prompt.
+    fn must_claim(self) -> bool {
+        matches!(self, Self::StepOnPrefix(_) | Self::RowsOnPrefix { must_claim: true })
+    }
 }
 
 /// What one asked prompt came back with.
@@ -5269,7 +5302,11 @@ enum Wrote {
     /// The tokens the model wrote, and whether it closed the reasoning
     /// itself, its `</think>` last; a reasoning that reached its limit or
     /// ended any other way is closed for it.
-    Done { tokens: Vec<TokenId>, closed: bool },
+    /// `reused` is what its prompt claimed of one kept before it.
+    Done { tokens: Vec<TokenId>, closed: bool, reused: u32 },
+    /// It had to claim a prompt kept before it, and that was gone: stopped at
+    /// the first token it wrote, if any.
+    PrefixLost { written: u32, reused: u32 },
 }
 
 impl Reply {
@@ -5277,8 +5314,8 @@ impl Reply {
     /// in the slot its collection would have filled.
     fn failed(collect: Collect<'_>, failure: Answer) -> Self {
         match collect {
-            Collect::Answer(_) | Collect::Step(_) => Self::Answer(failure),
-            Collect::Rows | Collect::RowsOnPrefix => Self::Rows(Err(failure)),
+            Collect::Answer(_) | Collect::Step(_) | Collect::StepOnPrefix(_) => Self::Answer(failure),
+            Collect::Rows | Collect::RowsOnPrefix { .. } => Self::Rows(Err(failure)),
         }
     }
 
@@ -5291,6 +5328,42 @@ impl Reply {
             (Self::Rows(rows), Some(reasoning)) => Self::ReasonedRows(rows, reasoning),
             (reply, _) => reply,
         }
+    }
+}
+
+/// Count a prompt that is a follower step (GitHub #1025) by what it claimed,
+/// `reused` tokens, of a prompt kept to `kept`.
+fn count_follower(server: &crate::Server, step: Option<FollowerStep>, kept: u32, reused: u32) {
+    if let (Some(metrics), Some(step)) = (&server.metrics, step) {
+        metrics.record_follower_step(step, FollowerPrefix::of(kept, reused));
+    }
+}
+
+/// Up to where `input`'s evidence in its system block is kept for a later
+/// step over the same evidence: 0 where `engine` keeps none of it.
+fn kept_block(engine: &crate::engine::Engine, input: &ignis_core::types::RequestInput) -> u32 {
+    match engine.retained_prefix_slots() {
+        0 => 0,
+        _ => input.retained_block(engine.kv_page_tokens()),
+    }
+}
+
+/// Up to where `input`, a reasoning's prompt, holds the evidence its read
+/// claims: past its last image (with no opener to capture at, the last whole
+/// page its end leaves outside it), else its system block, else — a state of
+/// text parts — its opener's page. 0 where `engine` keeps none of it.
+fn kept_reasoning(engine: &crate::engine::Engine, input: &ignis_core::types::RequestInput) -> u32 {
+    if engine.retained_prefix_slots() == 0 {
+        return 0;
+    }
+    let media = input.multimodal.as_ref().and_then(|multimodal| multimodal.media.last());
+    match (media, kept_block(engine, input)) {
+        (Some(_), _) if input.opener_tokens.is_none() => {
+            input.prefix_floor(u32::try_from(input.publish_reach()).unwrap_or(u32::MAX), engine.kv_page_tokens())
+        }
+        (Some(item), _) => u32::try_from(item.token_span.begin + item.token_span.count).unwrap_or(u32::MAX),
+        (None, 0) => input.opener_tokens.map_or(0, |opener| input.prefix_floor(opener, engine.kv_page_tokens())),
+        (None, block) => block,
     }
 }
 
@@ -5326,17 +5399,32 @@ async fn ask(
     // counted from its submission.
     let asked = crate::deadline::after(server.live().request_timeout);
     let mut reasoning = None;
+    // GitHub #1025: what is kept for this prompt, where it is a follower step:
+    // reasoned, its reasoning is what reads the evidence. A route measured
+    // only over a kept prefix (GitHub #1012) is held to it on an engine that
+    // keeps none too, which its calibration refuses before it gets here.
+    let kept = match collect {
+        Collect::RowsOnPrefix { must_claim: true } => ready.input.retained_block(engine.kv_page_tokens()),
+        _ => kept_block(&engine, &ready.input),
+    };
     let submitted = match &ready.reasoned {
         None => engine.submit_with_media(ready.input.clone(), class, ready.media).await,
         Some(plan) => {
-            let (tokens, closed) = match write_reasoning(&engine, &ready.input, plan.think_end, class, ready.media, asked).await {
+            let least = if collect.must_claim() { kept } else { 0 };
+            let (tokens, closed, reused) = match write_reasoning(&engine, &ready.input, plan.think_end, class, ready.media, asked, least).await {
                 Wrote::Full => return Attempt::Full(ready),
                 Wrote::Failed { answer, written } => {
                     let wrote = (written > 0).then(|| Reasoning { written, fed: 0, text: String::new() });
                     return Attempt::Answered(Reply::failed(collect, answer).carrying(wrote));
                 }
-                Wrote::Done { tokens, closed } => (tokens, closed),
+                Wrote::PrefixLost { written, reused } => {
+                    count_follower(server, collect.follows(), kept, reused);
+                    let wrote = (written > 0).then(|| Reasoning { written, fed: 0, text: String::new() });
+                    return Attempt::Answered(Reply::failed(collect, prefix_lost(collect)).carrying(wrote));
+                }
+                Wrote::Done { tokens, closed, reused } => (tokens, closed, reused),
             };
+            count_follower(server, collect.follows(), kept, reused);
             let text = tokens.iter().copied().filter(|&token| token != plan.think_end).collect::<Vec<_>>();
             let mut wrote = Reasoning {
                 written: u32::try_from(tokens.len()).unwrap_or(u32::MAX),
@@ -5377,30 +5465,38 @@ async fn ask(
     };
     // The engine keeps working on a request whose caller has gone until it
     // is told otherwise, and a fan-out is twenty of them.
-    let mut guard = crate::api::CancelOnDrop::new(engine, id);
+    let mut guard = crate::api::CancelOnDrop::new(engine.clone(), id);
+    let decided = crate::engine::collect_decision(&mut events, timeout).await;
+    match (&decided, &ready.reasoned) {
+        // A reasoned step's reasoning has claimed its evidence above; its read
+        // is a follower step of its own, answered either way.
+        (Ok(decided), Some(_)) => {
+            count_follower(server, Some(FollowerStep::Reasoned), kept_reasoning(&engine, &ready.input), decided.reused);
+        }
+        (Ok(decided), None) => {
+            count_follower(server, collect.follows(), kept, decided.reused);
+            if collect.must_claim() && FollowerPrefix::of(kept, decided.reused) == FollowerPrefix::Lost {
+                guard.completed();
+                return Attempt::Answered(reply(Reply::failed(collect, prefix_lost(collect))));
+            }
+        }
+        (Err(_), _) => {}
+    }
     // GitHub #275: a `locate`'s completion, or its baseline's, carries the
     // heads' rows, which are an answer only beside the other's.
     // GitHub #278: a shortlist's step is a readout the caller did not ask
     // for, and is counted with the `locate` it answers, not beside it.
     let counted = matches!(collect, Collect::Answer(_));
     let question = match collect {
-        Collect::Answer(question) | Collect::Step(question) => question,
-        Collect::Rows | Collect::RowsOnPrefix => {
-            let on_prefix = matches!(collect, Collect::RowsOnPrefix);
+        Collect::Answer(question) | Collect::Step(question) | Collect::StepOnPrefix(question) => question,
+        Collect::Rows | Collect::RowsOnPrefix { .. } => {
             return Attempt::Answered(reply(Reply::Rows(
-                match crate::engine::collect_attention_reused(&mut events, timeout).await {
-                    Ok((Some(_), 0)) if on_prefix => {
-                        guard.completed();
-                        Err(failed(
-                            "locate_prefix_lost",
-                            "this `locate`'s reading found no prefix its content-free baseline kept to claim (its retained slot was given up meanwhile, or none was free to keep it), so it read its whole prompt, a reading this kind was not measured to hold under on this file; retry".to_owned(),
-                        ))
-                    }
-                    Ok((Some(attention), _)) => {
+                match decided.map(|decided| decided.attention) {
+                    Ok(Some(attention)) => {
                         guard.completed();
                         Ok(attention)
                     }
-                    Ok((None, _)) => {
+                    Ok(None) => {
                         guard.completed();
                         Err(failed(
                             "attention_unread",
@@ -5418,7 +5514,7 @@ async fn ask(
     if let (Some(_), Some(grid)) = (question.head, ready.grid) {
         let pixels = ready.media.and_then(|stats| stats.source_pixels);
         return Attempt::Answered(reply(Reply::Answer(
-            match crate::engine::collect_attention(&mut events, timeout).await {
+            match decided.map(|decided| decided.attention) {
                 Ok(Some(attention)) => {
                     guard.completed();
                     if let Some(metrics) = &server.metrics {
@@ -5444,12 +5540,11 @@ async fn ask(
         )));
     }
     // GitHub #242: a run's completion carries a trace, not a readout,
-    // so `collect_readout` would report every one of them as never
-    // completed.
+    // which reading it as a readout would report as never completed.
     if question.kind.is_constrained() {
         let pixels = ready.media.and_then(|stats| stats.source_pixels);
         return Attempt::Answered(reply(Reply::Answer(
-            match crate::engine::collect_draws(&mut events, timeout).await {
+            match decided.and_then(|decided| decided.drawn.ok_or(crate::engine::CollectError::EngineGaveUp)) {
                 Ok(drawn) => {
                     guard.completed();
                     if let Some(metrics) = &server.metrics {
@@ -5466,7 +5561,7 @@ async fn ask(
         )));
     }
     Attempt::Answered(reply(Reply::Answer(
-        match crate::engine::collect_readout(&mut events, timeout).await {
+        match decided.and_then(|decided| decided.readout.ok_or(crate::engine::CollectError::EngineGaveUp)) {
             Ok(readout) => {
                 guard.completed();
                 // GitHub #241. Here rather than in `serve` because this is
@@ -5488,6 +5583,8 @@ async fn ask(
 /// it is written after, submitted as a request that generates, read until
 /// the model writes `think_end` — and released there — or the request ends,
 /// at its limit or on the model's end of turn, by `deadline`, the question's.
+/// One that claimed fewer than `least` tokens of a prompt kept before it is
+/// stopped as it begins ([`Wrote::PrefixLost`]).
 async fn write_reasoning(
     engine: &crate::engine::Engine,
     input: &ignis_core::types::RequestInput,
@@ -5495,6 +5592,7 @@ async fn write_reasoning(
     class: ignis_core::types::RequestClass,
     media: Option<crate::media::MediaStats>,
     deadline: tokio::time::Instant,
+    least: u32,
 ) -> Wrote {
     use ignis_core::types::{FinishReason, SchedEvent};
     let (id, mut events) = match engine.submit_with_media(input.clone(), class, media).await {
@@ -5504,14 +5602,19 @@ async fn write_reasoning(
     };
     let mut guard = crate::api::CancelOnDrop::new(engine.clone(), id);
     let mut tokens = Vec::new();
+    let mut reused = 0;
     let written = |tokens: &Vec<TokenId>| u32::try_from(tokens.len()).unwrap_or(u32::MAX);
     loop {
         match tokio::time::timeout_at(deadline, events.recv()).await {
             Ok(Some(SchedEvent::Token { token, .. })) => {
                 tokens.push(token);
+                if reused < least {
+                    guard.stop(written(&tokens));
+                    return Wrote::PrefixLost { written: written(&tokens), reused };
+                }
                 if token == think_end {
                     guard.stop(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
-                    return Wrote::Done { tokens, closed: true };
+                    return Wrote::Done { tokens, closed: true, reused };
                 }
             }
             Ok(Some(SchedEvent::Done { reason: FinishReason::Error, .. })) | Ok(None) => {
@@ -5521,9 +5624,12 @@ async fn write_reasoning(
             }
             Ok(Some(SchedEvent::Done { .. })) => {
                 guard.completed();
-                return Wrote::Done { tokens, closed: false };
+                if reused < least {
+                    return Wrote::PrefixLost { written: written(&tokens), reused };
+                }
+                return Wrote::Done { tokens, closed: false, reused };
             }
-            Ok(Some(_)) => {}
+            Ok(Some(other)) => reused = reused.max(crate::engine::reused_prompt_tokens(&other).unwrap_or(0)),
             Err(_) => {
                 guard.timed_out();
                 let answer = failed("not_completed", "the engine did not end this question's reasoning in time".to_owned());
@@ -5649,6 +5755,17 @@ fn no_image() -> Answer {
         "state_carries_no_image",
         "a point or a box is a place on an image, and this `state` carried none".to_owned(),
     )
+}
+
+/// The answer of a `locate` one of whose follower steps, `collect`, finds the
+/// prompt it must claim gone (GitHub #1012, #1025): one code, as a caller
+/// does the same about either, ask again.
+fn prefix_lost(collect: Collect<'_>) -> Answer {
+    let message = match collect {
+        Collect::RowsOnPrefix { .. } => "this `locate`'s reading found the prefix its content-free baseline kept gone (its retained slot was given up meanwhile, or none was free to keep it), so it read its whole prompt, a reading this kind was not measured to hold under on this file; retry",
+        _ => "the step this `locate` reads its `found` from found the prompt its labelled `choice` kept gone (its retained slot was given up to another request meanwhile, or none was free to keep it), and a whole prompt reads otherwise than a kept one; retry",
+    };
+    failed("locate_prefix_lost", message.to_owned())
 }
 
 fn engine_full() -> Answer {

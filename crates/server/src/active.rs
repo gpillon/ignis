@@ -318,8 +318,9 @@ impl ActiveModel {
     }
 
     /// Serve a `locate` on a load that keeps `slots` retained slots (GitHub
-    /// #1012): with none, each question reads its whole prompt, and a kind
-    /// measured only on its baseline's prefix is refused before any prefill
+    /// #1012): with none, each question reads its whole prompt, a kind is
+    /// served at the cut it held at there (GitHub #1029), and one measured
+    /// only on its baseline's prefix is refused before any prefill
     /// ([`ignis_core::locate::LocateCalibration::with_retained_slots`]).
     pub fn with_retained_slots(mut self, slots: u32) -> Self {
         self.locate = self.locate.map(|calibration| calibration.with_retained_slots(slots));

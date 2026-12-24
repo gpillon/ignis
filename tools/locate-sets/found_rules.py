@@ -133,19 +133,32 @@ def right_count(rows, cut):
     return sum(1 for r in rows if r["pick_right"] and r["found"] is not None and r["found"] >= cut)
 
 
+def found_values(rows):
+    """Calibration rows' `found`: the right picks', and each kind of absent
+    question's."""
+    present = [r["found"] for r in rows if not r.get("absent") and r["pick_right"]]
+    absent = {}
+    for r in rows:
+        if r.get("absent"):
+            absent.setdefault(r["absent"], []).append(r["found"])
+    return present, absent
+
+
 def cut_figures(rows, rates):
     """One candidate's cut on its calibration rows -- present ones
     `{"pick_right", "found"}`, absent ones `{"absent": kind, "found"}`, every
     `found` read -- and what it keeps: the right questions (the pick names a
     target, `found >= cut`), the right picks it keeps, the right picks, the
     present questions and each kind's flagged."""
-    present = [r["found"] for r in rows if not r.get("absent") and r["pick_right"]]
-    absent = {}
-    for r in rows:
-        if r.get("absent"):
-            absent.setdefault(r["absent"], []).append(r["found"])
-    cut, kept = choose_cut(present, absent, rates)
-    return {"cut": cut, "right": right_count(rows, cut), "kept": kept, "right_picks": len(present),
+    present, absent = found_values(rows)
+    return figures_at(choose_cut(present, absent, rates)[0], rows, present, absent)
+
+
+def figures_at(cut, rows, present, absent):
+    """What `cut` keeps and flags on calibration rows (`cut_figures`), whose
+    right picks' values are `present` and absent ones' `absent`."""
+    return {"cut": cut, "right": right_count(rows, cut), "kept": sum(1 for v in present if v >= cut),
+            "right_picks": len(present),
             "present": sum(1 for r in rows if not r.get("absent")),
             "flagged": {k: {"hits": sum(1 for v in vs if v < cut), "n": len(vs)} for k, vs in absent.items()}}
 
@@ -405,3 +418,24 @@ def apart_cut(rows, rates):
     left out): the smallest that flags each kind of absent question at its
     rate in `rates`. Returns the cut and what it keeps, as `cut_figures`."""
     return cut_figures([r for r in rows if not r.get("unanswered")], rates)
+
+
+# ---------------------------------------------------------------------------
+# GitHub #1029: a higher cut for logs
+# ---------------------------------------------------------------------------
+
+def keep_all_cut(present, absent):
+    """The cut that flags the most absent calibration questions while it keeps
+    every right pick: halfway between the lowest of `present` and the next
+    absent value below it, as `choose_cut` sits between two values, or that
+    pick's own value where no absent question is below it."""
+    lowest = min(present)
+    below = [v for vs in absent.values() for v in vs if v < lowest]
+    return (lowest + max(below)) / 2.0 if below else lowest
+
+
+def keep_all_figures(rows):
+    """`keep_all_cut` on a route's calibration rows and what it keeps, as
+    `cut_figures`."""
+    present, absent = found_values(rows)
+    return figures_at(keep_all_cut(present, absent), rows, present, absent)

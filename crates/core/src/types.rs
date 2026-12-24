@@ -455,6 +455,23 @@ impl RequestInput {
         }
     }
 
+    /// Where this prompt's system block is kept as a retained prefix, in whole
+    /// pages, or 0 where none is ([`crate::request::Request::retained_prefix_point`]
+    /// says when): what a later prompt with the same block claims of it.
+    pub fn retained_block(&self, page_tokens: u32) -> u32 {
+        if page_tokens == 0 {
+            return 0;
+        }
+        // Never past what the request may publish at all (GitHub #260): a
+        // head point holds back an attention readout's tail, and a retained
+        // head published inside it would both be an entry no head point can
+        // claim and cut this request's own reading chunk below what the leaf
+        // can read. `publish_reach` is the whole prompt for every request
+        // that holds nothing back, so for them this is the block itself.
+        let reach = u32::try_from(self.publish_reach()).unwrap_or(u32::MAX);
+        self.system_block_tokens.map_or(0, |block| self.prefix_floor(block.min(reach), page_tokens))
+    }
+
     /// Whether a media item spans the generation opener's page floor
     /// (GitHub #249): the floor lies inside it, so no prefix may end there and
     /// [`RequestInput::prefix_floor`] walks it back. The common case whenever

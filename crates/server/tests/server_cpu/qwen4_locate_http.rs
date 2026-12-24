@@ -30,7 +30,7 @@ use ignis_server::Server;
 use ignis_server::config::schema::DecideGroup;
 use ignis_server::engine::Engine;
 
-use crate::reasoning_template::ReasoningTemplate;
+use crate::reasoning_template::{OpenerTemplate, ReasoningTemplate};
 
 /// The files' content hashes, as GitHub #1019's finding keys them.
 const TRELLIS: &str = "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508";
@@ -45,6 +45,21 @@ fn hash(hex: &str) -> ArtifactHash {
 /// A mock whose backend reports `file`'s content hash.
 fn compute(file: &str) -> Arc<MockCompute> {
     Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity { artifact: hash(file), ..ignis_core::BlobIdentity::UNSET }))
+}
+
+/// A mock whose backend reports the 27B's content hash.
+fn the_27b() -> Arc<MockCompute> {
+    let artifact = ignis_core::locate::calibrated_artifacts().next().expect("the 27B");
+    Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity { artifact, ..ignis_core::BlobIdentity::UNSET }))
+}
+
+/// `server`'s follower steps, [reading, found, reasoned] by [claimed, lost,
+/// unkept]; it has its metrics on.
+fn follower_steps(server: &Server) -> [[u64; 3]; 3] {
+    use ignis_server::metrics::{FollowerPrefix, FollowerStep};
+    let metrics = server.metrics.as_ref().expect("metrics on");
+    [FollowerStep::Reading, FollowerStep::Found, FollowerStep::Reasoned]
+        .map(|step| [FollowerPrefix::Claimed, FollowerPrefix::Lost, FollowerPrefix::Unkept].map(|prefix| metrics.follower_steps(step, prefix)))
 }
 
 /// Qwen4-35B-A3B's load over `compute`, the undetermined option `off` by the
@@ -193,11 +208,11 @@ async fn each_kind_a_file_serves_is_answered_by_its_route_with_the_27bs_shape() 
     // lines is all candidates; folded, its few templates and rows read no
     // heads.
     let cases: [(&str, &str, &str, &str, &str, Option<f64>, &[usize], Vec<usize>); 6] = [
-        (TRELLIS, &log, r#","kind":"log","compression":"none""#, "log", "none", Some(0.002994983996525924), &[14], vec![8, 8]),
-        (TRELLIS, &log, "", "log", "template_fold", Some(0.02763479397457661), &[2], vec![]),
+        (TRELLIS, &log, r#","kind":"log","compression":"none""#, "log", "none", Some(0.9929252313509408), &[14], vec![8, 8]),
+        (TRELLIS, &log, "", "log", "template_fold", Some(0.3924370344220374), &[2], vec![]),
         (TRELLIS, &records, "", "records", "none", None, &[12], vec![11, 11]),
-        (NVFP4, &log, r#","compression":"none""#, "log", "none", Some(0.01172991646640631), &[14], vec![8, 8]),
-        (NVFP4, &log, r#","kind":"log""#, "log", "template_fold", Some(0.015374822204839489), &[], vec![]),
+        (NVFP4, &log, r#","compression":"none""#, "log", "none", Some(0.999148033621232), &[14], vec![8, 8]),
+        (NVFP4, &log, r#","kind":"log""#, "log", "template_fold", Some(0.19656610558203003), &[], vec![]),
         (NVFP4, &records, "", "records", "none", Some(0.11007376298083899), &[12, 13], vec![11, 11]),
     ];
     for (file, state, fields, kind, compression, cut, last, rows) in cases {
@@ -336,7 +351,9 @@ async fn a_folded_log_whose_level_2_spans_past_one_window_is_refused_before_any_
 /// GitHub #1012 (spec #1017's review): with no retained slot every question
 /// reads its whole prompt, under which records missed and logs held. On such
 /// a load a `locate` on records is refused before any prefill, naming the
-/// logs this file serves there, and a log is answered.
+/// logs this file serves there, and a log is answered, at the cut that
+/// reading held at (GitHub #1029: the higher one was read over kept prefixes
+/// alone), under which the mock's line is named.
 #[tokio::test]
 async fn a_load_with_no_retained_slot_refuses_records_and_answers_logs() {
     let compute = compute(TRELLIS);
@@ -391,7 +408,296 @@ async fn a_records_question_that_claims_no_baseline_prefix_fails_rather_than_ans
     assert!(answer.get("segment").is_none() && answer.get("ranking").is_none(), "no answer from the whole prompt: {answer}");
     let (status, response) = decide(&server_with(compute(TRELLIS), 0).app(), &body(&log(3, 4), r#","compression":"none""#)).await;
     assert_eq!(status, 200, "{response}");
-    check_shape(&response["answers"]["q"], "log", "none", Some(0.002994983996525924));
+    check_shape(&response["answers"]["q"], "log", "none", Some(0.9929252313509408));
+}
+
+/// GitHub #1025: every request a decision asks after one of its own is
+/// counted by whether it claimed the prompt that one kept: a records
+/// question's reading over its baseline, and its `found` over its `choice`'s
+/// records on the NVFP4 file (the trellis file's, with no `found`, asks
+/// none); a folded log's yes/no on its pick. A load that keeps no prefix
+/// counts them as reading a prompt never kept.
+#[tokio::test]
+async fn a_decisions_follower_steps_are_counted_by_what_they_claimed() {
+    let (records, log) = (records(12), log(3, 4));
+    let slots = SchedulerConfig::default().retained_slots;
+    for (what, file, slots, state, expected) in [
+        ("NVFP4 records", NVFP4, slots, &records, [[1, 0, 0], [1, 0, 0]]),
+        ("trellis records", TRELLIS, slots, &records, [[1, 0, 0], [0, 0, 0]]),
+        ("a trellis folded log", TRELLIS, slots, &log, [[0, 0, 0], [1, 0, 0]]),
+        ("a trellis folded log, nothing kept", TRELLIS, 0, &log, [[0, 0, 0], [0, 0, 1]]),
+    ] {
+        let server = server_with(compute(file), slots).with_metrics();
+        let (status, response) = decide(&server.app(), &body(state, "")).await;
+        assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{what}: {response}");
+        assert_eq!(follower_steps(&server)[..2], expected, "{what}: [reading, found] by [claimed, lost, unkept]");
+    }
+}
+
+/// Twenty records questions of one request, each over an array of its own, so
+/// each asks its `choice` over records no other question's does.
+fn twenty() -> String {
+    let array = |n: usize| {
+        let items: Vec<String> =
+            (0..12).map(|i| format!(r#"{{"id":{i},"name":"worker {i} of team {n}","status":"it ran on node{n} today"}}"#)).collect();
+        format!(r#""a{n}":[{}]"#, items.join(","))
+    };
+    let state: Vec<String> = (0..20).map(array).collect();
+    let questions: Vec<String> = (0..20)
+        .map(|n| format!(r#""q{n}":{{"type":"locate","instructions":"which one failed","kind":"records","within":"/a{n}"}}"#))
+        .collect();
+    format!(r#"{{"state":{{{}}},"questions":{{{}}}}}"#, state.join(","), questions.join(","))
+}
+
+/// GitHub #1025: a request of twenty questions, over the lanes and retained
+/// slots this model loads with, and over as few slots as two, does not lose
+/// its own prefixes: every question's `found` claims the records its
+/// `choice` kept, whatever its other questions keep meanwhile.
+#[tokio::test]
+async fn twenty_questions_of_one_request_do_not_lose_each_others_prefixes() {
+    let family = ModelFamily::Qwen4_35bA3b;
+    let lanes = family.default_decode_lanes();
+    for slots in [family.default_retained_host_slots(lanes), 2] {
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig { model: "test-model".into(), max_in_flight: lanes as usize, retained_slots: slots, ..SchedulerConfig::default() },
+            compute(NVFP4) as Arc<dyn ignis_core::Compute>,
+        );
+        let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(ReasoningTemplate)).with_family(family).with_metrics();
+        let (status, response) = decide(&server.app(), &twenty()).await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(follower_steps(&server)[..2], [[20, 0, 0]; 2], "{slots} slots: every step claimed");
+        for n in 0..20 {
+            assert_eq!(response["answers"][format!("q{n}")]["type"], "locate", "{slots} slots: {response}");
+        }
+    }
+}
+
+/// Twenty folded logs of one request, each of its own, every question's
+/// instruction longer than a KV page, so that a request keeps its prompt's
+/// last page apart from the lines it is asked over, as on the card.
+fn twenty_logs(fields: &str) -> String {
+    let log = |n: usize| {
+        let lines: Vec<String> = (0..60).map(|i| format!("10:{i:02} pod-{n}-{i} {} on node{n}", ["started", "stopped", "evicted"][i % 3])).collect();
+        format!(r#""l{n}":{}"#, serde_json::to_string(&lines.join("\n")).unwrap())
+    };
+    let state: Vec<String> = (0..20).map(log).collect();
+    let instruction = format!("which one failed {}", vec!["word"; 80].join(" "));
+    let questions: Vec<String> = (0..20)
+        .map(|n| format!(r#""q{n}":{{"type":"locate","instructions":"{instruction}","kind":"log","compression":"template_fold","within":"/l{n}"}}"#))
+        .collect();
+    format!(r#"{{"state":{{{}}},"questions":{{{}}}{fields}}}"#, state.join(","), questions.join(","))
+}
+
+/// GitHub #1025: whatever the load's lanes and retained slots, one included,
+/// twenty questions of one request keep every prompt their own later requests
+/// come to claim. The 27B's folded log asks two of them, its "none" variant
+/// and its yes/no, so a question keeps its slot through more running requests
+/// than a question of one follower does; asked with an effort, it keeps each
+/// step's reasoning prompt too, which each read claims to its last whole page:
+/// it does not prefill the eighty repeated words of its instruction again.
+#[tokio::test]
+async fn the_questions_of_one_request_keep_their_own_prompts_at_any_lanes_and_slots() {
+    for (lanes, slots, effort) in
+        [(8, 16, ""), (8, 12, ""), (5, 7, ""), (2, 3, ""), (8, 1, ""), (8, 16, "low"), (8, 12, "low"), (3, 6, "low")]
+    {
+        let what = format!("{lanes} lanes, {slots} slots, effort {effort:?}");
+        let compute = the_27b();
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig {
+                model: "test-model".into(),
+                max_in_flight: lanes,
+                retained_slots: slots,
+                kv_capacity_pages: 1_000_000,
+                ..SchedulerConfig::default()
+            },
+            compute.clone() as Arc<dyn ignis_core::Compute>,
+        );
+        let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(OpenerTemplate))
+            .with_family(ModelFamily::Qwen38_27b)
+            .with_decide(DecideGroup { thinking_budget: 3, ..DecideGroup::default() })
+            .with_metrics();
+        let fields = if effort.is_empty() { String::new() } else { format!(r#","reasoning_effort":"{effort}""#) };
+        let (status, response) = decide(&server.app(), &twenty_logs(&fields)).await;
+        assert_eq!(status, 200, "{what}: {response}");
+        for n in 0..20 {
+            let answer = &response["answers"][format!("q{n}")];
+            assert_eq!(answer["type"], "locate", "{what}: q{n}: {answer}");
+        }
+        let [_, found, reasoned] = follower_steps(&server);
+        assert_eq!(found, [40, 0, 0], "{what}: the none variants and the yes/nos, claimed, lost, unkept");
+        if !effort.is_empty() {
+            assert_eq!(reasoned, [60, 0, 0], "{what}: every step's read");
+            let repeated = |tokens: &[u32]| {
+                let mut times = std::collections::HashMap::new();
+                tokens.iter().for_each(|&token| *times.entry(token).or_insert(0usize) += 1);
+                times.into_values().max().unwrap_or(0)
+            };
+            let reads: Vec<usize> = compute
+                .prefill_calls()
+                .into_iter()
+                .flatten()
+                .filter(|job| job.readout.is_some() && job.start_position > 0)
+                .map(|job| repeated(&job.tokens))
+                .collect();
+            assert_eq!(reads.len(), 60, "{what}");
+            assert!(reads.iter().all(|&repeated| repeated < 80), "{what}: a read whose reasoning's prompt is gone prefills its instruction again: {reads:?}");
+        }
+    }
+}
+
+/// GitHub #1025: a records array whose evidence is under one KV page has
+/// nothing a slot can keep: its reading reads its whole prompt every time, as
+/// its baseline did, so it is answered, each time it is asked, and counted as a prompt never kept rather than as one lost. Every file that
+/// serves records.
+#[tokio::test]
+async fn a_records_array_under_one_page_is_answered_each_time_and_never_counted_lost() {
+    for file in [TRELLIS, NVFP4, UNCENSORED_TRELLIS, UNCENSORED_NVFP4] {
+        let server = server(compute(file)).with_metrics();
+        let app = server.app();
+        let (status, first) = decide(&app, &body(&records(2), "")).await;
+        assert_eq!((status, first["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{file}: {first}");
+        let (status, again) = decide(&app, &body(&records(2), "")).await;
+        assert_eq!((status, again["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{file}, asked again: {again}");
+        let [reading, found, _] = follower_steps(&server);
+        assert_eq!(reading, [0, 0, 2], "{file}: claimed, lost, unkept");
+        assert_eq!(found[1], 0, "{file}: none lost");
+    }
+}
+
+/// A server of `family` over `compute` with one retained slot, and that slot
+/// held by a request still generating: nothing a decision asks is kept for
+/// its next request until [`Held::let_go`].
+struct Held {
+    server: Server,
+    holder: ignis_core::types::RequestId,
+    events: ignis_server::engine::EventStream,
+}
+
+impl Held {
+    async fn over(compute: Arc<MockCompute>, family: ModelFamily) -> Self {
+        Self::holding(compute, family, (0..64).collect()).await
+    }
+
+    /// [`Held::over`], the slot held by a request whose prompt is `tokens`.
+    async fn holding(compute: Arc<MockCompute>, family: ModelFamily, tokens: Vec<u32>) -> Self {
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig {
+                model: "test-model".into(),
+                retained_slots: 1,
+                max_sequence_tokens: 8_000_000,
+                kv_capacity_pages: 1_000_000,
+                ..SchedulerConfig::default()
+            },
+            compute as Arc<dyn ignis_core::Compute>,
+        );
+        let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(ReasoningTemplate))
+            .with_family(family)
+            .with_decide(DecideGroup { thinking_budget: 3, ..DecideGroup::default() })
+            .with_metrics();
+        let input = ignis_core::types::RequestInput {
+            decision: None,
+            constrained: None,
+            forced_literal: None,
+            grammar: None,
+            warm_up: false,
+            multimodal: None,
+            opener_tokens: None,
+            user_turn_tokens: None,
+            system_block_tokens: Some(48),
+            reuse_boundaries: Vec::new(),
+            model: "test-model".into(),
+            tokens,
+            params: ignis_core::types::DecodeParams { max_tokens: Some(7_000_000), ..Default::default() },
+        };
+        let engine = server.active().text_engine().clone();
+        let (holder, mut events) = engine.submit(input, ignis_core::types::RequestClass::Interactive).await.expect("admitted");
+        while !matches!(events.recv().await.expect("it generates"), ignis_core::types::SchedEvent::Token { .. }) {}
+        Self { server, holder, events }
+    }
+
+    fn lost(&self) -> u64 {
+        follower_steps(&self.server)[1][1]
+    }
+
+    async fn let_go(&mut self) {
+        self.server.active().text_engine().cancel(self.holder);
+        while self.events.recv().await.is_some() {}
+    }
+}
+
+/// GitHub #1025: a follower step that finds the prompt kept for it gone
+/// refuses its question by name, retryable, rather than read its whole
+/// prompt: here the `choice` that picks finds no slot to keep its text in for
+/// the yes/no on its pick. The same question is answered once a slot is free.
+#[tokio::test]
+async fn a_follower_step_whose_prefix_is_gone_is_refused_by_name_and_answers_on_a_retry() {
+    let mut held = Held::over(compute(TRELLIS), ModelFamily::Qwen4_35bA3b).await;
+    let app = held.server.app();
+    let asked = body(&log(3, 4), "");
+    let (status, response) = decide(&app, &asked).await;
+    let answer = &response["answers"]["q"];
+    assert_eq!((status, answer["code"].as_str()), (200, Some("locate_prefix_lost")), "{response}");
+    assert!(answer["message"].as_str().unwrap().contains("retry"), "{answer}");
+    assert!(answer.get("segment").is_none() && answer.get("found").is_none(), "no answer from the whole prompt: {answer}");
+    assert_eq!(held.lost(), 1);
+
+    held.let_go().await;
+    let (status, response) = decide(&app, &asked).await;
+    assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{response}");
+}
+
+/// GitHub #1025: a prompt claimed in part is lost as one claimed not at all
+/// is. Here another request holds the first pages of a records question's
+/// evidence and the one slot, so its baseline keeps nothing past them: the
+/// reading claims those pages, reads the rest of its prompt whole, and is
+/// refused and counted lost, not counted lost and answered.
+#[tokio::test]
+async fn a_reading_that_claims_part_of_its_baselines_prefix_is_refused_as_lost() {
+    let asked = body(&records(30), "");
+    let whole = compute(TRELLIS);
+    decide(&server(whole.clone()).app(), &asked).await;
+    let first_pages = whole.prefill_calls()[0][0].tokens[..64].to_vec();
+
+    let mut held = Held::holding(compute(TRELLIS), ModelFamily::Qwen4_35bA3b, first_pages).await;
+    let (status, response) = decide(&held.server.app(), &asked).await;
+    assert_eq!(follower_steps(&held.server)[0], [0, 1, 0], "claimed, lost, unkept");
+    assert_eq!((status, response["answers"]["q"]["code"].as_str()), (200, Some("locate_prefix_lost")), "{response}");
+    held.let_go().await;
+}
+
+/// GitHub #1025: `ignis_locates_total` has the series a log read whole
+/// reports on this model, where the 27B's reports none measured: its line
+/// named, or nothing found under the cut.
+#[tokio::test]
+async fn a_log_read_whole_is_counted_by_whether_its_line_was_found() {
+    for (cut, found) in [(0.0, "true"), (1.0, "false")] {
+        let settings = LocateSettings { log_cut: Some(cut), ..LocateSettings::default() };
+        let server = set(server(compute(TRELLIS)), settings).with_metrics();
+        let (status, response) = decide(&server.app(), &body(&log(3, 4), r#","compression":"none""#)).await;
+        assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{response}");
+        let text = server.metrics.as_ref().unwrap().render();
+        let series = format!(r#"ignis_locates_total{{kind="log",method="shortlist",compression="none",found="{found}"}} 1"#);
+        assert!(text.contains(&series), "{series}: {text}");
+    }
+}
+
+/// The 27B's too, and asked with an effort: the reasoning of its "none"
+/// variant and of its yes/no is what reads the text the `choice` kept, so
+/// each is stopped as it begins, and what was written is billed.
+#[tokio::test]
+async fn a_reasoned_follower_step_whose_prefix_is_gone_is_refused_as_its_reasoning_begins() {
+    let mut held = Held::over(the_27b(), ModelFamily::Qwen38_27b).await;
+    let app = held.server.app();
+    let asked = body(&log(3, 4), r#","reasoning_effort":"low""#);
+    let (status, response) = decide(&app, &asked).await;
+    assert_eq!((status, response["answers"]["q"]["code"].as_str()), (200, Some("locate_prefix_lost")), "{response}");
+    assert_eq!(held.lost(), 2, "the none variant and the yes/no");
+    let written = response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().expect("the choice reasoned");
+    assert!((3..=5).contains(&written), "the choice's reasoning, and a token at most of each stopped one: {response}");
+
+    held.let_go().await;
+    let (status, response) = decide(&app, &asked).await;
+    assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{response}");
 }
 
 /// A field moves its file's value: a length shorter than the target
@@ -438,10 +744,8 @@ async fn a_field_moves_its_files_cut_or_length_and_does_nothing_where_the_file_h
     check_shape(&response["answers"]["q"], "records", "none", None);
 
     // The 27B: spec 22's rule and any length, whatever the fields say.
-    let the_27b = ignis_core::locate::calibrated_artifacts().next().expect("the 27B");
-    let mock = || Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity { artifact: the_27b, ..ignis_core::BlobIdentity::UNSET }));
-    let plain = server(mock()).with_family(ModelFamily::Qwen38_27b);
-    let moved = set(server(mock()).with_family(ModelFamily::Qwen38_27b), every);
+    let plain = server(the_27b()).with_family(ModelFamily::Qwen38_27b);
+    let moved = set(server(the_27b()).with_family(ModelFamily::Qwen38_27b), every);
     assert_eq!(moved.active().locate, plain.active().locate, "the 27B's calibration is its own");
     let (_, unmoved) = decide(&plain.app(), &body(&log, "")).await;
     let (status, response) = decide(&moved.app(), &body(&log, "")).await;
@@ -461,8 +765,8 @@ async fn a_field_moves_its_files_cut_or_length_and_does_nothing_where_the_file_h
 fn the_start_event_names_each_kinds_route() {
     use ignis_server::decide::route_summary;
     let trellis = ignis_core::locate::calibration(hash(TRELLIS)).expect("calibrated");
-    assert_eq!(route_summary(trellis.routes.log), "shortlist found=undetermined cut=0.002994983996525924 segments=10500");
-    assert_eq!(route_summary(trellis.routes.folded_log), "shortlist found=picked cut=0.02763479397457661 segments=30000");
+    assert_eq!(route_summary(trellis.routes.log), "shortlist found=undetermined cut=0.9929252313509408 segments=10500");
+    assert_eq!(route_summary(trellis.routes.folded_log), "shortlist found=picked cut=0.3924370344220374 segments=30000");
     assert_eq!(route_summary(trellis.routes.records), "shortlist found=none segments=3300");
     assert_eq!(route_summary(trellis.routes.prose), "refused");
     let nvfp4 = ignis_core::locate::calibration(hash(NVFP4)).expect("calibrated");

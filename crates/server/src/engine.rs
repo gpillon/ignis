@@ -195,6 +195,10 @@ pub struct Engine {
     /// The scheduler's solo width (GitHub #489), captured the same way, for
     /// `GET /v1/models`.
     prefill_chunk_solo: Option<u32>,
+    /// The retained slots the scheduler keeps prefixes in, and the tokens of
+    /// one KV page (GitHub #1025), captured the same way.
+    retained_prefix_slots: u32,
+    kv_page_tokens: u32,
     /// The content hash of the artifact the backend runs on (GitHub #260),
     /// captured the same way: what the pointing head is keyed on.
     artifact: ignis_core::ArtifactHash,
@@ -278,6 +282,8 @@ impl Clone for Engine {
             max_model_len: self.max_model_len,
             max_in_flight: self.max_in_flight,
             prefill_chunk_solo: self.prefill_chunk_solo,
+            retained_prefix_slots: self.retained_prefix_slots,
+            kv_page_tokens: self.kv_page_tokens,
             artifact: self.artifact,
             commands: Arc::clone(&self.commands),
             facts: self.facts.clone(),
@@ -326,6 +332,8 @@ impl Engine {
         let max_model_len = scheduler.max_sequence_tokens();
         let max_in_flight = scheduler.max_in_flight();
         let prefill_chunk_solo = scheduler.prefill_chunk_solo();
+        let retained_prefix_slots = scheduler.retained_prefix_slots();
+        let kv_page_tokens = scheduler.kv_page_tokens();
         let artifact = scheduler.artifact();
         let (command_tx, command_rx) = std_mpsc::channel();
         let commands = Arc::new(command_tx);
@@ -354,6 +362,8 @@ impl Engine {
                 max_model_len,
                 max_in_flight,
                 prefill_chunk_solo,
+                retained_prefix_slots,
+                kv_page_tokens,
                 artifact,
                 commands,
                 facts: facts_tx,
@@ -413,6 +423,17 @@ impl Engine {
     /// with no wider one -- immutable like the model id.
     pub fn prefill_chunk_solo(&self) -> Option<u32> {
         self.prefill_chunk_solo
+    }
+
+    /// How many retained slots hold the prefixes this load keeps for later
+    /// requests ([`Scheduler::retained_prefix_slots`]): 0 where it keeps none.
+    pub fn retained_prefix_slots(&self) -> u32 {
+        self.retained_prefix_slots
+    }
+
+    /// The tokens of one KV page: a kept prefix covers whole ones.
+    pub fn kv_page_tokens(&self) -> u32 {
+        self.kv_page_tokens
     }
 
     /// The content hash of the artifact this engine's backend runs on
@@ -1171,86 +1192,45 @@ pub async fn collect_readout(
     rx: &mut EventStream,
     timeout: Duration,
 ) -> Result<ignis_core::decision::Readout, CollectError> {
-    let deadline = crate::deadline::after(timeout);
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(SchedEvent::Done { readout, .. })) => {
-                return readout.ok_or(CollectError::EngineGaveUp);
-            }
-            // Every other event for this request — its admission, its
-            // prefill chunks, a restore — says nothing about the answer.
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(CollectError::EngineGaveUp),
-            Err(_) => return Err(CollectError::DeadlinePassed(())),
-        }
-    }
+    collect_decision(rx, timeout).await?.readout.ok_or(CollectError::EngineGaveUp)
 }
 
-/// Drive a submitted head point to its answer (GitHub #260): wait for its
-/// [`SchedEvent::Done`] and hand back the **attention readout** it finished
-/// with.
-///
-/// The mirror of [`collect_readout`], with one difference that is the
-/// point: a `Done` without scores is not a request that never finished but
-/// one the leaf could not read — keys the layer's attention never
-/// materialized for it — and it comes back as `Ok(None)` so the caller can
-/// say so instead of reporting a timeout that did not happen.
-pub async fn collect_attention(
-    rx: &mut EventStream,
-    timeout: Duration,
-) -> Result<Option<ignis_core::pointing::AttentionScores>, CollectError> {
-    let deadline = crate::deadline::after(timeout);
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(SchedEvent::Done { attention, .. })) => return Ok(attention),
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(CollectError::EngineGaveUp),
-            Err(_) => return Err(CollectError::DeadlinePassed(())),
-        }
-    }
+/// What a submitted decision finished with, whichever way it was asked to be
+/// read, as [`collect_decision`] gathers it.
+#[derive(Debug, Clone)]
+pub struct Decided {
+    /// Its answer tokens' readout (GitHub #239).
+    pub readout: Option<ignis_core::decision::Readout>,
+    /// Its heads' **attention readout** (GitHub #260). `None` from a decision
+    /// that asked for one is one the leaf could not read -- keys the layer's
+    /// attention never materialized for it -- which the caller can say
+    /// instead of reporting a timeout that did not happen.
+    pub attention: Option<ignis_core::pointing::AttentionScores>,
+    /// A **constrained decode**'s trace (GitHub #242): one draw per emitted
+    /// token, in order. The tokens themselves are in the
+    /// `SchedEvent::Token`s before it and are not collected: a run's caller
+    /// wants the digits and their confidences, which the trace already pairs.
+    pub drawn: Option<Vec<ignis_core::constrained::Draw>>,
+    /// The prompt tokens it did not prefill ([`reused_prompt_tokens`]; 0 when
+    /// none): what says whether a step claimed the prefix an earlier one kept
+    /// (GitHub #1012, #1025).
+    pub reused: u32,
 }
 
-/// [`collect_attention`], with the prompt tokens the request did not prefill
-/// ([`reused_prompt_tokens`]; 0 when none): a `locate`'s reading prompt is
-/// read on the prefix its content-free baseline kept, and one that claimed
-/// none read its whole prompt (GitHub #1012).
-pub async fn collect_attention_reused(
-    rx: &mut EventStream,
-    timeout: Duration,
-) -> Result<(Option<ignis_core::pointing::AttentionScores>, u32), CollectError> {
+/// Drive a submitted decision to its [`SchedEvent::Done`] and hand back all
+/// it finished with; the caller, who knows what it asked for, says what a
+/// missing reading means.
+pub async fn collect_decision(rx: &mut EventStream, timeout: Duration) -> Result<Decided, CollectError> {
     let deadline = crate::deadline::after(timeout);
     let mut reused = 0;
     loop {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(SchedEvent::Done { attention, .. })) => return Ok((attention, reused)),
-            Ok(Some(other)) => reused = reused.max(reused_prompt_tokens(&other).unwrap_or(0)),
-            Ok(None) => return Err(CollectError::EngineGaveUp),
-            Err(_) => return Err(CollectError::DeadlinePassed(())),
-        }
-    }
-}
-
-/// Drain a **constrained decode** request's stream to its completion (GitHub #242) and
-/// return the trace it finished with: one draw per emitted token, in order.
-///
-/// The mirror of [`collect_readout`], and a separate function for the same
-/// reason the two request kinds are separate: a run's `Done` carries no
-/// readout, so `collect_readout` would report every constrained decode as
-/// the engine giving up. The tokens themselves are in the `SchedEvent::Token`s
-/// that preceded it and are not collected here — a run's caller wants
-/// the digits and their confidences, which the trace already pairs, and the
-/// token ids are the same numbers in the model's id space.
-pub async fn collect_draws(
-    rx: &mut EventStream,
-    timeout: Duration,
-) -> Result<Vec<ignis_core::constrained::Draw>, CollectError> {
-    let deadline = crate::deadline::after(timeout);
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(SchedEvent::Done { drawn, .. })) => {
-                return drawn.ok_or(CollectError::EngineGaveUp);
+            Ok(Some(SchedEvent::Done { readout, attention, drawn, .. })) => {
+                return Ok(Decided { readout, attention, drawn, reused });
             }
-            Ok(Some(_)) => {}
+            // Every other event for this request -- its admission, its
+            // prefill chunks, a restore -- says nothing about the answer.
+            Ok(Some(other)) => reused = reused.max(reused_prompt_tokens(&other).unwrap_or(0)),
             Ok(None) => return Err(CollectError::EngineGaveUp),
             Err(_) => return Err(CollectError::DeadlinePassed(())),
         }
@@ -2082,6 +2062,8 @@ mod tests {
             max_model_len: 8192,
             max_in_flight: ignis_core::N_DECODE_LANES,
             prefill_chunk_solo: None,
+            retained_prefix_slots: 0,
+            kv_page_tokens: ignis_core::KV_PAGE_TOKENS,
             commands: Arc::new(command_tx),
             facts: consumer_tx.clone(),
             counters,
@@ -2163,6 +2145,8 @@ mod tests {
             max_model_len: 8192,
             max_in_flight: ignis_core::N_DECODE_LANES,
             prefill_chunk_solo: None,
+            retained_prefix_slots: 0,
+            kv_page_tokens: ignis_core::KV_PAGE_TOKENS,
             commands: Arc::new(command_tx),
             facts: consumer_tx.clone(),
             counters,

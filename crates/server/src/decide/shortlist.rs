@@ -542,11 +542,8 @@ async fn read_windows(
                 questions[*who].tokens = questions[*who].tokens.saturating_add(ready.prompt_tokens);
                 // GitHub #1012: a route measured only on its baseline's
                 // prefix is read on it, or not at all.
-                let collect = match questions[*who].route.whole_prompt {
-                    true => Collect::Rows,
-                    false => Collect::RowsOnPrefix,
-                };
-                items.push((1 + i, ready, collect));
+                let must_claim = questions[*who].route.whole_prompt.is_none();
+                items.push((1 + i, ready, Collect::RowsOnPrefix { must_claim }));
             }
         }
         for (slot, reply) in led(server, items, class).await {
@@ -983,22 +980,6 @@ pub(super) async fn answer_all(
     // kept until every step is answered.
     let _reasoning_prompts_kept: Vec<_> =
         lasts.iter_mut().flatten().filter_map(|last| keep_reasoning_prompts(server, &mut last.prompts)).collect();
-    // Every question's plain `choice` first — each keeps its candidates'
-    // text — then its "none" variant and its yes/no, or its `choice` under
-    // `hidden`, which claim it.
-    let mut leaders = Vec::new();
-    let mut followers = Vec::new();
-    for (index, last) in lasts.iter_mut().enumerate() {
-        let Some(last) = last else {
-            continue;
-        };
-        for (n, ready) in std::mem::take(&mut last.prompts).into_iter().enumerate() {
-            match n {
-                0 => leaders.push((index * STEPS + n, ready)),
-                _ => followers.push((index * STEPS + n, ready)),
-            }
-        }
-    }
     let mut replies: HashMap<(usize, usize), Answer> = HashMap::new();
     let mut reasonings: HashMap<(usize, usize), Reasoning> = HashMap::new();
     let mut take = |answered: Vec<(usize, Reply)>, replies: &mut HashMap<(usize, usize), Answer>| {
@@ -1014,40 +995,63 @@ pub(super) async fn answer_all(
             replies.insert(step, answer);
         }
     };
-    let answered = {
-        let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
-        let leaders: Vec<_> = leaders.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
-        in_waves(server, leaders, class).await
-    };
-    take(answered, &mut replies);
-    // GitHub #1012: the yes/no on each pick, once its `choice` has picked,
-    // over the same labelled text — a follower that claims it.
-    for (index, (question, last)) in questions.iter_mut().zip(lasts.iter_mut()).enumerate() {
-        let Some(last) = last.as_mut().filter(|_| question.route.found == FoundRule::Picked) else {
-            continue;
-        };
-        // A `choice` that failed is the question's failure, which
-        // `assemble` reads.
-        let Some(Ok((p, _))) = replies.get(&(index, 0)).map(|reply| probabilities(reply, &last.labels)) else {
-            continue;
-        };
-        let step = picked_step(&question.id, &question.instruction, &last.labels[pick(&p)], &server.active().alphabet);
-        match render(server, &last.evidence, &step, model.clone(), false, None).await {
-            Ok(ready) => {
-                spent = spent.saturating_add(ready.prompt_tokens);
-                question.tokens = question.tokens.saturating_add(ready.prompt_tokens);
-                followers.push((index * STEPS + last.steps.len(), ready));
-                last.steps.push(step);
+    // A few questions at a time (GitHub #1025, [`group_width`]): each one's
+    // plain `choice` first, which keeps its candidates' text, then its "none"
+    // variant and its yes/no, or its `choice` under `hidden`, which claim it
+    // before the next questions' `choice`s take the retained slots.
+    let asked: Vec<usize> = (0..count).filter(|&index| lasts[index].is_some()).collect();
+    let steps = asked.iter().map(|&index| lasts[index].as_ref().expect("asked").steps.len() + usize::from(questions[index].route.found == FoundRule::Picked));
+    let reasoned = asked.iter().any(|&index| questions[index].reasoning.is_some());
+    let together = group_width(server, steps.max().unwrap_or(1), reasoned);
+    for group in asked.chunks(together) {
+        let mut leaders = Vec::new();
+        let mut followers = Vec::new();
+        for &index in group {
+            let last = lasts[index].as_mut().expect("asked");
+            for (n, ready) in std::mem::take(&mut last.prompts).into_iter().enumerate() {
+                match n {
+                    0 => leaders.push((index * STEPS + n, ready)),
+                    _ => followers.push((index * STEPS + n, ready)),
+                }
             }
-            Err(refusal) => question.fail(failed(refusal.code, refusal.message)),
         }
+        let answered = {
+            let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
+            let leaders: Vec<_> = leaders.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
+            in_waves(server, leaders, class).await
+        };
+        take(answered, &mut replies);
+        // GitHub #1012: the yes/no on each pick, once its `choice` has
+        // picked, over the same labelled text — a follower that claims it.
+        for &index in group {
+            let question = &mut questions[index];
+            let Some(last) = lasts[index].as_mut().filter(|_| question.route.found == FoundRule::Picked) else {
+                continue;
+            };
+            // A `choice` that failed is the question's failure, which
+            // `assemble` reads.
+            let Some(Ok((p, _))) = replies.get(&(index, 0)).map(|reply| probabilities(reply, &last.labels)) else {
+                continue;
+            };
+            let step = picked_step(&question.id, &question.instruction, &last.labels[pick(&p)], &server.active().alphabet);
+            match render(server, &last.evidence, &step, model.clone(), false, None).await {
+                Ok(ready) => {
+                    spent = spent.saturating_add(ready.prompt_tokens);
+                    question.tokens = question.tokens.saturating_add(ready.prompt_tokens);
+                    followers.push((index * STEPS + last.steps.len(), ready));
+                    last.steps.push(step);
+                }
+                Err(refusal) => question.fail(failed(refusal.code, refusal.message)),
+            }
+        }
+        let answered = {
+            let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
+            let followers: Vec<_> =
+                followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::StepOnPrefix(step_of(slot)))).collect();
+            in_waves(server, followers, class).await
+        };
+        take(answered, &mut replies);
     }
-    let answered = {
-        let step_of = |slot: usize| &lasts[slot / STEPS].as_ref().expect("asked").steps[slot % STEPS];
-        let followers: Vec<_> = followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
-        in_waves(server, followers, class).await
-    };
-    take(answered, &mut replies);
 
     let mut out = Vec::with_capacity(count);
     for (index, (mut question, last)) in questions.into_iter().zip(lasts).enumerate() {
@@ -1075,6 +1079,32 @@ pub(super) async fn answer_all(
 /// The most steps a last request asks: the plain `choice`, its "none" variant
 /// and the yes/no.
 const STEPS: usize = 3;
+
+/// How many questions' last requests are asked together on `server`, the
+/// longest of them `steps` requests ([`questions_together`]).
+fn group_width(server: &crate::Server, steps: usize, reasoned: bool) -> usize {
+    questions_together(super::fan_out_width(server), server.active().text_engine().retained_prefix_slots() as usize, steps, reasoned)
+}
+
+/// How many questions' last requests are asked together (GitHub #1025): a
+/// wave of `lanes`, and no more than `slots` retained slots hold at once, so
+/// that none gives up what another still comes to claim.
+///
+/// A question keeps its candidates' text for the `steps - 1` requests after
+/// its plain `choice` and, `reasoned`, each step's reasoning prompt for that
+/// step's read; and every request that runs, a wave of them at most, takes
+/// one slot more, for its prompt's last page or its checkpoint. What earlier
+/// questions kept is older, and goes first. One question alone is always
+/// safe, on one slot too: each of its requests holds the text it reads while
+/// it runs, and gives up nothing it cannot take a slot from.
+fn questions_together(lanes: usize, slots: usize, steps: usize, reasoned: bool) -> usize {
+    if slots == 0 {
+        return lanes.max(1);
+    }
+    let kept = 1 + if reasoned { steps } else { 0 };
+    let later = steps.saturating_sub(1).max(1);
+    (1..=lanes).rev().find(|&questions| questions * kept + (questions * later).min(lanes) <= slots).unwrap_or(1)
+}
 
 /// What question `index`'s last request reasoned (GitHub #1003), taken out of
 /// `reasonings`: every step's tokens, and its plain `choice`'s text.
@@ -1441,6 +1471,30 @@ mod tests {
         assert_eq!(answer["pointers"].as_array().unwrap().len(), 1, "0.02 each: the pick alone");
     }
 
+    /// GitHub #1025: the questions asked together are a wave where the slots
+    /// hold what a wave keeps, as at every model's defaults unreasoned, and
+    /// fewer where they do not, by how many requests a question asks after
+    /// its `choice` and whether each keeps a reasoning's prompt; one at a
+    /// time at the least, one slot and one lane included.
+    #[test]
+    fn as_many_questions_are_asked_together_as_the_slots_hold_the_prompts_of() {
+        for (lanes, slots, steps, reasoned, together) in [
+            (8, 16, 2, false, 8),
+            (8, 16, 3, false, 8),
+            (3, 8, 2, false, 3),
+            (3, 8, 1, false, 3),
+            (8, 12, 2, false, 6),
+            (8, 12, 3, false, 4),
+            (8, 1, 3, false, 1),
+            (1, 1, 3, true, 1),
+            (8, 16, 2, true, 4),
+            (8, 16, 3, true, 2),
+            (8, 0, 3, false, 8),
+        ] {
+            assert_eq!(questions_together(lanes, slots, steps, reasoned), together, "{lanes} lanes, {slots} slots, {steps} steps, reasoned {reasoned}");
+        }
+    }
+
     /// A step that failed is the question's failure, never an answer.
     #[test]
     fn a_failed_step_is_the_questions_failure() {
@@ -1458,7 +1512,7 @@ mod tests {
     /// Qwen4-35B-A3B's trellis file's log read whole (GitHub #1012):
     /// `found` by the undetermined option, at the cut its study chose.
     fn undetermined_route() -> Route {
-        Route { found: FoundRule::Undetermined, cut: 0.0029949, most_segments: Some(10_500), narrowing: Narrowing::End, whole_prompt: true }
+        Route { found: FoundRule::Undetermined, cut: 0.0029949, most_segments: Some(10_500), narrowing: Narrowing::End, whole_prompt: Some(0.0029949) }
     }
 
     fn hidden(pairs: &[(&str, f64)], undetermined: f64) -> Answer {
@@ -1507,7 +1561,7 @@ mod tests {
     /// GitHub #1012: under the yes/no on the pick, `found` is its `p_yes`.
     #[test]
     fn found_by_the_yes_no_on_the_pick_is_its_yes() {
-        let route = Route { found: FoundRule::Picked, cut: 0.0276, most_segments: Some(30_000), narrowing: Narrowing::End, whole_prompt: true };
+        let route = Route { found: FoundRule::Picked, cut: 0.0276, most_segments: Some(30_000), narrowing: Narrowing::End, whole_prompt: Some(0.0276) };
         let mut q = routed(Kind::Log, Compression::TemplateFold, route, &["a", "b", "c"]);
         let last = last(&[0, 1]);
         let replies: HashMap<(usize, usize), Answer> =
@@ -1525,7 +1579,7 @@ mod tests {
     /// GitHub #1022's arm for records: the plain `choice` picks, `found` read
     /// apart from it.
     fn apart_route() -> Route {
-        Route { found: FoundRule::UndeterminedApart, cut: 0.11, most_segments: Some(3_300), narrowing: Narrowing::EndPlusSum, whole_prompt: false }
+        Route { found: FoundRule::UndeterminedApart, cut: 0.11, most_segments: Some(3_300), narrowing: Narrowing::EndPlusSum, whole_prompt: None }
     }
 
     /// GitHub #1022: the pick, its ranking and its pointers are the plain

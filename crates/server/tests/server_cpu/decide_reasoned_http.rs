@@ -410,6 +410,90 @@ async fn the_read_claims_the_reasoning_prompt_and_prefills_only_what_follows_it(
     assert_eq!(start as usize, asked.len() / page * page, "the read claims the reasoning prompt's whole pages");
 }
 
+/// GitHub #1025: each reasoned question's read is counted by whether it
+/// claimed what its reasoning's prompt kept, and answered either way: past
+/// the last image of a state that has one, its system block's evidence, or,
+/// with the evidence in text parts or under one page, its opener's page; lost
+/// where another request holds the one slot, and never kept on a load with
+/// no slot.
+#[tokio::test]
+async fn a_reasoned_read_is_counted_by_what_it_claimed_of_its_reasonings_prompt_and_answered_either_way() {
+    use ignis_server::metrics::{FollowerPrefix, FollowerStep};
+    let long = vec!["word"; 150].join(" ");
+    let noul = |state: &str| {
+        format!(r#"{{"state":{state},"reasoning_effort":"low","questions":{{"q":{{"type":"noul","instructions":"Is it urgent?"}}}}}}"#)
+    };
+    let json = noul(&format!(r#""{long}""#));
+    let parts = noul(&format!(r#"[{{"type":"text","text":"{long}"}}]"#));
+    let counts = |server: &Server| {
+        let metrics = server.metrics.as_ref().expect("metrics on");
+        [FollowerPrefix::Claimed, FollowerPrefix::Lost, FollowerPrefix::Unkept].map(|prefix| metrics.follower_steps(FollowerStep::Reasoned, prefix))
+    };
+    // `held` generates on while the question is asked, its prompt's page in
+    // the one slot.
+    let over = |slots: u32| {
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig {
+                model: MODEL.into(),
+                retained_slots: slots,
+                max_sequence_tokens: 8_000_000,
+                kv_capacity_pages: 1_000_000,
+                ..SchedulerConfig::default()
+            },
+            Arc::new(MockCompute::new()) as Arc<dyn ignis_core::Compute>,
+        );
+        Server::new(Engine::new(Box::new(scheduler)), Box::new(crate::reasoning_template::OpenerTemplate))
+            .with_decide(DecideGroup { thinking_budget: 3, ..DecideGroup::default() })
+            .with_metrics()
+    };
+    let slots = SchedulerConfig::default().retained_slots;
+    let short = noul(r#""Late.""#);
+    for (what, slots, held, body, expected) in [
+        ("evidence in the system block", slots, false, &json, [1, 0, 0]),
+        ("evidence in text parts", slots, false, &parts, [1, 0, 0]),
+        ("no slot free", 1, true, &json, [0, 1, 0]),
+        ("text parts, no slot free", 1, true, &parts, [0, 1, 0]),
+        ("no slot on the load", 0, false, &json, [0, 0, 1]),
+        ("evidence under a page", slots, false, &short, [1, 0, 0]),
+    ] {
+        let server = over(slots);
+        let holder = if held {
+            let engine = server.active().text_engine().clone();
+            let input = ignis_core::types::RequestInput {
+                decision: None,
+                constrained: None,
+                forced_literal: None,
+                grammar: None,
+                warm_up: false,
+                multimodal: None,
+                opener_tokens: None,
+                user_turn_tokens: None,
+                system_block_tokens: None,
+                reuse_boundaries: Vec::new(),
+                model: MODEL.into(),
+                tokens: (0..64).collect(),
+                params: ignis_core::types::DecodeParams { max_tokens: Some(7_000_000), ..Default::default() },
+            };
+            let (id, mut events) = engine.submit(input, ignis_core::types::RequestClass::Interactive).await.expect("admitted");
+            while !matches!(events.recv().await.expect("it generates"), ignis_core::types::SchedEvent::Token { .. }) {}
+            Some((engine, id, events))
+        } else {
+            None
+        };
+        let (status, response) = decide(&server.app(), body).await;
+        assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("noul")), "{what}: {response}");
+        assert_eq!(counts(&server), expected, "{what}: claimed, lost, unkept");
+        if let Some((engine, id, _events)) = holder {
+            engine.cancel(id);
+        }
+    }
+
+    let server = with_images(over(slots));
+    let (status, response) = decide(&server.app(), &over_image(r#""q":{"type":"noul","instructions":"Is it a button?"}"#, "low")).await;
+    assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("noul")), "{response}");
+    assert_eq!(counts(&server), [1, 0, 0], "a state with an image: claimed, lost, unkept");
+}
+
 // ── what is refused ──────────────────────────────────────────────────────
 
 /// What a reasoned decision cannot be asked, each refused by its code
@@ -500,6 +584,11 @@ fn heads(compute: Arc<MockCompute>, admitted: bool) -> Server {
 
 /// A load that takes images, its reasonings limited to three tokens.
 fn seeing(compute: Arc<MockCompute>) -> Server {
+    with_images(limited(compute, 3))
+}
+
+/// `server`, taking images.
+fn with_images(server: Server) -> Server {
     use crate::support::media::processor;
     use ignis_server::media::{MediaAcquirer, MediaPolicy};
     let limits = ignis_artifact::vision::ProcessorOptions {
@@ -510,7 +599,7 @@ fn seeing(compute: Arc<MockCompute>) -> Server {
         max_raw_patches: 1 << 16,
         max_vision_tokens: 1 << 14,
     };
-    limited(compute, 3)
+    server
         .with_request_timeout(std::time::Duration::from_secs(10))
         .with_media(Arc::new(MediaAcquirer::new(Arc::new(processor(limits.clone())), limits, MediaPolicy::new(false, 1 << 20))))
 }

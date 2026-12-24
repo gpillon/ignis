@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's NVFP4 records picked by the plain `choice`, `found` read apart: a second arm holds every floor on fresh questions and is served
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-23
 - Last verified: 2026-12-24
 - Scope: `/v1/decide` `locate` over records on Qwen4-35B-A3B's served NVFP4 file and its uncensored file, RTX
@@ -14,7 +14,8 @@
     calibration chose its cut, [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md);
     the test, `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: RTX 5090, fresh questions, default reuse: NVFP4 records picked by the plain choice, found read apart (cut 0.11007), hold every floor: 90/96 right, 129/133 short, 23/24 absent flagged; the uncensored NVFP4 file too.
+- Corrected by: [GitHub #1025's finding](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md)
+- Summary: RTX 5090, fresh questions, default reuse: NVFP4 records picked by the plain choice, found read apart (cut 0.11007), hold every floor: 90/96 right, then 92/96 with each second request on its kept prompt; the uncensored file 90/96 both times.
 
 ## Question
 
@@ -165,6 +166,20 @@ arm is tried.
 
 ## Finding
 
+(Corrected 2026-12-24,
+[GitHub #1025's finding](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md):
+the figures above and in this section were read with 108 of the NVFP4 file's
+253 second requests reading their whole prompt instead of the records the
+first had kept: counted on a later run with the same figures, not on these.
+A `found` here, and so "90 of them" kept and the segments named, comes from
+both kinds of read; the picks are the first request's, which follows none.
+Read again
+with all 253 on their kept prompt: 92/96 right, 129/133 short arrays, 92/92
+kept, 23/24 absent flagged, on a load of another context, a difference no
+larger than one run against another can give. The uncensored file, read again
+in [GitHub #1029's runs](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md):
+90/96, 130/133, 90/92 and 22/24, all 253 claimed.)
+
 Observed, by the floors registered before the run:
 
 - **The arm passes on the NVFP4 file**: every floor holds, the narrowest
@@ -177,7 +192,8 @@ Observed, by the floors registered before the run:
   flagged (held by none, as the NVFP4 file's absent records were in GitHub
   #1019's study).
 - **A question took 0.61 s** on this set, the second request of each last
-  step claiming the first's labelled text.
+  step claiming the first's labelled text. (Corrected 2026-12-24, GitHub
+  #1025: 108 of the 253 did not claim it.)
 
 Inferred, not measured here: the undetermined option in the prompt of the
 `choice` that picks moves a few picks off the target on this file, as GitHub
@@ -194,7 +210,8 @@ them, twice the short states, which are quick, and a card another run shared
   records, its cut 0.1101 (`model.locate_records_cut` moves it), with the
   retained-slot rules of the trellis file's records (refused on a load that
   keeps no retained slot, `locate_prefix_lost` where a question finds its
-  baseline's prefix gone); the uncensored NVFP4 file serves them too, on its
+  baseline's prefix gone, and, from GitHub #1025, where its second request
+  finds the first's records gone); the uncensored NVFP4 file serves them too, on its
   standard file's arm and cut. The GPU test holds the NVFP4 file's records on
   this set, its logs on GitHub #1012's.
 - The trellis file's records, served with no `found`, and every other route
@@ -214,6 +231,12 @@ them, twice the short states, which are quick, and a card another run shared
   only its time, the pick being the first request's; nothing refuses such a
   question as `locate_prefix_lost` refuses a heads reading, and the run did
   not record how many second requests claimed.
+  Corrected 2026-12-24
+  ([GitHub #1025's finding](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md)):
+  under the same defaults, on the same set and with the same figures, 145 of
+  the 253 second requests claimed and 108 read their whole prompt. Since that
+  finding's change a second request that finds the records gone is refused,
+  `locate_prefix_lost`; asked again on this set, none of the 253 was.
 
 ## Follow-ups
 

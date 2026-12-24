@@ -334,8 +334,8 @@ impl FieldKind for Fraction {
 
 /// A probability, `0` to `1`, kept as billionths so a group of them stays
 /// `Eq` (GitHub #1012): a cut on a `locate`'s `found` is chosen halfway
-/// between two observed values, as small as `0.002995`, which thousandths
-/// would round away. A ninth decimal place is the finest it keeps.
+/// between two observed values, as near one as `0.999148`, which thousandths
+/// would round. A ninth decimal place is the finest it keeps.
 pub struct Probability;
 
 impl Probability {

@@ -727,6 +727,36 @@ several sentences a two-part answer needs.
   window is read as its own prefill, with the window alone as its state. A
   window's prefix is kept while the questions over it run, so a second
   question over the same text costs its own short prefills, not the text's.
+- **A step that finds its prompt gone is refused, not read again.** Where
+  `found` is read by a request of its own (the "none" variant, a yes/no, the
+  undetermined option asked apart), that request claims the candidates the
+  labelled `choice` kept. From 0.12.2, on every model, one that finds them
+  gone, their retained slot given up to other requests meanwhile or none free
+  to keep them, answers its question with the error `locate_prefix_lost`:
+  read whole, the same prompt can give another `found`. 0.12.1 reads the
+  whole prompt there and answers, saying nothing. Retry it
+  ([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
+  From 0.12.2 the questions of one request do not do this to each other,
+  however many they are: only as many are asked together as the load's slots
+  hold the prompts of, and each one's steps finish before the next ones' take
+  the slots. They still can where the prompts of earlier interactive requests
+  fill the slots, since a decision is of the `agent` class, whose prompts are
+  given up first: name the model with `@interactive` there. On a load that keeps no retained prefix (`--reuse-prompt off`,
+  or no slot) every one of these steps reads its whole prompt, and none is
+  refused for it.
+- **Which reads are refused, and which are answered from a whole prompt.**
+  Refused where the prompt kept for them is gone: the requests `found` is
+  read from, on every model, and the heads' reading of records on
+  Qwen4-35B-A3B. **Answered all the same, from the whole prompt**: the heads'
+  other readings, any on the 27B, the vote's among them, and a log's on
+  Qwen4-35B-A3B; and the read of any question that reasoned first, whose
+  reasoning you have paid for. Read whole, such an answer can differ from the
+  one the same question gets when its prompt is still kept, and nothing in it
+  says so. From 0.12.2 the metric `ignis_decide_follower_steps_total` counts
+  both: `prefix="lost"` with `step="found"` is a refusal, with
+  `step="reasoned"` an answer read whole, and with `step="reading"` a refusal
+  for records on Qwen4-35B-A3B and an answer read whole elsewhere
+  ([metrics](../reference/metrics.md)).
 - **Every prefill is billed**: `usage.input_tokens` counts windows, their
   content-free baselines, a fold's levels and every `choice`; `output_tokens`
   is 0 unless the `locate` reasons
@@ -746,34 +776,50 @@ hash, as the 27B's are:
 
 | File | Log read whole (`"compression": "none"`) | Log folded (`template_fold`, a log's default) | Records | Prose |
 |---|---|---|---|---|
-| trellis (`qwen4_35b_a3b.ignis`) | to 10,500 lines; `found` by the undetermined option, cut 0.002995 | to 30,000 lines; `found` by the yes/no on the pick, cut 0.02763 | to 3,300 records; **no `found`** | refused |
-| NVFP4 (`qwen4_35b_a3b_nvfp4.ignis`) | to 10,500 lines; undetermined, cut 0.01173 | to 30,000 lines; undetermined, cut 0.01537 | to 3,300 records; `found` by the undetermined option asked apart from the pick, cut 0.1101 | refused |
+| trellis (`qwen4_35b_a3b.ignis`) | to 10,500 lines; `found` by the undetermined option, cut 0.9929 | to 30,000 lines; `found` by the yes/no on the pick, cut 0.3924 | to 3,300 records; **no `found`** | refused |
+| NVFP4 (`qwen4_35b_a3b_nvfp4.ignis`) | to 10,500 lines; undetermined, cut 0.9991 | to 30,000 lines; undetermined, cut 0.1966 | to 3,300 records; `found` by the undetermined option asked apart from the pick, cut 0.1101 | refused |
 | uncensored trellis | refused | refused | to 3,300 records; **no `found`** | refused |
-| uncensored NVFP4 | refused | to 30,000 lines; undetermined, cut 0.01537 | to 3,300 records; undetermined asked apart, cut 0.1101 | refused |
+| uncensored NVFP4 | refused | to 30,000 lines; undetermined, cut 0.1966 | to 3,300 records; undetermined asked apart, cut 0.1101 | refused |
 
-What the study read, on fresh sets, against the 27B's floors as proportions
-(right: the segment named is the target): on the trellis file a log read
-whole 132 of 132 right, its absent questions flagged 82 of 132 with the
-target line removed and 29 of 44 written to have no answer; folded 155 of
-156, 110 of 156 and 42 of 52; records 94 of 96 right. On the NVFP4 file 131
-of 132, 80 of 132 and 29 of 44 read whole; 156 of 156, 121 of 156 and 40 of
-52 folded; records 90 of 96 right and 22 of 24 absent ones flagged. Each
+What a `locate` over a log answers, read through this endpoint at these cuts
+on fresh synthetic logs
+([the check](../../findings/2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md)):
+
+| File | Log | Right segment named | Flagged, target line removed | Flagged, written to have no answer |
+|---|---|---|---|---|
+| trellis | read whole | 155 of 156 | 153 of 156 | 52 of 52 |
+| trellis | folded | 180 of 180 | 162 of 180 | 57 of 60 |
+| NVFP4 | read whole | 154 of 156 | 150 of 156 | 51 of 52 |
+| NVFP4 | folded | 180 of 180 | 154 of 180 | 51 of 60 |
+| uncensored NVFP4 | folded | 176 of 180 | 158 of 180 | 50 of 60 |
+
+So of the questions a folded log does not answer, about one in eleven still
+gets a line named on the trellis file and one in seven on the NVFP4 files;
+read whole, 3 of 208 on the trellis file and 7 of 208 on the NVFP4 file. The
+cut rejected none of the right lines picked on the standard files, and 2 of
+178 on the uncensored one. The cuts of a log read whole are close to 1, so a
+right line the model doubts a little (0.7% on the trellis file, 0.09% on the
+NVFP4 file) is not named: the `ranking` still lists it, and a lower
+`model.locate_log_cut` names it.
+
+What the study read, on its own fresh sets, against the 27B's floors as
+proportions: records 94 of 96 right on the trellis file, and on the NVFP4
+file 90 of 96 right and 22 of 24 absent ones flagged. Each
 uncensored file serves, on its standard file's heads, rule and cut, what the
 same check passed on it: the trellis one's records 94 of 96, the NVFP4 one's
-folded logs 154 of 156, 109 of 156 and 39 of 52, and its records, picked by
-the plain `choice` with `found` read apart, on the NVFP4 file's own fresh
-questions below, 90 of 96, 130 of 133 short arrays and 22 of 24 absent ones
-flagged. Prose missed on every file:
+folded logs above, and its records, picked by the plain `choice` with `found`
+read apart, on the NVFP4 file's own fresh questions below, 90 of 96, 130 of
+133 short arrays and 22 of 24 absent ones flagged. Prose missed on every file:
 the right paragraph was picked, but the pointers named the second half of a
 two-part answer too rarely (paragraph F1 0.64 and 0.66 against 0.75). Asked
-again through this endpoint on fresh questions, logs held every floor on both
-files and the trellis file's records theirs; the NVFP4 file's records missed
+again through this endpoint on fresh questions, the trellis file's records
+held their floors; the NVFP4 file's records missed
 two by one question each (43 of 48 right, 64 of 67 short arrays)
 ([the check](../../findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)),
 every wrong pick made by the `choice` that read `found` too. Picked by the
 plain `choice` instead, `found` read apart from it, and asked on fresh
-questions of their own, they held every floor: 90 of 96 right, 129 of 133
-short arrays, 90 of 92 right picks kept and 23 of 24 absent ones flagged
+questions of their own, they held every floor: 92 of 96 right, 129 of 133
+short arrays, 92 of 92 right picks kept and 23 of 24 absent ones flagged
 ([their second check](../../findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)).
 
 **How `found` is read.** The 27B's "none" option rejected right picks on
@@ -799,13 +845,17 @@ at 0.84), so each kind reads the rule its study chose for it:
   run shared, and the two rules were never timed on the same questions.
 
 Below the file's cut the answer names no segment and keeps its `ranking`, as
-on the 27B. The cuts are small: each is the least that flags the study's
-absent questions at the 27B's rates, so `found` is no probability to read
-against 0.5, only against its cut. **A kind served with no `found`** (the
+on the 27B. `found` is no probability to read against 0.5, only against its
+cut: a log's is the highest that kept every right line of the study's
+calibration questions, records' the least that flagged their absent ones at
+the 27B's rate. A lower cut names more lines and flags fewer absent
+questions. **A kind served with no `found`** (the
 trellis files' records, served by their picks alone, the undetermined share
-having flagged 19 of 24 absent questions where the floor was 90%) **always
-names a segment and cannot say that nothing in the array answers**: check
-the record before acting on it.
+having flagged 19 of 24 absent questions where the floor was 90%, and, read
+apart as on the NVFP4 file, 20 of 24 while it rejected right records in short
+arrays ([the check](../../findings/2026-12-24-qwen4-35b-a3b-trellis-records-with-found-read-apart.md)))
+**always names a segment and cannot say that nothing in the array answers**:
+check the record before acting on it.
 
 Records are narrowed by the end heads and the sum heads together, a log by
 the end heads, each over the keys the attention read (past 2,051 keys this
@@ -820,11 +870,20 @@ missed the records'
 ([the check](../../findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)).
 So on such a load a `locate` over records is refused before any prefill
 (`locate_kind_unserved`, naming the logs it serves), and logs are answered.
+From 0.12.2 a load with no retained slots answers them at the lower cuts that
+check read, 0.002995 read whole and 0.02763 folded on the trellis file,
+0.01173 and 0.01537 on the NVFP4 files, which flag fewer absent questions than
+the table above, unless you set the cut yourself.
 With the slots on, a records question that finds no prefix of its baseline's
 left to claim (its slot given up to other requests meanwhile, or none free)
 read its whole prompt, and answers with an error, `locate_prefix_lost`,
-rather than from that reading: retry it
+rather than from that reading, as a yes/no on the pick or an undetermined
+option asked apart does that finds the `choice`'s candidates gone: retry it
 ([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
+An array of two or three small records, its evidence under 64 tokens, is too
+short for a slot to keep: the heads read it whole each time, and it is
+answered. Every one of its records goes to the labelled `choice`, so what the
+heads read cannot leave one out.
 
 Refused before any prefill, `422`, on this model:
 
@@ -854,16 +913,17 @@ Refused before any prefill, `422`, on this model:
 its [troubleshooting entry](../troubleshooting.md#a-locate-on-qwen4-35b-a3b-is-refused).
 
 **Configuration.** Each cut and length is a field of the model, unset by
-default, which takes the loaded file's value above: `model.locate_log_cut`,
+default, which takes the loaded file's value above (a cut you set is used with
+retained slots and without): `model.locate_log_cut`,
 `model.locate_folded_log_cut`, `model.locate_records_cut`,
 `model.locate_log_lines`, `model.locate_folded_log_lines` and
-`model.locate_records_count` (`--qwen435ba3b-model-locate-log-cut 0.01`, or
+`model.locate_records_count` (`--qwen435ba3b-model-locate-log-cut 0.9`, or
 `model.qwen435ba3b.locate_log_cut` in the config file;
 [the reference](../reference/configuration.md)). Read when the model loads. A
 file whose route has no such value ignores the field, without a warning: the
 27B keeps its own rule and reads any length window by window, and a route
 with no `found` has no cut. The load's `ignis.decide.locate` event names each
-kind's route: `log="shortlist found=undetermined cut=0.002994983996525924
+kind's route: `log="shortlist found=undetermined cut=0.9929252313509408
 segments=10500"`, `prose="refused"`.
 
 A `choice` over labelled segments is what the shortlist asks in its last step,

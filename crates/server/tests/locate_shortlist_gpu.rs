@@ -43,6 +43,10 @@ use ignis_server::engine::Engine;
 use ignis_server::runtime::{EngineShape, cuda_scheduler};
 use ignis_server::telemetry::SystemClock;
 
+#[path = "support/follower_steps.rs"]
+mod follower_steps;
+use follower_steps::FollowerSteps;
+
 fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 
@@ -54,10 +58,16 @@ const SEED: u64 = 1003;
 /// thread is joined, so the next load never overlaps this one.
 struct Harness {
     app: Option<axum::Router>,
+    /// Kept for its counts; its app is `app`.
+    server: Option<Server>,
     driver: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Harness {
+    fn followed(&self) -> FollowerSteps {
+        FollowerSteps::of(self.server.as_ref().expect("the server is only taken by Drop"))
+    }
+
     fn app(&self) -> &axum::Router {
         self.app.as_ref().expect("the app is only taken by Drop")
     }
@@ -66,6 +76,7 @@ impl Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         drop(self.app.take());
+        drop(self.server.take());
         if let Some(driver) = self.driver.take() {
             let _ = driver.join();
         }
@@ -93,9 +104,9 @@ fn harness() -> Option<Harness> {
     let (engine, driver) = Engine::with_clock_and_driver(Box::new(scheduler), Arc::new(SystemClock));
     let provider = ignis_server::artifact_template::ArtifactTemplateProvider::new(frontend);
     let server =
-        Server::new(engine, Box::new(provider)).with_request_timeout(Duration::from_secs(900)).with_seedless_seed(SEED);
+        Server::new(engine, Box::new(provider)).with_request_timeout(Duration::from_secs(900)).with_seedless_seed(SEED).with_metrics();
     assert!(server.active().locate.is_some(), "the served artifact is calibrated for locate");
-    Some(Harness { app: Some(server.app()), driver: Some(driver) })
+    Some(Harness { app: Some(server.app()), server: Some(server), driver: Some(driver) })
 }
 
 async fn decide(app: &axum::Router, body: String) -> (u16, JsonValue) {
@@ -230,9 +241,13 @@ async fn ask_the_fixture(harness: &Harness, effort: Option<&str>) {
             body["reasoning_effort"] = json!(effort);
             body["include_reasoning"] = json!(true);
         }
+        let before = harness.followed();
         let started = Instant::now();
         let (status, response) = decide(harness.app(), body.to_string()).await;
         assert_eq!(status, 200, "{name}: {response}");
+        let followed = harness.followed().since(before);
+        println!("{name}: {}", followed.line());
+        assert!(followed.locates_all_claimed(), "{name}: a follower step read its whole prompt");
         println!("{name}: {:.1} s, {}", started.elapsed().as_secs_f64(), response["usage"]);
         for question in questions {
             let id = question["id"].as_str().unwrap();
@@ -246,6 +261,25 @@ async fn ask_the_fixture(harness: &Harness, effort: Option<&str>) {
         let reasoned = response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0);
         assert_eq!(response["usage"]["output_tokens"], reasoned, "{name}: nothing generated but a reasoning");
         assert_eq!(reasoned > 0, effort.is_some(), "{name}: {}", response["usage"]);
+    }
+}
+
+/// GitHub #1025: twenty questions over one array, each asking its `choice`
+/// and then its "none" variant over the records the `choice` kept: every one
+/// claims them, whatever the request's other questions keep.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "GPU profile: loads the served artifact"]
+async fn twenty_questions_over_one_array_each_name_their_record() {
+    let Some(harness) = harness() else { return };
+    let asked: serde_json::Map<String, JsonValue> = (0..20)
+        .map(|n| (format!("q{n}"), json!({"type": "locate", "instructions": format!("Which employee has the id {}?", 1000 + n * 4)})))
+        .collect();
+    let (status, response) = decide(harness.app(), json!({"state": records(80, 53), "questions": asked}).to_string()).await;
+    assert_eq!(status, 200, "{response}");
+    println!("twenty questions: {}", harness.followed().line());
+    assert!(harness.followed().locates_all_claimed(), "the request's own questions took each other's prefixes");
+    for n in 0..20 {
+        judge(&format!("q{n}"), &response["answers"][format!("q{n}")], Some(n * 4));
     }
 }
 

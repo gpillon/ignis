@@ -6974,6 +6974,14 @@ impl Scheduler for ConcreteScheduler {
         self.config.max_in_flight
     }
 
+    fn retained_prefix_slots(&self) -> u32 {
+        if self.config.prompt_reuse { self.config.retained_slots } else { 0 }
+    }
+
+    fn kv_page_tokens(&self) -> u32 {
+        self.config.kv_page_tokens
+    }
+
     fn prefill_chunk_solo(&self) -> Option<u32> {
         Some(self.config.solo_chunk_tokens.unwrap_or(self.config.serving_chunk_tokens))
     }

@@ -28,6 +28,18 @@ GitHub #1019's records sets or more:
 
     python tools/locate-sets/qwen4_fresh_set.py --kinds records --out crates/server/tests/fixtures/locate/qwen4-records-fresh.json.gz
 
+`--kinds trellis-records` makes GitHub #1028's set, the trellis file's records
+(`crates/server/tests/fixtures/locate/qwen4-trellis-records-fresh.json.gz`), at
+GitHub #1022's sizes with seeds of its own (short 20261250, arrays 20261251);
+read once, for that ticket's verdict, a miss.
+
+`--kinds logs` makes GitHub #1029's set, logs alone
+(`crates/server/tests/fixtures/locate/qwen4-logs-fresh.json.gz`): 80 short log
+states (seed 20261248) and thirteen logs of 3,000 lines, thirteen of 10,500 and
+four of 30,000, six asked events each, their removed twins and two
+written-absent questions each (seed 20261249), so that the logs read whole, to
+10,500 lines, are as many questions as GitHub #1019's long set (156 present).
+
 `--tokenizer` is the 27B's
 tokenizer file (`IGNIS_27B_TOKENIZER`), which counts a records array's
 tokens; `--locate` the 27B's study directory the makers read at import
@@ -35,6 +47,7 @@ tokens; `--locate` the 27B's study directory the makers read at import
 """
 
 import argparse
+import dataclasses
 import gzip
 import hashlib
 import json
@@ -45,14 +58,40 @@ import types
 
 import common
 
-MADE_BY = "tools/locate-sets/qwen4_fresh_set.py (GitHub #1012)"
-SEEDS = (20261243, 20261244, 20261245)
-# GitHub #1022's set: the NVFP4 file's records alone, a second arm's fresh
-# questions (short records, records arrays), seeds no study or test used.
-RECORDS_MADE_BY = "tools/locate-sets/qwen4_fresh_set.py --kinds records (GitHub #1022)"
-RECORDS_SEEDS = (20261246, 20261247)
-RECORDS_SHORT_STATES = 160
-RECORDS_TARGETS = 8
+TOOL = "tools/locate-sets/qwen4_fresh_set.py"
+
+
+@dataclasses.dataclass(frozen=True)
+class FreshSet:
+    """One `--kinds`' set: who made it, its default seeds by the part each
+    seeds, and the sizes of each part it holds."""
+    made_by: str
+    seeds: dict
+    # Short states by family, in the order they are made.
+    short: dict
+    # {lines: logs}, and the written-absent questions of each log; no long log where empty.
+    hosts: dict = dataclasses.field(default_factory=dict)
+    authored: int = 0
+    # The present targets of each records array; no array where 0.
+    targets: int = 0
+
+
+# Every seed one no study and no other set of the GPU test used.
+SETS = {
+    "all": FreshSet(f"{TOOL} (GitHub #1012)", {"short": 20261243, "logs": 20261244, "records": 20261245},
+                    {"logs": 80, "records": 80}, {3000: 2, 10500: 2, 30000: 1}, 3, 4),
+    # The NVFP4 file's records, a second arm's.
+    "records": FreshSet(f"{TOOL} --kinds records (GitHub #1022)", {"short": 20261246, "records": 20261247},
+                        {"records": 160}, targets=8),
+    # The trellis file's records, `found` read apart, at #1022's sizes.
+    "trellis-records": FreshSet(f"{TOOL} --kinds trellis-records (GitHub #1028)", {"short": 20261250, "records": 20261251},
+                                {"records": 160}, targets=8),
+    # Logs, at GitHub #1019's long-set size or more.
+    "logs": FreshSet(f"{TOOL} --kinds logs (GitHub #1029)", {"short": 20261248, "logs": 20261249},
+                     {"logs": 80}, {3000: 13, 10500: 13, 30000: 4}, 2),
+}
+# The seeds of GitHub #1012's first run, read once and not kept.
+FIRST_RUN_SEEDS = (20261240, 20261241, 20261242)
 
 
 class Fixture:
@@ -85,59 +124,54 @@ class Fixture:
                                "instruction": q["instruction"], "targets": q["targets"]})
 
 
-def build(short, long_logs, record_seed, tokenizer, kinds="all"):
-    """GitHub #1012's set (`kinds="all"`: short logs and records, long logs,
-    records arrays), or GitHub #1022's (`"records"`: short records and records
-    arrays alone, at its sizes; `long_logs` unread)."""
+def build(fresh, seeds, tokenizer):
+    """The questions of `fresh` (a `FreshSet`) made with `seeds`, by part:
+    its short states, its long logs, its records arrays (`tokenizer` counts
+    their tokens, unread where the set holds none)."""
     # The makers read the 27B's study files at import, from `common.LOC`.
     import locate_found
     import logs
     import records
     import zd_records
 
+    makers = {"logs": logs, "records": records}
     fixture = Fixture()
-    if kinds == "records":
-        shorts = records.generate(random.Random(f"{short}/records"), RECORDS_SHORT_STATES)
-        targets = RECORDS_TARGETS
-    else:
-        shorts = logs.generate(random.Random(f"{short}/logs"), 80) + records.generate(random.Random(f"{short}/records"), 80)
-        targets = 4
-    for q in shorts:
-        fixture.add(q, "short", "absent" if q["absent"] else "present")
-    if kinds != "records":
-        for q in locate_found.log_hosts(long_logs, [3000, 10500, 30000], {3000: 2, 10500: 2, 30000: 1}, 6, 3):
+    for family, states in fresh.short.items():
+        for q in makers[family].generate(random.Random(f"{seeds['short']}/{family}"), states):
+            fixture.add(q, "short", "absent" if q["absent"] else "present")
+    if fresh.hosts:
+        for q in locate_found.log_hosts(seeds["logs"], sorted(fresh.hosts), fresh.hosts, 6, fresh.authored):
             fixture.add(q, "logs", q["variant"])
-    with tempfile.TemporaryDirectory() as work:
-        zd_records.build(types.SimpleNamespace(out=work, seed=record_seed, lengths=[1000, 3300], targets=targets,
-                                               absent=2, tokenizer=tokenizer))
-        with open(os.path.join(work, "manifest.json"), encoding="utf-8") as f:
-            for q in json.load(f)["questions"]:
-                fixture.add(q, "records", "absent" if q["absent"] else "present")
+    if fresh.targets:
+        with tempfile.TemporaryDirectory() as work:
+            zd_records.build(types.SimpleNamespace(out=work, seed=seeds["records"], lengths=[1000, 3300],
+                                                   targets=fresh.targets, absent=2, tokenizer=tokenizer))
+            with open(os.path.join(work, "manifest.json"), encoding="utf-8") as f:
+                for q in json.load(f)["questions"]:
+                    fixture.add(q, "records", "absent" if q["absent"] else "present")
     return fixture
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
-    ap.add_argument("--kinds", choices=("all", "records"), default="all",
-                    help="GitHub #1012's set, or GitHub #1022's records alone")
+    ap.add_argument("--kinds", choices=tuple(SETS), default="all",
+                    help="GitHub #1012's set; records alone, GitHub #1022's or #1028's; logs alone, GitHub #1029's")
     ap.add_argument("--seeds", type=int, nargs="+", metavar="SEED",
-                    help="all: SHORT LOGS RECORDS (default %s); records: SHORT RECORDS (default %s)"
-                    % (" ".join(map(str, SEEDS)), " ".join(map(str, RECORDS_SEEDS))))
-    ap.add_argument("--tokenizer", **common.from_env("IGNIS_27B_TOKENIZER"))
+                    help="; ".join(f"{kinds}: {' '.join(fresh.seeds).upper()} (default {' '.join(map(str, fresh.seeds.values()))})"
+                                   for kinds, fresh in SETS.items()))
+    ap.add_argument("--tokenizer", default=os.environ.get("IGNIS_27B_TOKENIZER"), help="required where the set holds records")
     ap.add_argument("--locate", default=common.LOC, help="the 27B's study directory (read only)")
     args = ap.parse_args()
     common.LOC = args.locate
-    if args.kinds == "records":
-        short, record_seed = args.seeds or RECORDS_SEEDS
-        fixture = build(short, None, record_seed, args.tokenizer, "records")
-        doc = {"made_by": RECORDS_MADE_BY, "seeds": {"short": short, "records": record_seed},
-               "states": fixture.states, "questions": fixture.questions}
-    else:
-        short, long_logs, record_seed = args.seeds or SEEDS
-        fixture = build(short, long_logs, record_seed, args.tokenizer)
-        doc = {"made_by": MADE_BY, "seeds": {"short": short, "logs": long_logs, "records": record_seed},
-               "states": fixture.states, "questions": fixture.questions}
+    fresh = SETS[args.kinds]
+    if fresh.targets and not args.tokenizer:
+        ap.error("--tokenizer (or IGNIS_27B_TOKENIZER) is required where the set holds records")
+    if args.seeds and len(args.seeds) != len(fresh.seeds):
+        ap.error(f"--kinds {args.kinds} takes {len(fresh.seeds)} seeds")
+    seeds = dict(zip(fresh.seeds, args.seeds or fresh.seeds.values()))
+    fixture = build(fresh, seeds, args.tokenizer)
+    doc = {"made_by": fresh.made_by, "seeds": seeds, "states": fixture.states, "questions": fixture.questions}
     raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     with gzip.GzipFile(args.out, "wb", compresslevel=9, mtime=0) as f:
         f.write(raw)
