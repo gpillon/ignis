@@ -87,7 +87,10 @@ each answer in `.scratch/1029/leg1-answers-trellis.jsonl`):
 170 s for 253 questions; all 253 heads readings and all 253 second requests
 claimed their kept prompt.
 
-**The same answers read otherwise**, after the verdict and no part of it:
+**The same answers read otherwise**, after the verdict and no part of it
+(`python tools/locate-sets/answers_at_cuts.py
+.scratch/1029/leg1-answers-trellis.jsonl --kind records 0 0.003027506314926154
+0.02 0.05 0.5`; a cut of 0 is none):
 
 | Cut | Right | Short states right | `found` kept | Absent flagged |
 |---|---|---|---|---|
@@ -106,7 +109,8 @@ Observed:
   alone hold by none (128 of 133): any right pick `found` rejects is a miss
   there, and it rejects four, at 0.00002 to 0.0010.
 - **No cut holds both floors on these answers**: the short arrays' floor
-  allows no right pick rejected, so a cut under 0.00003, and flagging 22
+  allows no right pick rejected, so a cut no higher than the lowest one's
+  `found`, 0.0000222 (at 0.00003 they are 127 of 133), and flagging 22
   absent questions takes one above 0.029, which rejects eight (120 of 133).
 - **The picks, as served today, hold their floors on this set**: 91 of 96, and
   128 of 133 by none.
