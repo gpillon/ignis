@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's NVFP4 records picked by the plain `choice`, `found` read apart: a second arm holds every floor on fresh questions and is served
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-23
 - Last verified: 2026-12-24
 - Scope: `/v1/decide` `locate` over records on Qwen4-35B-A3B's served NVFP4 file and its uncensored file, RTX
@@ -14,7 +14,8 @@
     calibration chose its cut, [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md);
     the test, `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: RTX 5090, fresh questions, default reuse: NVFP4 records picked by the plain choice, found read apart (cut 0.11007), hold every floor: 90/96 right, 129/133 short, 23/24 absent flagged; the uncensored NVFP4 file too.
+- Corrected by: [GitHub #1025's finding](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md)
+- Summary: RTX 5090, fresh questions, default reuse: NVFP4 records picked by the plain choice, found read apart (cut 0.11007), hold every floor: 92/96 right, 129/133 short, 23/24 absent flagged; the uncensored NVFP4 file too.
 
 ## Question
 
@@ -217,7 +218,10 @@ them, twice the short states, which are quick, and a card another run shared
   Counted 2026-12-24
   ([GitHub #1025's finding](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md)):
   under the same defaults, on the same set and with the same figures, 145 of
-  the 253 second requests claimed and 108 read their whole prompt.
+  the 253 second requests claimed and 108 read their whole prompt. From that
+  change every one claims, one that cannot is refused, and the served figures
+  on this set are 92/96 right, 129/133 short arrays, 92/92 kept and 23/24
+  absent flagged.
 
 ## Follow-ups
 

@@ -12,7 +12,7 @@
     [GitHub #1022's](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md); the tests,
     `crates/server/tests/qwen4_locate_gpu.rs` and `crates/server/tests/locate_shortlist_gpu.rs`
 - Superseded by: none
-- Summary: RTX 5090, server defaults, before any change: 108 of 253 NVFP4 records second requests and 12 of 142 trellis folded-log yes/nos read their whole prompt, their kept one gone; on the 27B 17 of 20 questions of one request.
+- Summary: RTX 5090, default reuse: 108 of 253 NVFP4 records second requests, 12 of 142 trellis yes/nos and 17 of 20 on the 27B read their whole prompt; asked before the next questions' choices, all claim and every floor holds.
 
 ## Question
 
@@ -62,6 +62,25 @@ flagged; trellis folded logs 30/30 right, 67/67 short, 30/30 kept, 22/30
 removed and 14/15 authored flagged. The 27B named all twenty records. The logs
 are the worktree's `.scratch/1025/before-*.log`.
 
+**After the change** (commit a3b84e794: a few questions' `choice`s, then the
+requests their `found` is read from, then the next questions'; a step that
+still finds its prompt gone refused), the same tests once each, asserting
+every reading and `found` step claimed:
+
+| File | Route | `found` steps, claimed / lost / unkept | Floors, before | after |
+|---|---|---|---|---|
+| Qwen4-35B-A3B NVFP4 | records | 253 / 0 / 0 | 90/96, 129/133, 90/92, 23/24 | **92/96**, 129/133, **92/92**, 23/24 |
+| | folded log | none asked | 29/30, 66/67, 29/30, 24/30, 13/15 | 29/30, 66/67, 29/30, **23/30, 12/15** |
+| | log read whole | none asked | 24/24, 66/67, 24/24, 16/24, 10/12 | the same |
+| Qwen4-35B-A3B trellis | folded log | 142 / 0 / 0 | 30/30, 67/67, 30/30, 22/30, 14/15 | the same |
+| | log read whole; records | none asked | 24/24, 66/67, 24/24, 17/24, 10/12; 45/48, 66/67 | the same |
+| 27B | the fixture, plain and reasoned | 16 / 0 / 0 | every target named, every absent question flagged | the same |
+| | twenty questions over one array | 20 / 0 / 0 | 20/20 | the same |
+
+The floors are in the test's order: right, short states right, `found` kept,
+then absent flagged (records) or removed and written absent flagged (logs).
+Every heads reading claimed again. The logs are `.scratch/1025/after-*.log`.
+
 ## Finding
 
 Observed:
@@ -72,6 +91,13 @@ Observed:
   questions. No heads reading did, on any route, nor any reasoned read of the
   fourteen asked.
 - **With two questions a request none was lost.**
+- **After the change none was, on any route, and every floor holds.** The
+  NVFP4 file's records gain two right questions, both picks whose `found` had
+  been under the cut; the trellis file's figures do not move.
+- **The NVFP4 file's folded logs flag one absent question fewer in each
+  class**, and read 170 texts against 171, on a route that asks no later
+  request. Its four earlier runs on this set had agreed. Why it moved is not
+  established.
 
 Inferred, from the code and a CPU test over the mock:
 
@@ -87,19 +113,25 @@ Inferred, from the code and a CPU test over the mock:
 
 ## Implications
 
-- GitHub #1022's figures, served as measured, were read with this mix of
-  claimed and whole prompts; they do not show what the route gives when every
-  second request claims.
+- A `found` read by a request of its own is read, from GitHub #1025, over the
+  prompt its `choice` kept, however many questions a request asks. Where other
+  traffic takes that prompt the question answers `locate_prefix_lost`.
+- GitHub #1022's records figures were read with 108 whole prompts among them;
+  the served figures are now the ones above.
+- A reasoned question's read that finds its reasoning's prompt gone is counted
+  and still answered: Qwen4-35B-A3B's was measured reading whole prompts (the
+  reasoned entailment test keeps no slot).
 
 ## Limits and unknowns
 
 - One request at a time: what other traffic takes is not measured.
 - How often a lost prompt moves `found` is not measured alone: only whole
-  routes were held to their floors, before and after.
+  routes were held to their floors, once before and once after.
 - A vote's count has its baseline alone, not the votes that follow the first.
 
 ## Follow-ups
 
-- GitHub #1025: ask each question's later requests before the next questions'
-  take the slots, refuse a step that still finds its prompt gone, and read the
-  served figures again once.
+- Whether a reasoned read whose prompt is gone should be refused too.
+- A records array whose evidence is under one 64-token page has nothing a
+  slot can keep, so by the code its reading answers `locate_prefix_lost` on
+  every retry (inferred, not run on the card).

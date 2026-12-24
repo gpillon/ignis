@@ -724,8 +724,8 @@ two by one question each (43 of 48 right, 64 of 67 short arrays)
 ([the check](../../findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md)),
 every wrong pick made by the `choice` that read `found` too. Picked by the
 plain `choice` instead, `found` read apart from it, and asked on fresh
-questions of their own, they held every floor: 90 of 96 right, 129 of 133
-short arrays, 90 of 92 right picks kept and 23 of 24 absent ones flagged
+questions of their own, they held every floor: 92 of 96 right, 129 of 133
+short arrays, 92 of 92 right picks kept and 23 of 24 absent ones flagged
 ([their second check](../../findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)).
 
 **How `found` is read.** The 27B's "none" option rejected right picks on
