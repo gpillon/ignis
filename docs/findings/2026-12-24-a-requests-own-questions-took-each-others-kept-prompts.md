@@ -129,7 +129,9 @@ Inferred, from the code and a CPU test over the mock:
   `choice`s' are gone when their second requests come, and each of those keeps
   its own prompt in turn, taking the next one's. On the mock, twenty
   questions over eight slots claimed none of the twenty.
-- **The fix holds at any lanes and slots**, on the mock: as many questions are
+- **The fix holds at any lanes and slots**, on the mock (its widths are the
+  runs' above at the defaults; the 27B's tests ran again on it, every step
+  claimed, `.scratch/1025/fix-27b.log`): as many questions are
   asked together as the slots hold what each keeps (its candidates and, where
   it reasons, each step's reasoning prompt) beside what the running requests
   take, one at a time at the least
@@ -157,11 +159,21 @@ Inferred, from the code and a CPU test over the mock:
   was refused `locate_prefix_lost` on every retry, before this change too; it
   is now answered and counted `unkept`. Its reading reads its whole prompt
   every time, as its baseline does, and with sixteen records or fewer all of
-  them go to the labelled `choice`, so the reading decides nothing.
+  them go to the labelled `choice`, so the reading decides nothing. On the
+  NVFP4 file three such records were answered twice over, both present
+  questions named right and the absent one flagged, six readings `unkept` and
+  six `found` steps claimed (`.scratch/1025/fix-nvfp4-small.log`).
 
 ## Limits and unknowns
 
 - One request at a time: what other traffic takes is not measured.
+- **The first `choice` of a question is no follower step and is not counted,
+  yet it too reads its candidates whole or over a kept prompt**, by whether an
+  earlier request over the same text left one. On the NVFP4 file, three small
+  records asked twice, one plain `choice` gave its pick 0.99997 and then
+  0.9796 (the same pick), while every `found`, claimed both times, was the
+  same to the last digit (`.scratch/1025/fix-nvfp4-small.log`). That the kept
+  prompt is why is inferred. Whether it moves a pick is not measured.
 - **Slots filled by earlier interactive requests still make a request's own
   questions take each other's prompts.** A decision is of the `agent` class,
   whose retained prompts are given up before any interactive one's however

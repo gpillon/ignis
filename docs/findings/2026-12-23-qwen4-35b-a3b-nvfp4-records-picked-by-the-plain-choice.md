@@ -172,7 +172,8 @@ the figures above and in this section were read with 108 of the NVFP4 file's
 253 second requests reading their whole prompt instead of the records the
 first had kept: counted on a later run with the same figures, not on these.
 A `found` here, and so "90 of them" kept and the segments named, comes from
-both kinds of read; the picks are the first request's and do not. Read again
+both kinds of read; the picks are the first request's, which follows none.
+Read again
 with all 253 on their kept prompt: 92/96 right, 129/133 short arrays, 92/92
 kept, 23/24 absent flagged, on a load of another context, a difference no
 larger than one run against another can give. The uncensored file was neither

@@ -796,7 +796,7 @@ rather than from that reading, as a yes/no on the pick or an undetermined
 option asked apart does that finds the `choice`'s candidates gone: retry it
 ([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
 An array of two or three small records, its evidence under 64 tokens, is too
-short for a slot to keep: it is read whole each time, the same way, and
+short for a slot to keep: the heads read it whole each time, and it is
 answered. Every one of its records goes to the labelled `choice`, so what the
 heads read cannot leave one out.
 
