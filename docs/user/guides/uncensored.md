@@ -274,7 +274,9 @@ NVFP4 file, each file read at that size on fresh scenes of its own (236 and
 A `box` is the digit chain's. A `locate` reads, on its standard file's heads,
 `found` rule and cut, what the same check passed on each file, on the fresh
 sets its standard files were judged on: on the trellis file records alone, to
-3,300 and with no `found` (94 of 96 right), on the NVFP4 file folded logs,
+3,300, picked by the plain `choice` with `found` read apart, at its standard
+file's cut 0.003028 (185 of 192 right, 497 of 500 short arrays, 77 of 96
+absent ones flagged), on the NVFP4 file folded logs,
 to 30,000 lines (176 of 180 right, 158 of 180 removed lines and 50 of 60
 written-absent questions flagged, at its standard file's cut 0.1966), and records to 3,300, picked by the plain
 `choice` with `found` read apart, at its standard file's cut 0.1101, on the

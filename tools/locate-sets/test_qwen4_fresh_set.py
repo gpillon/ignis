@@ -13,7 +13,9 @@ FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", 
                         "locate")
 # Each `--kinds`' committed fixture.
 COMMITTED = {"all": "qwen4-fresh.json.gz", "records": "qwen4-records-fresh.json.gz",
-             "trellis-records": "qwen4-trellis-records-fresh.json.gz", "logs": "qwen4-logs-fresh.json.gz"}
+             "trellis-records": "qwen4-trellis-records-fresh.json.gz", "logs": "qwen4-logs-fresh.json.gz",
+             "trellis-records-found": "qwen4-trellis-records-found.json.gz",
+             "nvfp4-records-margin": "qwen4-nvfp4-records-margin.json.gz"}
 
 
 def committed(kinds):
@@ -56,6 +58,28 @@ class Qwen4FreshSetTest(unittest.TestCase):
                                                      ("records", "present"): 96, ("records", "absent"): 24})
         read = {json.dumps(state) for state in committed("records")["states"]}
         self.assertTrue(read.isdisjoint(json.dumps(state) for state in doc["states"]), "no state another set holds")
+
+    def test_the_sets_of_rounds_hold_96_absent_questions_a_quarter_a_round_and_no_state_of_another(self):
+        """GitHub #1028's second set and GitHub #1033's."""
+        read = {json.dumps(state) for kinds in ("all", "records", "trellis-records") for state in committed(kinds)["states"]}
+        for kinds in ("trellis-records-found", "nvfp4-records-margin"):
+            with self.subTest(kinds):
+                doc = committed(kinds)
+                self.assertEqual(counted(doc["questions"]), {("short", "present"): 500, ("short", "absent"): 100,
+                                                             ("records", "present"): 192, ("records", "absent"): 96})
+                self.assertEqual(len({q["id"] for q in doc["questions"]}), len(doc["questions"]), "no id twice")
+                rounds = collections.Counter((q["id"].split("-")[0], q["variant"]) for q in doc["questions"] if q["set"] == "records")
+                self.assertEqual(rounds, {(f"r{n:02d}", variant): size for n in range(4)
+                                          for variant, size in (("present", 48), ("absent", 24))})
+                states = {json.dumps(state) for state in doc["states"]}
+                self.assertTrue(read.isdisjoint(states), "no state another set holds")
+                read |= states
+
+    def test_a_set_with_no_rounds_keeps_its_one_seed_and_its_ids(self):
+        sets = qwen4_fresh_set.SETS
+        self.assertEqual(qwen4_fresh_set.array_rounds(sets["records"], {"records": 7}), [("", 7)])
+        self.assertEqual(qwen4_fresh_set.array_rounds(sets["logs"], {}), [])
+        self.assertEqual(qwen4_fresh_set.array_rounds(sets["nvfp4-records-margin"], {"records": 7})[:2], [("r00-", "7/0"), ("r01-", "7/1")])
 
     def test_the_logs_fixture_holds_its_studys_size(self):
         """GitHub #1029's fresh questions: as many as GitHub #1019's long set over the logs read whole."""

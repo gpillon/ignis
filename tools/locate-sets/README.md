@@ -38,6 +38,8 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `records_apart.py` | GitHub #1022: the cut of a second arm for the NVFP4 file's records (the plain `choice` picks, `found` read apart by the `choice` under `hidden`, `found_rules.apart_cut`), read from #1019's calibration results with no request asked. Its fresh questions: `qwen4_fresh_set.py --kinds records` (`fixtures/locate/qwen4-records-fresh.json.gz`). |
 | `log_cuts.py` | GitHub #1029: the logs' `found` cuts, each the largest that keeps every right calibration pick (`found_rules.keep_all_cut`), read from #1019's calibration results with no request asked. Its fresh questions: `qwen4_fresh_set.py --kinds logs` (`fixtures/locate/qwen4-logs-fresh.json.gz`). |
 | `answers_at_cuts.py` | GitHub #1028, #1029: what the served `locate` GPU test's kept answers (`IGNIS_QWEN4_LOCATE_ANSWERS`) give at any cut on `found`, over all of them or its regression logs (`--first-logs 20`), with no request asked. |
+| `records_prefix.py` | GitHub #1033: the fewest rounds of arrays and short states of a records set at which every floor of a file's records holds by 3 answers, read on the same kept answers. |
+| `test_records_prefix.py` | Its counts and its choice on hand-made answers, and its rates held to `found_rules.py`'s and the GPU test's (`python tools/locate-sets/test_records_prefix.py`). |
 | `test_answers_at_cuts.py` | Its counts on hand-made answers (`python tools/locate-sets/test_answers_at_cuts.py`). |
 | `acceptance_set.py` | GitHub #1021: the `locate` questions of `ignis-bench decisions`, `crates/server/tests/fixtures/locate/acceptance.json`. |
 | `test_acceptance_set.py` | Its promises, and the committed file is its output (`python tools/locate-sets/test_acceptance_set.py`). |
@@ -415,4 +417,6 @@ are `found_rules.py`'s and the finding registers them before the first run.
 | qwen4-fresh | `qwen4_fresh_set.py` (seeds 20261243-45; 20261240-42 run 1's) | #1012: the served route's GPU test |
 | qwen4-records-fresh | `qwen4_fresh_set.py --kinds records` (seeds 20261246, 20261247) | #1022: the NVFP4 file's records by a second arm |
 | qwen4-trellis-records-fresh | `qwen4_fresh_set.py --kinds trellis-records` (seeds 20261250, 20261251) | #1028: the trellis file's records, `found` read apart; read once, a miss |
+| qwen4-trellis-records-found | `qwen4_fresh_set.py --kinds trellis-records-found` (seeds 20261252, 20261253) | #1028: the same again, under bars written for that file |
+| qwen4-nvfp4-records-margin | `qwen4_fresh_set.py --kinds nvfp4-records-margin` (seeds 20261254, 20261255) | #1033: the NVFP4 file's records, large enough to hold their floors by a margin |
 | qwen4-logs-fresh | `qwen4_fresh_set.py --kinds logs` (seeds 20261248, 20261249) | #1029: logs read whole and folded, at #1019's long-set size |

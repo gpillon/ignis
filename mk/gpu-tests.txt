@@ -300,10 +300,9 @@ measured crates/server/tests/qwen4_decide_heads_gpu.rs           2011s
 measured crates/server/tests/qwen4_decide_enlarged_gpu.rs        2446s
 measured crates/server/tests/qwen4_held_tools_gpu.rs             93s
 measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
-# qwen4_locate_gpu's is estimated, not one run: the parts of 2026-12-24's runs,
-# its logs scaled to the first 20 it asks (the whole set, asked under
-# IGNIS_QWEN4_LOCATE_ALL_LOGS=1, summed to about 1760s)
-measured crates/server/tests/qwen4_locate_gpu.rs                 1150s
+# qwen4_locate_gpu's is estimated, not one run: 2026-12-24's of 1584s, and the
+# 124s that 197 short states it asks since took in their whole set's (GitHub #1033)
+measured crates/server/tests/qwen4_locate_gpu.rs                 1710s
 measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
 measured crates/server/tests/qwen4_solo_loan_gpu.rs              131s
 measured crates/server/tests/qwen4_structured_output_gpu.rs      98s

@@ -161,7 +161,8 @@ pub fn picked_question(label: &str, instruction: &str) -> String {
 pub enum FoundRule {
     /// No `found`: the answer always names a segment — the 27B's log read
     /// whole and folded records, and a route served by its picks alone
-    /// where every measured rule missed (the **fallback**).
+    /// where every measured rule missed (the **fallback**, which no
+    /// calibrated file takes).
     Unmeasured,
     /// Spec 22's: the last `choice` asked again with a "none" option
     /// ([`found_by_none`]), and over a folded log averaged with the yes/no
@@ -654,15 +655,17 @@ const QWEN4_NVFP4_END_HEADS: &[PointingHead] = &[
     layer_head(23, 8),
 ];
 
-/// The trellis file's records (GitHub #1019): by the shortlist to 3,300,
-/// narrowed by the end and sum readings, with no `found` — the fallback,
-/// its undetermined share having flagged 19 of 24 absent questions where 90%
-/// was the floor; read apart from the pick as the NVFP4 file's it missed too
-/// (GitHub #1028: 20 of 24, and 124 of 133 short arrays right against 128).
+/// The trellis file's records (GitHub #1019, #1028): by the shortlist to
+/// 3,300, narrowed by the end and sum readings, the plain `choice` picking
+/// and `found` read apart from it as the NVFP4 file's, cut 0.003028 (chosen
+/// on GitHub #1019's calibration, `.scratch/1028/chosen-trellis.json`). It
+/// missed the NVFP4 file's floors once, two of them, and then held the bars
+/// written for this file on fresh questions
+/// (`docs/findings/2026-12-24-qwen4-35b-a3b-trellis-records-found-under-its-own-bars.md`).
 /// Not where each question reads its whole prompt: there its
 /// short arrays missed (GitHub #1012's first run).
 const QWEN4_TRELLIS_RECORDS: Option<Route> =
-    qwen4_route(FoundRule::Unmeasured, FOUND_THRESHOLD, QWEN4_RECORDS, Narrowing::EndPlusSum, None);
+    qwen4_route(FoundRule::UndeterminedApart, 0.003027506314926154, QWEN4_RECORDS, Narrowing::EndPlusSum, None);
 /// The NVFP4 file's folded logs: `found` by the undetermined option, cut
 /// 0.196566 (GitHub #1029, as the logs' other cuts).
 const QWEN4_NVFP4_FOLDED_LOG: Option<Route> = qwen4_route(
@@ -688,7 +691,8 @@ const QWEN4_NVFP4_RECORDS: Option<Route> =
 /// GitHub #1029,
 /// `docs/findings/2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md`): logs read whole to
 /// 10,500 lines, `found` by the undetermined option; folded logs to 30,000,
-/// `found` by the yes/no on the pick; records to 3,300 with no `found`;
+/// `found` by the yes/no on the pick; records to 3,300, `found` by the
+/// undetermined option read apart from the pick (GitHub #1028);
 /// prose refused (its pointers missed).
 const QWEN4_TRELLIS_LOCATE: LocateCalibration = qwen4(
     QWEN4_TRELLIS_SUM_HEADS,
@@ -741,7 +745,7 @@ const QWEN4_NVFP4_LOCATE: LocateCalibration = qwen4(
 
 /// The uncensored trellis file, on its standard file's calibration where
 /// the check on the same fresh sets passed (GitHub #1019): records alone,
-/// by the fallback.
+/// with `found` at its standard file's cut (GitHub #1028).
 const QWEN4_UNCENSORED_TRELLIS_LOCATE: LocateCalibration = qwen4(
     QWEN4_TRELLIS_SUM_HEADS,
     QWEN4_TRELLIS_END_HEADS,
@@ -1034,10 +1038,11 @@ mod tests {
             [
                 ("log", "none", "undetermined", 0.9929252313509408, Some(10_500)),
                 ("log", "template_fold", "picked", 0.3924370344220374, Some(30_000)),
-                ("records", "none", "none", FOUND_THRESHOLD, Some(3_300)),
+                ("records", "none", "undetermined_apart", 0.003027506314926154, Some(3_300)),
             ]
         );
         assert_eq!(trellis.routes.records.unwrap().narrowing, Narrowing::EndPlusSum);
+        assert_eq!(trellis.routes.records.unwrap().whole_prompt, None, "measured over its baseline's prefix alone");
         let nvfp4 = qwen4(NVFP4);
         assert_eq!(names(nvfp4.heads), ["L23.h15", "L35.h3", "L27.h3", "L23.h4", "L35.h11"]);
         assert_eq!(names(nvfp4.end_heads), ["L23.h2", "L23.h15", "L31.h10", "L23.h4", "L23.h5", "L23.h7", "L23.h0", "L23.h8"]);
@@ -1062,14 +1067,15 @@ mod tests {
 
     /// GitHub #1012: each uncensored file serves, on its standard file's
     /// heads, rule and cut, only what its check passed: the trellis one
-    /// records by the fallback, the NVFP4 one folded logs and, from GitHub
-    /// #1022, records read apart.
+    /// records, their `found` read apart from GitHub #1028, the NVFP4 one
+    /// folded logs and, from GitHub #1022, records read apart.
     #[test]
     fn qwen4s_uncensored_files_serve_what_their_check_passed_on_their_standard_files_rules() {
         let (trellis, nvfp4) = (qwen4(TRELLIS), qwen4(NVFP4));
         let uncensored = qwen4(UNCENSORED_TRELLIS);
         assert_eq!((uncensored.heads, uncensored.end_heads), (trellis.heads, trellis.end_heads));
-        assert_eq!(routes_of(&uncensored), [("records", "none", "none", FOUND_THRESHOLD, Some(3_300))]);
+        assert_eq!(routes_of(&uncensored), [("records", "none", "undetermined_apart", 0.003027506314926154, Some(3_300))]);
+        assert_eq!(uncensored.routes.records, trellis.routes.records, "its standard file's arm and cut");
         let uncensored = qwen4(UNCENSORED_NVFP4);
         assert_eq!((uncensored.heads, uncensored.end_heads), (nvfp4.heads, nvfp4.end_heads));
         assert_eq!(
@@ -1113,7 +1119,7 @@ mod tests {
             [
                 ("log", "none", "undetermined", 0.5, Some(100)),
                 ("log", "template_fold", "picked", 0.25, Some(200)),
-                ("records", "none", "none", FOUND_THRESHOLD, Some(300)),
+                ("records", "none", "undetermined_apart", 0.75, Some(300)),
             ]
         );
         let nvfp4 = qwen4(NVFP4).with_settings(settings);

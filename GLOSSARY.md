@@ -2163,7 +2163,7 @@ Qwen4-35B-A3B reads its own, against its own cut.
 **Found rule**:
 How a **locate** reads **found** on a file, for each kind of evidence read
 each way, chosen by a measurement on that file and keyed to its content hash
-as its heads are (GitHub #1019, #1012, #1022): the 27B's "none" option; the
+as its heads are (GitHub #1019, #1012, #1022, #1028): the 27B's "none" option; the
 **undetermined option**'s share in the last `choice`, asked once under
 `hidden`, `found` being one minus it; that share read apart, the plain
 `choice` picking and the same `choice` asked again under `hidden` for
@@ -2186,8 +2186,8 @@ _Avoid_: threshold, confidence cut
 A kind of evidence a **locate** serves by its picks alone, with no **found**,
 where every found rule missed its floor and the picks held theirs (GitHub
 #1019, an arm registered before the study's runs): its answer always names a
-segment, as the 27B's head vote does. Qwen4-35B-A3B's trellis file serves
-its records so.
+segment, as the 27B's head vote does. No served file takes it since
+Qwen4-35B-A3B's trellis records read a **found** apart (GitHub #1028).
 _Avoid_: unmeasured route
 
 **Segment**:

@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's trellis records with `found` read apart from the pick miss two floors and stay without one
 
 - Kind: experiment
-- Status: current
+- Status: superseded
 - Observed: 2026-12-24
 - Last verified: 2026-12-24
 - Scope: `/v1/decide` `locate` over records on Qwen4-35B-A3B's served trellis file, RTX 5090: the pick by the plain
@@ -11,8 +11,9 @@
 - Related: [GitHub #1028](https://github.com/gpillon/ignis/issues/1028); the arm on the NVFP4 file,
     [GitHub #1022's finding](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md); the study whose
     calibration chose its cut, [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md);
-    the test, `crates/server/tests/qwen4_locate_gpu.rs`
-- Superseded by: none
+    the test, `crates/server/tests/qwen4_locate_gpu.rs`; asked again under other bars, and served,
+    [GitHub #1028's second finding](2026-12-24-qwen4-35b-a3b-trellis-records-found-under-its-own-bars.md)
+- Superseded by: [the same arm and cut under bars written for the trellis file](2026-12-24-qwen4-35b-a3b-trellis-records-found-under-its-own-bars.md)
 - Summary: RTX 5090, fresh questions, default reuse: trellis records with found read apart (cut 0.003028) flag 20/24 absent (22 needed) and get 124/133 short arrays right (128): a miss, no found served; no cut held both floors.
 
 ## Question

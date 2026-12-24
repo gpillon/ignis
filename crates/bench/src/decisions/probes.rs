@@ -390,7 +390,7 @@ pub enum LocateOutcome {
         kind: String,
         method: String,
         compression: String,
-        /// `None` where the route carries none (the fallback's records).
+        /// `None` where the route carries none (the 27B's log read whole).
         found: Option<f64>,
         /// `None`: nothing named (below the `found` cut).
         segment: Option<usize>,

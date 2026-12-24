@@ -36,7 +36,7 @@ struct Fake {
     /// A `locate` of this kind (`logs`, `records`, `prose`), asked with this
     /// compression (`None`: any), refused by this code.
     refuse_locate: Vec<(&'static str, Option<&'static str>, &'static str)>,
-    /// A `records` locate answers with no `found`, as the trellis file's fallback does.
+    /// A `records` locate answers with no `found`, as a route that carries none does.
     records_no_found: bool,
     /// A log asked with no `kind` resolves to prose, as `auto` reads a short log.
     auto_reads_logs_as_prose: bool,

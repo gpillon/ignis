@@ -528,8 +528,9 @@ make stop
     and ask: the `kind/method/compression` the answers named (the kind `auto`
     resolved, where none was asked), **present** (named the target segment),
     **found present**, **absent** (named nothing), **found absent** (the
-    `found` of each absent question), `no found` (answers with no `found`, the
-    records' fallback on the trellis file), each refusal's code, and the
+    `found` of each absent question), `no found` (answers with no `found`: on
+    the 27B, a log read whole and folded records; none on Qwen4-35B-A3B),
+    each refusal's code, and the
     median time. A kind or compression a file does not serve reads
     `refused <code>`, whatever the code is: the scenario never lists them.
   - *Reading it against the GPU tests.* On the files served at the spec's end:
@@ -546,18 +547,19 @@ make stop
     also low; fewer is worth the GPU test's own run. `locate` on a Qwen4 file
     reads by the shortlist at these lengths: logs on both standard files
     (and folded logs alone on the uncensored NVFP4 file), records on all
-    four files (on the NVFP4 files `found` read apart from the plain
-    `choice`'s pick, cut 0.11, GitHub #1022), prose refused
+    four files (`found` read apart from the plain `choice`'s pick, cut 0.11 on
+    the NVFP4 files and 0.003028 on the trellis files, GitHub #1022,
+    #1028), prose refused
     `locate_kind_unserved` everywhere. Read `found`
     against the file's own cut, not 0.5: on Qwen4 a log's is 0.9929
     (trellis) or 0.9991 (NVFP4) read whole and 0.3924 or 0.1966 folded, and
-    the NVFP4 files' records' 0.11, so a present question's `found` sits over
+    records' are 0.11 (the NVFP4 files) and 0.003028 (the trellis files),
+    so a present question's `found` sits over
     it and an absent one's under it: a present log row near 0.01 is a miss,
     and an absent one read whole can sit at 0.99 and be right (GitHub #1029).
     On a load with no retained slot a log's cuts are 0.003 to 0.03 instead
     (the guide's table gives each cut,
-    `docs/user/api/decide.md`, "A `locate` on Qwen4-35B-A3B"); the trellis
-    records carry none and always name a record. On the 27B every kind is
+    `docs/user/api/decide.md`, "A `locate` on Qwen4-35B-A3B"). On the 27B every kind is
     served and the cut is 0.5. An `auto` row that resolves a short log to
     prose, and so reads `refused locate_kind_unserved` on Qwen4, is `auto`'s
     known reading of a log of a few dozen lines, not an error: the row asked
