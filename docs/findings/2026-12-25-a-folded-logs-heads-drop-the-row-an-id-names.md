@@ -43,6 +43,14 @@ the shortlist was accepted at?
   of ten points between `cut` and `full` puts the prefix cut among the causes;
   between `full` and `last`, the id's place in the row.
 
+- **Added before any question of the set was asked**, after eleven questions
+  of the state that raised the ticket were asked again: the 27B's rotary
+  table follows its context, and what the heads keep moved with it. The server
+  that raised the ticket ran at `yarn:4`; set R3 was asked at a context of
+  262,144, with no scaling. So the rule is judged at `yarn:4`, and the same
+  questions are asked at 262,144 beside it: a difference of ten points puts
+  the scaling among the causes.
+
 ## Finding
 
 Not run yet.
