@@ -41,6 +41,8 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `records_prefix.py` | GitHub #1033: the fewest rounds of arrays and short states of a records set at which every floor of a file's records holds by 3 answers, read on the same kept answers. |
 | `test_records_prefix.py` | Its counts and its choice on hand-made answers, and its rates held to `found_rules.py`'s and the GPU test's (`python tools/locate-sets/test_records_prefix.py`). |
 | `test_answers_at_cuts.py` | Its counts on hand-made answers (`python tools/locate-sets/test_answers_at_cuts.py`). |
+| `id_lookups.py` | GitHub #1031: logs whose lines of one template differ in an id, asked for one by that id, through a running server; its registered reading and four renders of the fold's level-2 rows (`docs/findings/2026-12-25-a-folded-logs-heads-drop-the-row-an-id-names.md`). |
+| `test_id_lookups.py` | The set's promises: an id names one line, a seed writes the same set (`python tools/locate-sets/test_id_lookups.py`). |
 | `acceptance_set.py` | GitHub #1021: the `locate` questions of `ignis-bench decisions`, `crates/server/tests/fixtures/locate/acceptance.json`. |
 | `test_acceptance_set.py` | Its promises, and the committed file is its output (`python tools/locate-sets/test_acceptance_set.py`). |
 
