@@ -428,6 +428,7 @@ quick crates/core/tests/prompt_checkpoint_gpu.rs reuse seq
 quick crates/core/tests/prompt_checkpoint_one_cut_gpu.rs reuse seq
 exempt crates/core/tests/qwen4_attention_tap_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 exempt crates/core/tests/qwen4_dflash2_gpu.rs: built under the residual-tap feature, which the profile does not turn on
+exempt crates/core/tests/qwen4_resumed_prompt_gpu.rs: built under the residual-tap feature, which the profile does not turn on
 quick crates/core/tests/qwen4_dflash2_drafts_gpu.rs fn qwen4 dflash2
 quick crates/core/tests/qwen4_int8_prompt_gpu.rs fn qwen4 prefill
 quick crates/core/tests/qwen4_fixed_slots_gpu.rs fn qwen4 residency

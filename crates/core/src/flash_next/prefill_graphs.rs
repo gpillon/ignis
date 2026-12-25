@@ -16,6 +16,14 @@ impl FlashNextEngine {
         Ok((self.pool.alloc(self.options.max_context_tokens)?, self.table.new_context()))
     }
 
+    /// GitHub #1032: a sequence standing at the end of `prefix`, as a request
+    /// that claims it does. Test-only: `tests/qwen4_resumed_prompt_gpu.rs`. No
+    /// serving path calls it.
+    #[doc(hidden)]
+    pub fn claimant<'a>(&'a self, prefix: &crate::seq::SeqPrefix<'a>) -> Result<crate::seq::Seq<'a>, String> {
+        self.pool.alloc_shared(self.options.max_context_tokens, prefix)
+    }
+
     /// GitHub #878: `tokens` prefilled as one span at `seq`'s frontier on the
     /// leaf's route (`step::prefill_flash_next_deferred`, its n-gram rows
     /// gathered on `context` when its first chunk asks for them, the fill

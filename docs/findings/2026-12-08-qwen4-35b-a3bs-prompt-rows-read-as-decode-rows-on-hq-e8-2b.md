@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's prompt rows on hq-e8-2b read each key as the decode row at their position does: a prompt's bits no longer depend on where its chunks are cut, and the prompt route's KLD rises 1.092x, to the writing route's
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-08
 - Last verified: 2026-12-08
 - Scope: kernel / Qwen4-35B-A3B's QSA attention in a prompt chunk on hq-e8-2b (`kernel/src/flash_next/qsa_sparse.cu`,
@@ -13,7 +13,8 @@
   [the quality baseline of the 0.11.3 beta](2026-12-07-qwen4-35b-a3bs-quality-baseline-of-the-writing-route-on-the-0-11-3-beta.md),
   [ADR 0056](../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B, hq-e8-2b: prompt rows read keys as decode rows do, cuts move no bit; prompt KLD 0.058110 -> 0.063446 (1.092x, accepted as the baseline); attention layer +9.5% at 2,048 tokens, +0.7% at 65K
+- Corrected by: [a last chunk under 64 rows reads otherwise](2026-12-25-a-qwen4-35b-a3b-prompt-cut-under-64-rows-from-its-end-reads-otherwise.md)
+- Summary: RTX 5090, Qwen4-35B-A3B, hq-e8-2b: prompt rows read keys as decode rows do; cuts to chunks of 64+ rows move no bit; prompt KLD 0.058110 -> 0.063446 (1.092x, accepted as the baseline); attention layer +9.5% at 2,048 tokens, +0.7% at 65K
 
 ## Question
 
@@ -130,6 +131,8 @@ code highest, 1.094x; prose 1.007x). Against the old rule it read 1.046x, -0.28 
 
 1. **A prompt's bits no longer depend on its cuts on hq-e8-2b**, for cuts of chunks wider than 8 rows on the GDN's
    64-token grid (observed: the real-artifact test and the kernel test, bit for bit).
+   *2026-12-25: the last chunk must hold 64 rows or more. One of 9 to 63, on the grid, runs the GDN's recurrent
+   kernel and moves the bits ([#1032](2026-12-25-a-qwen4-35b-a3b-prompt-cut-under-64-rows-from-its-end-reads-otherwise.md)).*
 2. **The prompt route now reads what the writing route reads.** Observed: its KLD over all positions, 0.063446,
    is within 0.4% of the writing route's 0.063671 on the same baseline (test2048 0.066838 against 0.067326, long8192
    0.056618 against 0.056312). Inferred: the old figure, 0.058110, was lower because a 2,048-token window was one
@@ -148,7 +151,8 @@ code highest, 1.094x; prose 1.007x). Against the old rule it read 1.046x, -0.28 
 ## Implications
 
 A prompt's bits, and so its answer, no longer depend on how the server cut it (a prefix reused from the cache, a
-chunk narrowed while a lane decodes). The price is the prompt route's quality on hq-e8-2b, now the writing route's;
+chunk narrowed while a lane decodes). *2026-12-25: it still does where the
+last chunk is under 64 rows, as a decision's prefix leaves it ([#1032](2026-12-25-a-qwen4-35b-a3b-prompt-cut-under-64-rows-from-its-end-reads-otherwise.md)).* The price is the prompt route's quality on hq-e8-2b, now the writing route's;
 the quality rule's limit is passed, and the owner accepted it. Every later prompt-route ratio on hq-e8-2b, #880's
 FP8 activations among them, is measured against the new figure.
 
