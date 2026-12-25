@@ -10,9 +10,11 @@ request r4024?". Every target is in the log; no answer is "absent".
 
 `ask`'s arms: `fold` (the default), `none` (the log read whole), and the
 fold's level-2 text sent as a log of its own and read whole, which is the
-reading the fold's second level does, over four renders of a row: `cut` (the
+reading the fold's second level does, over five renders of a row: `cut` (the
 fold's), `full` (the slots' values with no shared prefix cut), `last` (those,
-the id at the row's end) and `lines` (the template's lines as sent).
+the id at the row's end), `lines` (the template's lines as sent) and `whole`
+(the shared prefix cut at `=`, never inside a value; added after the first
+four were read).
 """
 import json
 import math
@@ -29,7 +31,7 @@ QUESTIONS = 8
 # What the shortlist's acceptance (set R3) kept of the targets whose template
 # level 1 had right and whose template has more than sixteen rows.
 RECORDED = (34, 37)
-RENDERS = ("cut", "full", "last", "lines")
+RENDERS = ("cut", "full", "last", "lines", "whole")
 
 
 def ids_of(kind, n, rng):
@@ -91,6 +93,10 @@ def rendered(one, render):
     for line in lines:
         time, _, _, request, user, amount, _ = line.split(" ")
         values = [request, user, amount]
+        if render == "whole":
+            values = [v.split("=")[1] for v in values]
+            out.append(" | ".join(values) + f" @ {time}")
+            continue
         out.append(" | ".join(values) + f" @ {time}" if render == "full" else " | ".join([user, amount]) + f" @ {time} | {request}")
     return out
 

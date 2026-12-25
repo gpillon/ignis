@@ -70,3 +70,22 @@ fn every_line_is_in_exactly_one_template_and_one_row() {
     assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
     assert!(folded.templated_share() >= 0.5);
 }
+
+/// GitHub #1031, the limit as it is served: a slot's shared prefix is cut
+/// wherever the values stop agreeing, inside an id too, so ids in sequence
+/// keep only their last digits and no row holds the id a question names. The
+/// heads then keep the asked row among their sixteen about three times in
+/// ten, against 97 in a hundred over rows that keep the id whole
+/// (`docs/findings/2026-12-25-a-folded-logs-heads-drop-the-row-an-id-names.md`).
+/// A fold that keeps ids whole changes this test with the finding's measure.
+#[test]
+fn ids_in_sequence_lose_the_digits_a_question_names_them_by() {
+    let lines: Vec<String> = (0..60)
+        .map(|i| format!("2026-09-28T09:00:{i:02}Z INFO payments request=r{} user=u{} amount={i}.50 status=200", 4000 + i, 7 + i % 5))
+        .collect();
+    let folded = fold(&lines);
+    assert_eq!(folded.clusters.len(), 1);
+    let rows = folded.level2(&lines, 0);
+    assert_eq!(rows.texts[24], "24 | 11 | 24 @ 2026-09-28T09:00:24Z", "r4024 is shown as 24");
+    assert!(rows.texts.iter().all(|row| !row.contains("r4024")), "no row holds the id");
+}
