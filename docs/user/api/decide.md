@@ -628,12 +628,12 @@ curl http://127.0.0.1:8000/v1/decide \
 ```
 
 ```json
-{"type": "locate", "kind": "log", "method": "shortlist", "compression": "template_fold",
- "found": 0.97,
- "segment": 1, "value": "09:21 ERROR billing: provider returned 503", "confidence": 0.91,
- "ranking": [{"segment": 1, "share": 0.91}, {"segment": 0, "share": 0.05}],
- "pointers": [{"segment": 1, "value": "09:21 ERROR billing: provider returned 503", "share": 0.91},
-              {"segment": 0, "value": "09:21 INFO gateway: GET /v1/orders 200", "share": 0.05}]}
+{"type": "locate", "kind": "prose", "method": "shortlist", "compression": "none",
+ "found": 0.98,
+ "segment": 1, "value": "09:21 ERROR billing: provider returned 503", "confidence": 0.999,
+ "ranking": [{"segment": 1, "share": 0.999}, {"segment": 0, "share": 0.0004}, {"segment": 2, "share": 0.0001}],
+ "pointers": [{"segment": 1, "value": "09:21 ERROR billing: provider returned 503", "share": 0.999}],
+ "shortlist": {"candidates": 3, "rows": 3, "segments": 3}}
 ```
 
 - **The target** is the `state`, or the part `within` names (a JSON Pointer): a
@@ -651,7 +651,8 @@ curl http://127.0.0.1:8000/v1/decide \
   default). `auto` says `records` for an array of two or more JSON objects;
   otherwise it folds the target's first 2,000 non-blank segments into
   templates and says `log` when at least half of them fall in templates of
-  two or more, `prose` otherwise. The answer names what it resolved.
+  two or more, `prose` otherwise, as over the three unlike lines above. The
+  answer names what it resolved.
 - **`compression`**: `template_fold` (the default for a log) folds the log
   into templates and their values first, so nothing near its length is ever
   prefilled; `none` (the default for prose and records) reads the text as it
@@ -692,16 +693,36 @@ lines too long for the context) is that question's `error` answer with its
 code, beside its siblings' answers, not a 422.
 
 **`found`** — on `log` + `template_fold`, `prose` + `none` and `records` +
-`none` — says whether the text answers at all. The last `choice` is asked
-again, in the same request, with one more option "no line (sentence) of the
-evidence answers the criterion", and for a folded log with a yes/no "Is there
-a line in the evidence that answers this question: …". `found` is `1 -
+`none` — says whether any of the lines, sentences or records the last `choice`
+was given answers, not whether the text does (`shortlist`, below). The last
+`choice` is asked again, in the same request, with one more option "no line
+(sentence) of the evidence answers the criterion", and for a folded log with a
+yes/no "Is there a line in the evidence that answers this question: …". `found` is `1 -
 p(none)` (averaged with the yes/no's `p(yes)` for a log): the 27B's rule;
 Qwen4-35B-A3B reads its own ([below](#a-locate-on-qwen4-35b-a3b)). **Below 0.5** the
 answer names nothing: `segment`, `value` and `confidence` are `null` and
 `pointers` is empty, but `ranking` still lists the candidates — apply your own
 threshold, or take the best guess knowingly. The other routes always name a
 segment and carry no `found`.
+
+**`shortlist`**, from 0.12.2 and on every answer of this method, says how much
+of the text the last `choice` was given:
+
+| Field | What it counts |
+|---|---|
+| `candidates` | the rows the last `choice` was given, at most 16 |
+| `rows` | the rows they were kept from. With `compression: none`, every segment that can answer: a line or record with content, a sentence that is not a `# ` title. Folded, the rows of the one template the first `choice` picked, lines identical but for their time being one row |
+| `segments` | the target's segments with content. The lines of the templates a fold did not pick are counted here and not in `rows`: their template was set aside, and the last `choice` read none of them |
+
+**An answer that names nothing says that none of its `candidates` answers**, not
+that the text lacks the line. Only where `rows` equals `segments` and
+`candidates` equals `rows` was the whole text given. Where `candidates` is less
+than `rows`, some rows were left out. Where `rows` is less than `segments`, a
+fold may have set whole templates aside, whose lines were not read either: that
+or lines repeated but for their time, and the answer does not tell which.
+Before you take it for an absence, ask again with `compression: "none"` (it
+always names a line on the 27B: check it), with a question that quotes more of
+the line, or over less text (`within`, or a shorter `state`).
 
 **`confidence`, `ranking` and `pointers`** are the last `choice`'s
 probabilities — under a fold, times the probability of the template the first
@@ -712,6 +733,16 @@ several sentences a two-part answer needs.
 
 - **Several lines identical but for their time** are one row of the fold; the
   answer is the first of them.
+- **A fold's rows keep ids.** A row leaves out what its template's values
+  share at their ends (`request=`, a closing quote), and from 0.12.2 only back
+  to one of `" , ; ( ) [ ] { } = |`. An id, an address or a number written
+  without them stays whole, so a question can name a line by it: `r4024`,
+  `10.0.0.11:7001`, and also `1,234` and the `==` that ends an encoded value.
+  One written with them is cut there: of `a[1]` and `a[2]` the rows keep `1`
+  and `2`. Through 0.12.1 the cut fell anywhere, `r4024` among `r4023` and
+  `r4025` was read as `24`, and a line asked for by such an id was often
+  answered absent
+  ([what it lost](../../findings/2026-12-25-a-folded-logs-heads-drop-the-row-an-id-names.md)).
 - **Folding removes order and neighbours.** Level 1 drops every time, a
   line's neighbours are not read, and a bracket-opened line (`[svc-a] …`) is
   read as a source label — unless the bracket holds a time

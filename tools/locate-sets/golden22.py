@@ -6,7 +6,8 @@ Every case is synthetic — never a cluster line. Each family calls the
 reference function itself rather than a re-statement of it:
 
 - `fold`: `compress.fold(values=True)`, `summarize`, `level2`,
-  `_common_affixes` at the settings R2 was judged with;
+  `_shared_affixes` at the settings R2 was judged with, the affixes cut at a
+  separator since GitHub #1031;
 - `readings`: `zd_cache.key_features` (in f64, as `zd_logpipe.head_rank`
   reads it — not the f32 the npz files rounded to) and `zd_offline.zsum`,
   summed over heads, for the end reading (last + separator + next first key)
@@ -132,6 +133,19 @@ FOLD_INPUTS = {
         "[10.30 16:49:07] chrome.exe - proxy.cse.cuhk.edu.hk:5070 open through proxy proxy.cse.cuhk.edu.hk:5070 HTTPS",
         "[svc-a] a real label keeps its line 12",
         "[svc-a] a real label keeps its line 13",
+    ],
+    "affixes cut at a separator, never inside a value": [
+        *(f"2026-09-28T09:00:{i:02d}Z INFO payments request=r{4020 + i} user=u{7 + i % 2} amount={1230 + i:,}.50" for i in range(4)),
+        "node K07-M2-PX-D:S14-T03 wrote dump.207 to /10.0.0.11:7001 as seg_9000000000000000417",
+        "node K07-M2-PX-D:S15-T03 wrote dump.2071 to /10.0.0.12:7001 as seg_9000000000000000422",
+        "pump :961|Main_Valve|700|onTurn opened by courier[301]: in 12ms at type=17,old=5 and x,234",
+        "pump :360|Main_Valve|700|onTurn opened by courier[322]: in 17ms at type=18,old=5 and 1,234",
+        "steps span=[12,x] read \"é-1\", with mode=1;depth=low of (5%) in {k7}",
+        "steps span=[12,15] read \"é-2\", with mode=2;depth=low of (6%) in {k8}",
+        "login token=\"dGVzdA==\", kept as key=Zm9vYg== by pod=\"a[1]\"",
+        "login token=\"YWJjZA==\", kept as key=YmFyZg== by pod=\"a[2]\"",
+        "same values 12, same 13",
+        "same values 12, same 14",
     ],
     "one line": ["just one line with 12 values"],
     "one template": ["tick 1", "tick 2", "tick 3", "tick 3"],

@@ -29,6 +29,11 @@ decides, with a reading per kind of text, and the vote stays as the other method
 - **`found`**: the same request asks the last `choice` again with a "none" option, and for logs a yes/no; a `found`
   under its threshold names no segment and keeps the ranking. Only the measured routes carry it: over a fold's
   values-only rows the "none" option fails.
+- **"Not found" is about the candidates**, so the answer says how much of the text they were (GitHub #1031;
+  [`shortlist`](../user/api/decide.md#finding-a-line-or-an-item)).
+- **A fold's row keeps an id whole**: what a slot's values share is cut only back to a quote, a bracket, `,`, `;`,
+  `=` or `|`. Cut inside an id, a row no longer holds what a question names, and the heads drop it
+  ([finding](../findings/2026-12-25-a-folded-logs-heads-drop-the-row-an-id-names.md)).
 - **A long text is read in windows**, cut at segment boundaries (paragraph breaks when there are any), each with its
   twin, the scores standardized per window and merged. The context stops being the limit of a `locate`.
 - **`auto`**: a JSON array of objects is `records`; otherwise the fold's own statistic tells a log, a target whose

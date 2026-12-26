@@ -97,7 +97,8 @@ the stronger evidence.
   `choice`, `score`, `number`, `point`, `box` and `locate`, with `within` as a
   JSON Pointer for `locate`.
 - **In the response**: `confidence` and `ranking`; for `locate` also `found`,
-  `segment`, `value` and `pointers`. `usage.output_tokens` is 0 for the three
+  `segment`, `value`, `pointers` and, from 0.12.2, `shortlist` (how much of the
+  text the answer was chosen from). `usage.output_tokens` is 0 for the three
   logit readouts unless they reason first (`reasoning_effort`).
 - **Metrics**: `ignis_decisions_total` (by primitive),
   `ignis_decision_answer_mass` and `ignis_locates_total`, in the

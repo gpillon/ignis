@@ -2106,7 +2106,14 @@ narrow the text to a few candidates — 5 templates at a fold's **level 1**, 16
 rows at its **level 2**, 16 lines, sentences or records otherwise — and a
 labelled `choice` over them decides, with no token generated. The heads narrow
 a very long text; the `choice` resolves near-duplicates, which it does well
-among a handful and badly among hundreds.
+among a handful and badly among hundreds. The answer's `shortlist` says what
+that last `choice` was given (GitHub #1031): its `candidates`, the `rows` they
+were kept from, and the target's `segments` with content. A row is what the
+heads rank: of a fold, of a log or of records, one **level-2** row of the
+picked template; of a log read as it is, a line with content; of prose, a
+sentence that is not a title; of a **records array**, a record. Only where the
+three are equal was the whole text given, and "none of these" is "not in the
+text".
 
 **End reading**:
 A **shortlist**'s reading of logs and records: a segment scored by where it
@@ -2143,9 +2150,12 @@ showing their distinct values while they fit 600 characters, and `(xN)`.
 
 **Level 2**:
 One template's lines as their values only, values first and the line's time
-last, exact repeats one row with `(xN)`. The **shortlist** ranks rows by their
-values and shows the last `choice` each row's first original line, because
-whether a line answers cannot be read from its values alone.
+last, exact repeats one row with `(xN)`. What a slot's values share at their
+ends is cut back to a quote, a bracket, `,`, `;`, `=` or `|`, so an id, an
+address or a number written without them is whole (GitHub #1031). The
+**shortlist** ranks rows by their values and shows the last `choice` each
+row's first original line, because whether a line answers cannot be read from
+its values alone.
 
 **Window**:
 A stretch of at most `LOCATE_WINDOW_KEYS` (200,000 on the served 27B) keys of a
@@ -2165,7 +2175,8 @@ content-parts shape (every element with a string `type`): what `auto` reads as
 `records`, without a statistic.
 
 **Found**:
-Whether a `locate`'s text answers at all (spec 22 § Not found): the last
+Whether any candidate a `locate`'s last `choice` was given answers, which is
+not whether the text does (spec 22 § Not found; **shortlist**): that
 `choice` asked again with a "none" option, and for a folded log a yes/no; `1 -
 p(none)`, averaged with `p(yes)` for a log. Below 0.5 the answer names no
 segment and keeps its ranking. That is the 27B's **found rule**;

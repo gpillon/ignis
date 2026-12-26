@@ -985,6 +985,18 @@ as you gave it (flag, environment variable or file key). Without
 `--vision-enabled` the fields are ignored
 ([pointing from the heads](api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)).
 
+### A `locate` answers that a line of the log is absent
+
+`segment` is `null` and `found` is low, and the line is there. The last
+`choice` answers for the candidates it was given, not for the whole text: the
+answer's `shortlist`, from 0.12.2, says how many they were (`candidates`), of
+how many `rows` and `segments`. Unless the three are equal, there may be lines
+it was not given: a fold also sets whole templates aside. Ask again with
+`"compression": "none"`, with a question that quotes more of the line, or over
+less text ([`shortlist`](api/decide.md#finding-a-line-or-an-item)). Through
+0.12.1 this was the usual answer for a line asked for by an id in sequence, as
+`r4024` among `r4023` and `r4025`: a fold cut such ids short.
+
 ### A `locate` on Qwen4-35B-A3B is refused
 
 From 0.12.2. Qwen4-35B-A3B answers a `locate` only the ways its study

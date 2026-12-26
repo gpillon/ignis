@@ -27,6 +27,20 @@ class Targets(unittest.TestCase):
         self.assertEqual(next(p for p in picks if p["bin"] == 0)["line"], 0)
 
 
+class Windows(unittest.TestCase):
+    def test_a_fresh_window_shares_no_line_with_an_earlier_one(self):
+        lines, cost, taken = ["x"] * 100, [1] * 100, [(0, 30), (60, 100)]
+        drawn = {r3set.fresh_cut(lines, cost, 20, random.Random(seed), taken)[:2] for seed in range(50)}
+        self.assertGreater(len(drawn), 5)
+        self.assertTrue(all(30 <= start and end <= 60 and end - start == 20 for start, end in drawn), drawn)
+
+    def test_a_stream_the_earlier_windows_fill_gives_none(self):
+        self.assertIsNone(r3set.fresh_cut(["x"] * 100, [1] * 100, 20, random.Random(1), [(0, 100)]))
+
+    def test_a_tier_is_its_tokens_and_its_windows(self):
+        self.assertEqual(r3set.tiers("100000x2"), (100_000, 2))
+
+
 class Checks(unittest.TestCase):
     lines = ["[api] GET /v1/orders user=u42 status=200", "[api] GET /v1/orders user=u42 status=503",
              "[api] GET /v1/orders user=u7 status=503", "[db] vacuum finished on table orders"]

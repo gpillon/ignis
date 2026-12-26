@@ -63,7 +63,7 @@ use ignis_core::pointing::{AttentionScores, PointingHead};
 
 use super::{
     Answer, Collect, DEFAULT_UNDETERMINED_WORDING, Evidence, LocateCompression, LocateKind, LocateMethod, LocatePointer,
-    LocatePrompt, LocateRank, OrderedValue, PreparedOption, PreparedQuestion, QuestionKind, Reasoning, Refusal, Rendered,
+    LocatePrompt, LocateRank, LocateShortlist, OrderedValue, PreparedOption, PreparedQuestion, QuestionKind, Reasoning, Refusal, Rendered,
     Reply, Undetermined, UndeterminedOption, failed, in_waves, keep_reasoning_prompts, led, render, render_reading,
     too_few_segments, within_context,
 };
@@ -799,6 +799,8 @@ struct Last {
     labels: Vec<String>,
     /// Each label's segment of the target.
     segments: Vec<usize>,
+    /// How much of the target its candidates are (GitHub #1031).
+    shortlist: LocateShortlist,
     /// The labelled text its steps are asked over.
     evidence: Evidence,
     steps: Vec<PreparedQuestion>,
@@ -1142,11 +1144,11 @@ async fn last_request(
     members: &[Vec<usize>],
     model: Option<String>,
 ) -> Result<Last, Answer> {
-    let segments: Vec<usize> = match &question.steps {
+    let (segments, rows): (Vec<usize>, usize) = match &question.steps {
         // Each kept row's first line, as the caller sent it (the map from
         // folded lines to segments keeps their order).
         Steps::Folded(folded) => {
-            rows_first_lines(members, kept_rows).into_iter().map(|line| folded.segment[line]).collect()
+            (rows_first_lines(members, kept_rows).into_iter().map(|line| folded.segment[line]).collect(), members.len())
         }
         Steps::Read => {
             let text = question.first.expect("a read route reads its target");
@@ -1155,8 +1157,14 @@ async fn last_request(
             let prose = question.kind == Kind::Prose;
             let candidate: Vec<bool> =
                 (0..scores.len()).map(|i| owned[i] && !(prose && question.texts[i].starts_with("# "))).collect();
-            shortlist(&scores, &candidate, SHORTLIST_LEN)
+            let rows = candidate.iter().filter(|&&can_answer| can_answer).count();
+            (shortlist(&scores, &candidate, SHORTLIST_LEN), rows)
         }
+    };
+    let given = LocateShortlist {
+        candidates: segments.len(),
+        rows,
+        segments: question.texts.iter().filter(|text| !text.trim().is_empty()).count(),
     };
     question.stats.candidates.push(segments.clone());
     let labels: Vec<String> =
@@ -1203,7 +1211,7 @@ async fn last_request(
             .map_err(|refusal| failed(refusal.code, refusal.message))?;
         prompts.push(ready);
     }
-    Ok(Last { labels: labels[..segments.len()].to_vec(), segments, evidence, steps, prompts })
+    Ok(Last { labels: labels[..segments.len()].to_vec(), segments, shortlist: given, evidence, steps, prompts })
 }
 
 /// The first `k` candidates of a question's merged reading of text
@@ -1336,6 +1344,7 @@ fn assemble(
         confidence: named.then(|| share(best)),
         ranking,
         pointers,
+        shortlist: Some(last.shortlist),
     }
 }
 
@@ -1393,7 +1402,8 @@ mod tests {
     fn last(segments: &[usize]) -> Last {
         let labels: Vec<String> = ["A", "B", "C", "D"][..segments.len()].iter().map(|l| (*l).to_owned()).collect();
         let evidence = Evidence::Json(OrderedValue::String(String::new()));
-        Last { labels, segments: segments.to_vec(), evidence, steps: Vec::new(), prompts: Vec::new() }
+        let shortlist = LocateShortlist { candidates: segments.len(), rows: 40, segments: 90 };
+        Last { labels, segments: segments.to_vec(), shortlist, evidence, steps: Vec::new(), prompts: Vec::new() }
     }
 
     fn choice(pairs: &[(&str, f64)]) -> Answer {
@@ -1459,6 +1469,8 @@ mod tests {
         assert_eq!(answer["confidence"], serde_json::Value::Null);
         assert_eq!(answer["pointers"], serde_json::json!([]));
         assert_eq!(answer["ranking"][0]["segment"], 0, "the ranking is kept");
+        // GitHub #1031: nothing among two of the forty rows is what it says.
+        assert_eq!(answer["shortlist"], serde_json::json!({"candidates": 2, "rows": 40, "segments": 90}));
     }
 
     /// A route with no measured `found` names its pick always, and its answer

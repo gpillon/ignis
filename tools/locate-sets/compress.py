@@ -53,7 +53,7 @@ def tokens_of(body):
     what clustering compares (`<v>` never splits a cluster)."""
     body = TIME.sub(" ", body)
     toks = TOKEN.findall(body)
-    return [("<v>" if VARIABLE.match(t.strip('",;()[]{}=')) else t) for t in toks], TOKEN.findall(TIME.sub(" ", body))
+    return [("<v>" if VARIABLE.match(t.strip(PUNCTUATION)) else t) for t in toks], TOKEN.findall(TIME.sub(" ", body))
 
 
 @dataclass
@@ -124,31 +124,53 @@ def fold(lines, sim=SIM, values=False):
     return Folded(lines=lines, clusters=clusters, level1=level1, order=list(range(len(clusters))))
 
 
-def _common_affixes(values):
-    """The prefix and suffix every value of a slot shares (`application=`,
-    a closing quote), so a row shows only what differs."""
-    if len(values) < 2:
+PUNCTUATION = '",;()[]{}='
+
+
+def _separates(value, at):
+    """Whether the character at `at` sets two parts of `value` apart: what
+    `tokens_of` strips off a token's ends before it reads it as a value, and
+    `|`, which `level2` sets values apart by. Not a `,` between two digits,
+    which `VARIABLE` reads as one number, as it does the `.`, `:`, `/` and `-`
+    of an address, a time, a date or a UUID."""
+    if value[at] == ",":
+        return not (at > 0 and value[at - 1] in "0123456789" and value[at + 1:at + 2] in tuple("0123456789"))
+    return value[at] == "|" or value[at] in PUNCTUATION
+
+
+def _shared_affixes(values):
+    """The prefix and suffix cut off every value of a slot, so a row shows
+    what differs: what the values share (`application=`, a closing quote),
+    back to a separator in every value (`_separates`), so that an id, an
+    address or a number is not cut inside (GitHub #1031; cut wherever they
+    stopped agreeing before it). A `=` opens a value and never closes one, so
+    the `==` that ends an encoded one stays. Nothing where the values are all
+    the same."""
+    if len(set(values)) < 2:
         return 0, 0
-    pre = 0
-    while all(len(v) > pre for v in values) and len({v[pre] for v in values}) == 1:
-        pre += 1
-    suf = 0
-    while all(len(v) - pre > suf for v in values) and len({v[-1 - suf] for v in values}) == 1:
-        suf += 1
+    shortest = min(len(v) for v in values)
+    shared = 0
+    while shared < shortest and len({v[shared] for v in values}) == 1:
+        shared += 1
+    pre = next((n for n in range(shared, 0, -1) if all(_separates(v, n - 1) for v in values)), 0)
+    shared = 0
+    while shared < shortest - pre and len({v[-1 - shared] for v in values}) == 1:
+        shared += 1
+    suf = next((n for n in range(shared, 0, -1) if all(v[-n] != "=" and _separates(v, len(v) - n) for v in values)), 0)
     return pre, suf
 
 
 def level2(folded, ci, values_first=True):
     """The chosen cluster's lines as their variable values, exact repeats
     folded: (rows, the original line indices of each row). With
-    `values_first` the slots' shared affixes are cut and the time goes last,
-    so a row begins with what tells it apart."""
+    `values_first` the slots' shared affixes are cut, back to a separator, and
+    the time goes last, so a row begins with what tells it apart."""
     c = folded.clusters[ci]
     slots = [k for k, t in enumerate(c.template) if t in ("<*>", "<v>")]
     cut = {}
     if values_first:
         for k in slots:
-            cut[k] = _common_affixes([raw[k] for raw in c.raw if k < len(raw)])
+            cut[k] = _shared_affixes([raw[k] for raw in c.raw if k < len(raw)])
     rows, index = [], {}
     for member, raw in zip(c.members, c.raw):
         parts = []

@@ -166,6 +166,8 @@ fn check_shape(answer: &JsonValue, kind: &str, compression: &str, cut: Option<f6
     assert_eq!((answer["kind"].as_str(), answer["method"].as_str(), answer["compression"].as_str()),
         (Some(kind), Some("shortlist"), Some(compression)), "{answer}");
     assert!(!answer["ranking"].as_array().expect("a ranking").is_empty(), "{answer}");
+    let read = |field: &str| answer["shortlist"][field].as_u64().unwrap_or_else(|| panic!("shortlist.{field}: {answer}"));
+    assert!((1..=16).contains(&read("candidates")) && read("candidates") <= read("rows") && read("rows") <= read("segments"), "{answer}");
     let named = match cut {
         None => {
             assert!(answer.get("found").is_none(), "a kind served with no found carries none: {answer}");

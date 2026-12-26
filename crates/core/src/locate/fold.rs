@@ -3,8 +3,9 @@
 //! Drain-style, so a `locate` over a very long log reads a short text first.
 //!
 //! Ported from `tools/locate-sets/compress.py` (`fold` with `values=True`,
-//! `summarize`, `level2`, `_common_affixes`) at the settings set R2 was
-//! judged with, and held to golden cases it writes
+//! `summarize`, `level2`, `_shared_affixes`) at the settings set R2 was
+//! judged with but for the shared affixes, which no longer cut inside a value
+//! (GitHub #1031), and held to golden cases it writes
 //! (`tools/locate-sets/golden22.py` → `crates/core/tests/core_cpu/locate_fold.rs`).
 //! Python's arithmetic is kept: lengths and cuts in code points, its
 //! whitespace (which counts `\x1c`-`\x1f` as whitespace where Rust's does
@@ -19,7 +20,8 @@
 //! - **Level 1**: one line per template — its tokens, each variable slot
 //!   showing its distinct values while they fit a budget, and `(xN)`.
 //! - **Level 2**: one template's lines as their values only — values first,
-//!   the slots' shared prefixes and suffixes cut, the line's time last —
+//!   what a slot's values share at their ends cut, back to a separator, the
+//!   line's time last —
 //!   exact repeats folded into one row with `(xN)`; each row maps back to
 //!   the lines it stands for.
 //!
@@ -259,22 +261,38 @@ fn summarize(cluster: &Cluster) -> Vec<String> {
         .collect()
 }
 
-/// The prefix and suffix, in code points, every value of a slot shares
-/// (`application=`, a closing quote), so a row shows only what differs.
-fn common_affixes(values: &[Vec<char>]) -> (usize, usize) {
-    if values.len() < 2 {
+/// Whether the character at `at` of `value` sets two parts of it apart
+/// (GitHub #1031): what the fold strips off a token's ends before it reads it
+/// as a value ([`PUNCTUATION`]), and `|`, which its rows set values apart by.
+/// Not a `,` between two digits: [`VARIABLE`] reads those as one number, as it
+/// reads the `.`, `:`, `/` and `-` of an address, a time, a date or a UUID as
+/// parts of one value.
+fn separates(value: &[char], at: usize) -> bool {
+    let digit = |at: Option<usize>| at.and_then(|at| value.get(at)).is_some_and(char::is_ascii_digit);
+    match value[at] {
+        ',' => !(digit(at.checked_sub(1)) && digit(Some(at + 1))),
+        c => c == '|' || PUNCTUATION.contains(&c),
+    }
+}
+
+/// The prefix and suffix, in code points, cut off every value of a slot, so a
+/// row shows what differs: what the values share (`application=`, a closing
+/// quote), back to a character that [`separates`] in every value, so that a
+/// row holds the id, the address or the number a question names whole (GitHub
+/// #1031). A `=` opens a value and never closes one, so the `==` that ends an
+/// encoded one stays. Nothing where the values are all the same.
+fn shared_affixes(values: &[Vec<char>]) -> (usize, usize) {
+    let Some((first, rest)) = values.split_first() else {
+        return (0, 0);
+    };
+    if rest.iter().all(|value| value == first) {
         return (0, 0);
     }
-    let mut pre = 0;
-    while values.iter().all(|v| v.len() > pre) && values.iter().all(|v| v[pre] == values[0][pre]) {
-        pre += 1;
-    }
-    let mut suf = 0;
-    while values.iter().all(|v| v.len() - pre > suf)
-        && values.iter().all(|v| v[v.len() - 1 - suf] == values[0][values[0].len() - 1 - suf])
-    {
-        suf += 1;
-    }
+    let shortest = values.iter().map(Vec::len).min().unwrap_or(0);
+    let shared = (0..shortest).take_while(|&i| rest.iter().all(|v| v[i] == first[i])).count();
+    let pre = (1..=shared).rev().find(|&n| values.iter().all(|v| separates(v, n - 1))).unwrap_or(0);
+    let shared = (1..=shortest - pre).take_while(|&n| rest.iter().all(|v| v[v.len() - n] == first[first.len() - n])).count();
+    let suf = (1..=shared).rev().find(|&n| values.iter().all(|v| v[v.len() - n] != '=' && separates(v, v.len() - n))).unwrap_or(0);
     (pre, suf)
 }
 
@@ -289,7 +307,7 @@ impl Fold {
             .map(|&k| {
                 let values: Vec<Vec<char>> =
                     cluster.raw.iter().filter_map(|raw| raw.get(k)).map(|v| v.chars().collect()).collect();
-                (k, common_affixes(&values))
+                (k, shared_affixes(&values))
             })
             .collect();
         let mut rows: Vec<(String, Vec<usize>)> = Vec::new();
