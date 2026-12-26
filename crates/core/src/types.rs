@@ -291,6 +291,17 @@ impl RequestInput {
         self.decision.is_some()
     }
 
+    /// Whether this request asks the model a **question** of `/v1/decide` and
+    /// reads its answer at its prompt's end: a decision, or a constrained
+    /// decode, the two halves of ADR 0034. Its prompt is cut the same way
+    /// whatever is kept of it ([`crate::question_cuts::QuestionCuts`], GitHub
+    /// #1032). A chat's answer held to a grammar or opened by a forced
+    /// literal is none, nor is a reasoned question's reasoning, which
+    /// generates.
+    pub fn is_question(&self) -> bool {
+        self.is_decision() || self.is_constrained()
+    }
+
     /// Whether this request ends where its prefill ends: a decision, or a
     /// warm-up (GitHub #282). Either generates nothing.
     pub fn ends_at_prefill(&self) -> bool {
@@ -455,21 +466,30 @@ impl RequestInput {
         }
     }
 
+    /// The last position at or before `at` where this prompt's state may be
+    /// kept: a question's by its `cuts` (GitHub #1032), and any other's in
+    /// whole pages outside every media item, never past what the request may
+    /// publish at all (GitHub #260). A head point holds back an attention
+    /// readout's tail, and a head published inside it would both be an entry
+    /// no head point can claim and cut this request's own reading chunk below
+    /// what the leaf can read. `publish_reach` is the whole prompt for every
+    /// request that holds nothing back.
+    pub fn kept_floor(&self, at: u32, page_tokens: u32, cuts: Option<&crate::question_cuts::QuestionCuts>) -> u32 {
+        match cuts {
+            Some(cuts) => cuts.floor(self, at),
+            None => {
+                let reach = u32::try_from(self.publish_reach()).unwrap_or(u32::MAX);
+                self.prefix_floor(at.min(reach), page_tokens)
+            }
+        }
+    }
+
     /// Where this prompt's system block is kept as a retained prefix, in whole
     /// pages, or 0 where none is ([`crate::request::Request::retained_prefix_point`]
-    /// says when): what a later prompt with the same block claims of it.
-    pub fn retained_block(&self, page_tokens: u32) -> u32 {
-        if page_tokens == 0 {
-            return 0;
-        }
-        // Never past what the request may publish at all (GitHub #260): a
-        // head point holds back an attention readout's tail, and a retained
-        // head published inside it would both be an entry no head point can
-        // claim and cut this request's own reading chunk below what the leaf
-        // can read. `publish_reach` is the whole prompt for every request
-        // that holds nothing back, so for them this is the block itself.
-        let reach = u32::try_from(self.publish_reach()).unwrap_or(u32::MAX);
-        self.system_block_tokens.map_or(0, |block| self.prefix_floor(block.min(reach), page_tokens))
+    /// says when): what a later prompt with the same block claims of it. `cuts`
+    /// are a question's ([`crate::question_cuts::QuestionCuts::of`]).
+    pub fn retained_block(&self, page_tokens: u32, cuts: Option<&crate::question_cuts::QuestionCuts>) -> u32 {
+        self.system_block_tokens.map_or(0, |block| self.kept_floor(block, page_tokens, cuts))
     }
 
     /// Whether a media item spans the generation opener's page floor

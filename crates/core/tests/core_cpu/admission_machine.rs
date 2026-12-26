@@ -61,6 +61,7 @@ fn small_pool() -> SchedulerConfig {
         max_in_flight: 16,
         max_prefill_batch: 8,
         kv_page_tokens: 16,
+        prompt_route_tokens: 1,
         max_sequence_tokens: 1024,
         // ADR 0045: no default cap -- these scenarios size reservations on
         // explicit `max_tokens` or on the whole context, the core-05 rule.
@@ -454,6 +455,7 @@ fn admission_capacity_is_built_from_the_leaf_verified_kv_pool_and_never_dispatch
             max_in_flight: 16,
             max_prefill_batch: 8,
             kv_page_tokens: 64,
+            prompt_route_tokens: 1,
             max_sequence_tokens: 1024,
             default_max_tokens: 0,
             kv_capacity_pages: pool.block_count() as u32,

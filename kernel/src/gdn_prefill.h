@@ -45,7 +45,9 @@
 namespace ignis::gdn_prefill {
 
 // The narrowest prefill the layer body sends here: below it the vendored op runs its recurrent
-// kernel alone, on the CUDA cores (it runs no chunked kernel under 64 tokens either).
+// kernel alone, on the CUDA cores (it runs no chunked kernel under 64 tokens either). The scheduler
+// reads it through ignis_gdn_prompt_route_tokens (GitHub #1032): the two routes answer in other
+// bits, so where a question's prompt is cut depends on it.
 inline constexpr std::int32_t kMinTokens = 64;
 
 // The route per GPU generation, the one switch: our kernels on the two generations the build's

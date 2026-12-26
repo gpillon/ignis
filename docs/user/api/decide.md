@@ -445,15 +445,9 @@ draws, with the `uncertainty` summed from them. Above 1 the answers soften
 toward even odds; below 1 they sharpen. What is answered does not move: a
 `choice` has the same winner and a number the same digits at any
 temperature. At 1 every figure is the one the model reads, to
-the last digit. On Qwen4-35B-A3B's NVFP4 file, between a run of the twin set
-at 1 and one at 2.4 asked in the same order, 3 of its 120 questions answered
-otherwise under `answer` and none under `hidden`; the temperature did not
-do it. With the host's retained slots on, a prompt asked a second time (as
-`answer` asks the prompt `hidden` asked) is read sometimes whole and sometimes
-cut where a slot keeps a checkpoint, and the two readings differ at any
-temperature (see the retained slots below): each of the 3 was read the other
-way at 2.4, and none of the 111 read the same way changed
-([the study](../../findings/2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md)).
+the last digit. An answer that did change between two temperatures was read
+another way, which a question asked again no longer is
+([the same question asked again](#the-same-question-asked-again)).
 
 A `locate` reads its candidates at 1 whatever the setting, so its `found` and
 its `pointers` keep the thresholds they were measured at, and a `point` or
@@ -495,14 +489,15 @@ Two more things move what a decision reports:
   would be right on 132 to 138 on Qwen4-35B-A3B, against 123 to 130 in the
   declared order; ignis serves the declared order alone, and a client can ask
   twice.
-- **The host's retained slots.** With them on (the default), a decision on
-  Qwen4-35B-A3B took 106 ms through HTTP against 35 with
-  `--reuse-retained-host 0`, and read every share differently, by 2.3 in
-  log-odds on average, 12 answers of 288 turned; on the 27B 97 ms against
-  42, by 0.7. Which of the two readings is the model's own is not yet known.
-  With them on, a prompt asked again may be read the other way: on
-  Qwen4-35B-A3B's twin set, 3 of 120 questions asked under `answer`, all
-  three constrained decodes, answered otherwise from one run to the next.
+- **Where the prompt was cut, before this was held.** The table was read
+  while the host's retained slots, on by default, made a decision's last
+  tokens a short piece of their own, which the model computes otherwise: a
+  share read so was 2.3 in log-odds from the same one read with
+  `--reuse-retained-host 0` on Qwen4-35B-A3B, with 12 answers of 288 turned,
+  and 0.7 on the 27B. From 0.12.2 no question is cut so
+  ([below](#the-same-question-asked-again)), and its shares are the ones read
+  without the slots. The temperatures proposed here have not been fitted again
+  on them.
 
 ## Reasoning before the answer
 
@@ -896,7 +891,7 @@ read its whole prompt, and answers with an error, `locate_prefix_lost`,
 rather than from that reading, as a yes/no on the pick or an undetermined
 option asked apart does that finds the `choice`'s candidates gone: retry it
 ([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
-An array of two or three small records, its evidence under 64 tokens, is too
+An array of a few small records, its prompt under about 128 tokens, is too
 short for a slot to keep: the heads read it whole each time, and it is
 answered. Every one of its records goes to the labelled `choice`, so what the
 heads read cannot leave one out.
@@ -957,6 +952,46 @@ and you can still ask it yourself over a short text (Jev's "line search"):
 - At most 256 segments, the endpoint's option ceiling — past about 16 to 32
   near-duplicates it degrades, which is why the shortlist narrows first.
 
+## The same question asked again
+
+From 0.12.2 a question asked again answers the same to the last digit of its
+probabilities, from what the server has kept of its prompt or from none of it.
+Up to 0.12.1 it could differ: what the retained slots held decided where the
+prompt was cut, and a last piece under 64 tokens is computed otherwise. Now
+the last piece of a question's prompt always holds 64 tokens or more, and a
+`number` or a `scalar` no longer leaves a state right before its first digit.
+A prompt under about 128 tokens is read whole.
+
+What holds, on the same server started the same way:
+
+- **On Qwen4-35B-A3B**, a question read without a reasoning answers the same
+  whatever was asked before, with the retained slots on or off, whatever the
+  context size.
+- **On the 27B**, so does one whose prompt is at most 480 tokens. A longer
+  one repeats too as long as the server resumes it from the same place, which
+  is the rule when the same requests come again. It may move where the server
+  resumes from another request's state, or reads the prompt whole: this model
+  computes a token's attention from its exact neighbours in the piece being
+  read, and from the compressed cache beyond them. On an array of 60 records
+  a sure answer moved by 0.003, and a doubtful one from 0.52 to 0.62.
+- **On Flash-Next** a question repeats where the server resumes it from the
+  same place, at any length. This is read from the code: it has not been
+  measured.
+
+What does not repeat:
+
+- **A reasoned decision** (`reasoning_effort`): its reasoning is sampled.
+- **Two builds, two cards or two artifacts**, and a load whose settings change
+  the arithmetic (the KV format, the prompt's precision): the same answer
+  almost always, in other digits.
+- **An unreasoned question over several images, beside a reasoned one over
+  the same images**: it can resume from the state the reasoning left, cut at
+  another place.
+
+A question over an image rereads the image when it is asked again, unless 64
+tokens or more follow the picture's last whole page: the text after the image
+is usually shorter.
+
 ## Keeping a state for later requests
 
 A `state` given as content parts sits in the user turn, past the end of the
@@ -979,5 +1014,6 @@ server keeps it at points of its own:
 
 A fork or a marker changes no byte of the prompt and never what a request may
 reuse, which is matched by content: it only chooses where state is kept. Each
-point is rounded down to whole KV pages and never ends inside an image, so one
+point is rounded down to whole KV pages, leaves at least 64 tokens of every
+question it is for to read after it, and never ends inside an image, so one
 placed after a picture usually keeps the text before it.

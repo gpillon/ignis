@@ -1237,6 +1237,13 @@ pub trait Scheduler: Send {
         crate::KV_PAGE_TOKENS
     }
 
+    /// The fewest rows a prefill chunk runs on the model's prompt route
+    /// (GitHub #1032, [`crate::question_cuts::QuestionCuts`]): 1 from a
+    /// scheduler whose backend reads every width alike (the default).
+    fn prompt_route_tokens(&self) -> u32 {
+        1
+    }
+
     /// The load's **solo width** (GitHub #489), for `GET /v1/models`: the
     /// prefill chunk a prompt takes while no lane is decode-ready -- the
     /// prefill chunk itself on a load with no wider one. `None` from a

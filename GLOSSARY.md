@@ -1073,7 +1073,14 @@ ends so a later request whose prompt extends it (the next turn of a chat or of
 an agent loop) resumes there instead of re-prefilling. Matched by prompt
 content, never by a session identifier. A request whose schema is described
 for **structured output** takes it where its conversation ends, before the
-description, which the next turn does not share.
+description, which the next turn does not share. A decision's `number` or
+`scalar` step takes none.
+
+**Question cut**:
+A position where the prompt of a question (a **decision** or a step of its
+**constrained decode**) may end a prefill chunk, a kept state included: on a
+whole KV page, with 64 tokens or more of it left, so that where the cuts fall
+moves no bit of the answer (ADR 0029).
 
 **Retained prefix**:
 A **shared prefix** kept alive with no claimant, so a later, non-concurrent

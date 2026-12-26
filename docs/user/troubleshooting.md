@@ -1017,8 +1017,9 @@ prefill, each by its code
 From 0.12.2, as an answer's `error` with `200`: one of the `locate`'s
 requests came to claim a prompt an earlier one of the same question had kept
 in a retained slot, and found it gone (given up to other requests, or no slot
-was free to keep it). A whole prompt reads otherwise than a kept one, so the
-question is not answered from it. The message says which request it was:
+was free to keep it). These readings were measured over a kept prompt, so the
+question is not answered from a whole one. The message says which request it
+was:
 
 - **the heads' reading** of records on Qwen4-35B-A3B, over what its
   content-free baseline kept: records were measured only on that prefix;

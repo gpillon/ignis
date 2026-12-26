@@ -1,13 +1,16 @@
 //! GitHub #1032: how far a Qwen4-35B-A3B prompt read in one chunk is from the
-//! same prompt cut where a decision cuts it -- at the page floor of its
-//! generation opener, where it leaves or claims a kept prefix.
+//! same prompt cut where a decision cut it until then -- at the page floor of
+//! its generation opener, where it left or claimed a kept prefix. The cuts a
+//! question's prompt takes since (`ignis_core::question_cuts`) stand on what
+//! is held here.
 //!
 //! One text prompt a tail width: the prompt is a whole number of 64-token
 //! pages and `tail` tokens. It is prefilled whole, whole again (the control of
 //! nondeterminism), cut at the page floor, and from a claimed prefix published
 //! there. Held: whole twice is the same bits, a claimed prefix is the cut's
 //! bits (what is kept is the state itself), and a tail of
-//! `ignis::gdn_prefill::kMinTokens` (64) rows or more is the whole read's bits.
+//! `ignis::gdn_prefill::kMinTokens` rows (64, read from the leaf) or more is
+//! the whole read's bits.
 //! A shorter tail runs the gated delta net's recurrent kernel where the whole
 //! read runs the prompt's, and one of 1 to 8 rows the matrices' GEMV on BF16
 //! activations as well: other bits, printed with their size and never held.
@@ -35,9 +38,6 @@ use ignis_core::residual_tap::with_attention_input_tap;
 const PAGE: usize = 64;
 const CHUNK: usize = 2048;
 const HIDDEN: usize = 2048;
-/// The fewest rows the gated delta net's prompt route takes
-/// (`ignis::gdn_prefill::kMinTokens`).
-const GDN_PROMPT_ROWS: usize = 64;
 
 struct Read {
     logits: Vec<f32>,
@@ -171,7 +171,7 @@ fn a_prompt_cut_at_a_page_reads_as_the_whole_when_its_tail_is_a_page_or_more() {
             if !same(&cut, &claimed) {
                 failures.push(format!("{what}: a claimed prefix reads otherwise than the cut that made it"));
             }
-            if tail >= GDN_PROMPT_ROWS && !same(&whole, &cut) {
+            if tail >= ignis_core::gdn_layer::prompt_route_tokens() as usize && !same(&whole, &cut) {
                 failures.push(format!("{what}: a tail on the prompt's routes moves the bits"));
             }
         }

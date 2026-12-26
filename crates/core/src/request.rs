@@ -271,6 +271,10 @@ pub struct Request {
     /// [`Request::publish_point`], which also answers whether this request
     /// publishes at all.
     pub publish_tokens: u32,
+    /// Where a question's prompt may be cut (GitHub #1032), set at submit:
+    /// `None` for any other request, and on a load whose backend reads every
+    /// chunk width alike.
+    pub cuts: Option<crate::question_cuts::QuestionCuts>,
     /// Whether, and why, this request's capture hands the whole pages below
     /// its generation opener over as a **pages-only link** (ADR 0029,
     /// GitHub #306) instead of a chained prefix published
@@ -388,6 +392,7 @@ impl Request {
             moving: false,
             standalone_tokens: 0,
             publish_tokens: 0,
+            cuts: None,
             link_at_capture: CaptureLink::None,
             lender: false,
             prefill_progress: 0,
@@ -577,15 +582,16 @@ impl Request {
 
     /// The boundaries the server predicted, where they are actually cut: each
     /// capped at the publish reach (GitHub #238), floored to whole KV pages and
-    /// walked back out of any media item it lands inside (GitHub #193) — the
-    /// system block's own treatment. One that lands on 0 is none.
+    /// walked back out of any media item it lands inside (GitHub #193), and a
+    /// question's to where a cut moves none of its bits (GitHub #1032) — the
+    /// system block's own treatment ([`RequestInput::kept_floor`]). One that
+    /// lands on 0 is none.
     fn predicted_boundaries(&self, page_tokens: u32) -> impl Iterator<Item = ReuseBoundary> + '_ {
-        let reach = u32::try_from(self.input.publish_reach()).unwrap_or(u32::MAX);
         self.input
             .reuse_boundaries
             .iter()
             .map(move |b| ReuseBoundary {
-                tokens: self.input.prefix_floor(b.tokens.min(reach), page_tokens),
+                tokens: self.input.kept_floor(b.tokens, page_tokens, self.cuts.as_ref()),
                 ..*b
             })
             .filter(|boundary| boundary.tokens > 0)
@@ -627,7 +633,7 @@ impl Request {
     /// I just published the retained one?" instead of re-deriving a condition
     /// that could disagree with the one the chunk was cut at.
     pub fn retained_prefix_point(&self, page_tokens: u32) -> u32 {
-        self.input.retained_block(page_tokens)
+        self.input.retained_block(page_tokens, self.cuts.as_ref())
     }
 
     /// The **capture point** (GitHub #186, ADR 0029): the prefill position at

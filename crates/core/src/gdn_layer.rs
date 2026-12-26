@@ -38,8 +38,17 @@ mod gdn_ffi {
             num_tokens: u64,
         ) -> i32;
 
+        pub fn ignis_gdn_prompt_route_tokens() -> u32;
+
         pub fn ignis_gdn_layer_last_error() -> *const c_char;
     }
+}
+
+/// The fewest rows a prefill chunk runs on the GDN's prompt kernels
+/// (`ignis::gdn_prefill::kMinTokens`): what a load's
+/// [`crate::SchedulerConfig::prompt_route_tokens`] is.
+pub fn prompt_route_tokens() -> u32 {
+    unsafe { gdn_ffi::ignis_gdn_prompt_route_tokens() }
 }
 
 fn last_error() -> String {

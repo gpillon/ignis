@@ -191,6 +191,7 @@ use crate::host::{
 };
 use crate::identity::{MatchKey, MediaKey, PromptContent, PromptKeys};
 use crate::prefix::{PrefixCache, PrefixId, Retention, SpilledPrefixId};
+use crate::question_cuts::QuestionCuts;
 use crate::request::{CaptureLink, Request};
 use crate::kept::{Keepers, KeptFor};
 use crate::retained_slot::{RetainedHolder, RetainedSkip, RetainedSlotLedger};
@@ -241,6 +242,14 @@ pub struct SchedulerConfig {
     /// `Default` is 0, so a CPU test sees the old rule unless it asks; the
     /// server's default is 38,912 (`config::DEFAULT_MAX_TOKENS`).
     pub default_max_tokens: u32,
+    /// The fewest rows a prefill chunk runs on the model's prompt route
+    /// (GitHub #1032): the leaf's own number
+    /// (`ignis_core::gdn_layer::prompt_route_tokens`, one switch the kernel and
+    /// the scheduler read). A narrower chunk runs other kernels, in other bits,
+    /// so a question's prompt is cut under it nowhere what is kept decides
+    /// ([`crate::question_cuts::QuestionCuts`]). 1, this `Default`, for a
+    /// backend that reads every width alike: no cut of a question moves.
+    pub prompt_route_tokens: u32,
     /// The KV pool capacity in pages (core-05: the admission machine's
     /// resource dimension; production auto-sizes this from the pool,
     /// tests pass small values to drive contention).
@@ -440,6 +449,9 @@ fn media_keys(input: &RequestInput) -> Vec<MediaKey> {
 /// takes a route that materializes none. A tail that cannot be kept — a
 /// remainder already narrower than it — is left as it is, and the leaf fails
 /// that question loudly.
+///
+/// A question's chunk ends where its [`QuestionCuts`] say (GitHub #1032),
+/// which hold a media item to a chunk and more of a tail than that one.
 fn chunk_take(r: &Request, serving_chunk: u32) -> u32 {
     chunk_take_from(r, r.prefill_progress, serving_chunk)
 }
@@ -448,6 +460,9 @@ fn chunk_take(r: &Request, serving_chunk: u32) -> u32 {
 /// progress: what a claim not yet taken would leave it (GitHub #769).
 fn chunk_take_from(r: &Request, start: u32, serving_chunk: u32) -> u32 {
     let remaining = r.input.tokens.len() as u32 - start;
+    if let Some(cuts) = &r.cuts {
+        return cuts.chunk_end(start, serving_chunk) - start;
+    }
     let take = remaining.min(serving_chunk);
     let take = match &r.input.multimodal {
         Some(multimodal) => multimodal.cap_chunk(start, take),
@@ -600,6 +615,7 @@ impl Default for SchedulerConfig {
             max_in_flight: N_DECODE_LANES,
             max_prefill_batch: N_DECODE_LANES,
             kv_page_tokens: 16,
+            prompt_route_tokens: 1,
             max_sequence_tokens: 8192,
             default_max_tokens: 0,
             // Eight full sequences fit by default: the resource dimension
@@ -1292,7 +1308,7 @@ impl ConcreteScheduler {
         }
         let page = self.config.kv_page_tokens;
         let take = cut_at(next, take, r.publish_point_past(page, next));
-        let opener = if self.config.prompt_reuse && !r.input.is_decision() { r.checkpoint_point(page) } else { 0 };
+        let opener = if self.config.prompt_reuse && !r.input.is_question() { r.checkpoint_point(page) } else { 0 };
         cut_at(next, take, opener)
     }
 
@@ -2288,9 +2304,14 @@ impl ConcreteScheduler {
     /// checkpoint is held to it too: its own capture leaves a tail, but a
     /// *claimant's* prompt can end exactly at another request's opener.
     fn reuse_keys(&mut self, i: usize) -> PromptKeys {
-        let lengths: Vec<u32> = self.checkpoints.match_lengths().chain(self.prefix.match_lengths()).collect();
+        let mut lengths: Vec<u32> = self.checkpoints.match_lengths().chain(self.prefix.match_lengths()).collect();
         let request = &mut self.requests[i];
         let input = &request.input;
+        // GitHub #1032: nor does a question match state kept where resuming
+        // would move its bits, whoever kept it.
+        if let Some(cuts) = &request.cuts {
+            lengths.retain(|&at| cuts.resumes_at(input, at));
+        }
         let media = media_keys(input);
         let prompt = PromptContent::new(&input.tokens, &media);
         // GitHub #238: trimming the *walk* rather than the claim is what
@@ -5759,8 +5780,14 @@ impl Scheduler for ConcreteScheduler {
         // opener's, its whole pages are no longer the prefix
         // (`Request::checkpoint_point`), and the capture lends them instead
         // (below).
-        let publish_tokens = input.prefix_floor(publish_tokens, self.config.kv_page_tokens);
+        //
+        // GitHub #1032: and a question's, where that moves none of its bits:
+        // the prompt route's width before its end, so its last chunk is read
+        // as the whole prompt is.
+        let cuts = QuestionCuts::of(&input, self.config.kv_page_tokens, self.config.prompt_route_tokens);
+        let publish_tokens = input.kept_floor(publish_tokens, self.config.kv_page_tokens, cuts.as_ref());
         let mut request = Request::new(id, class, input, resources, effective_max as u64);
+        request.cuts = cuts;
         // GitHub #187 × #188: the two boundaries **compose** rather than
         // exclude each other. #188 floored this to the system block, because
         // the leaf allowed one prefix per sequence and the block is the only
@@ -5777,7 +5804,7 @@ impl Scheduler for ConcreteScheduler {
         // at its floor -- that prefix's image would serve only a prompt parting
         // from this one in the last page before its opener, and the cut it
         // needs costs Flash-Next a whole expert stream. Its capture hands the
-        // pages over instead (`Request::checkpoint_point`). A decision captures
+        // pages over instead (`Request::checkpoint_point`). A question captures
         // nothing (below), so it keeps the floor as its siblings' head.
         //
         // GitHub #249 (ADR 0029, coordinator decision 2026-10-31): on any
@@ -5790,7 +5817,7 @@ impl Scheduler for ConcreteScheduler {
         // whose floor lies outside every image publishes its imaged prefix
         // there as before, so the 27B's other cuts do not move.
         let can_capture = self.config.prompt_reuse
-            && !request.input.is_decision()
+            && !request.input.is_question()
             && request
                 .input
                 .opener_tokens
@@ -5991,7 +6018,9 @@ impl Scheduler for ConcreteScheduler {
                         return 0;
                     }
                     let r = &self.requests[i];
-                    // GitHub #238: a decision captures no prompt checkpoint.
+                    // GitHub #238: a decision captures no prompt checkpoint,
+                    // nor does a constrained decode (GitHub #1032): a question
+                    // of either kind is cut nowhere its answer would change.
                     //
                     // A checkpoint is retained *after* the capturing request
                     // is gone, so it is a bet on a later request that
@@ -6014,8 +6043,11 @@ impl Scheduler for ConcreteScheduler {
                     // `reuse_reach`, so an exact repeat *could* claim it and
                     // prefill only the tail. GitHub #240 owns measuring
                     // whether that is worth a retained slot; until it does,
-                    // this refuses rather than guesses.
-                    if r.input.is_decision() {
+                    // this refuses rather than guesses. GitHub #1032 is a
+                    // second reason: that tail, a chunk under the prompt
+                    // route's width, is read in other bits than the prompt
+                    // whole.
+                    if r.input.is_question() {
                         return 0;
                     }
                     let at = match r.checkpoint_point(self.config.kv_page_tokens) {
@@ -6264,7 +6296,7 @@ impl Scheduler for ConcreteScheduler {
                     drafter_floor: drafter_floor(
                         r.drafter_read_points(
                             self.config.kv_page_tokens,
-                            self.config.prompt_reuse && !r.input.is_decision(),
+                            self.config.prompt_reuse && !r.input.is_question(),
                         ),
                         start + take,
                     ),
@@ -7107,6 +7139,10 @@ impl Scheduler for ConcreteScheduler {
 
     fn kv_page_tokens(&self) -> u32 {
         self.config.kv_page_tokens
+    }
+
+    fn prompt_route_tokens(&self) -> u32 {
+        self.config.prompt_route_tokens
     }
 
     fn prefill_chunk_solo(&self) -> Option<u32> {

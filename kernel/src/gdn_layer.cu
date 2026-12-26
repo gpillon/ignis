@@ -992,6 +992,10 @@ extern "C" int32_t ignis_gdn_layer_step(struct ignis_model *model, struct ignis_
                                    LinearPolicyMode::kEngineDefault);
 }
 
+extern "C" uint32_t ignis_gdn_prompt_route_tokens(void) {
+  return static_cast<uint32_t>(ignis::gdn_prefill::kMinTokens);
+}
+
 extern "C" const char *ignis_gdn_layer_last_error(void) {
   return g_last_error.c_str();
 }

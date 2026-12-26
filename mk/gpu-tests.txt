@@ -87,7 +87,7 @@ area prefill kernel/src/dense_prefill* kernel/src/prefill_swiglu* kernel/src/gdn
 area layers kernel/src/gqa_layer.cu kernel/src/gdn_layer.cu kernel/src/gdn_input_proj.cu kernel/src/gdn_gating_home.* kernel/src/gdn_conv_split.* kernel/src/attn_input_proj.cu kernel/src/linear*.cu kernel/src/w8_imma.* kernel/src/nvfp4_a16_mma.cu kernel/src/w4a4_* kernel/include/ignis_gqa_*.h kernel/include/ignis_gdn_layer.h kernel/include/ignis_nvfp4_a16_mma.h kernel/tests/test_gqa_* kernel/tests/test_gdn_gating_home.cu kernel/tests/test_gdn_conv_split.cu kernel/tests/test_w8_imma.cu kernel/tests/test_w4a4_* kernel/tests/test_nvfp4_* crates/core/src/gqa_layer.rs crates/core/src/gdn_layer.rs crates/core/src/gdn.rs crates/artifact/src/f64_reference.rs crates/artifact/src/nvfp4_27b.rs
 area rounds kernel/src/decode_graph* kernel/src/deferred_verify.* kernel/src/extended_attention.* kernel/src/round_*.h kernel/src/verify_return.h kernel/src/mixed_graphs.h kernel/src/graph_nodes.h kernel/src/teacher_forcing.h kernel/tests/test_decode_graph_copies.cpp kernel/tests/test_round_shape.cpp kernel/tests/test_verify_return.cpp kernel/tests/test_teacher_forcing.cpp crates/core/src/verify_run.rs crates/core/src/shape_grant.rs crates/core/src/lane_lines.rs crates/core/src/chain_timing.rs
 area sampling kernel/src/permitted_tokens.* kernel/src/tiled_argmax.* kernel/tests/test_tiled_argmax.cu kernel/tests/test_permit_mask_bits.cu crates/core/src/constrained.rs crates/core/src/structured.rs crates/core/src/forced_literal.rs crates/core/src/thinking_budget.rs crates/grammar/src/**
-area decide kernel/src/attention_readout.* kernel/src/attn_tap.cu kernel/include/ignis_attn_tap.h kernel/tests/test_attention_readout.cu crates/core/src/attn_tap.rs crates/core/src/locate.rs crates/core/src/locate/** crates/core/src/pointing.rs crates/core/src/decision.rs crates/server/src/decide.rs crates/server/src/decide/** crates/server/src/locate.rs crates/server/src/scalar.rs crates/server/src/numbers.rs
+area decide kernel/src/attention_readout.* kernel/src/attn_tap.cu kernel/include/ignis_attn_tap.h kernel/tests/test_attention_readout.cu crates/core/src/attn_tap.rs crates/core/src/locate.rs crates/core/src/locate/** crates/core/src/pointing.rs crates/core/src/decision.rs crates/core/src/question_cuts.rs crates/server/src/decide.rs crates/server/src/decide/** crates/server/src/locate.rs crates/server/src/scalar.rs crates/server/src/numbers.rs
 area load crates/core/src/vram.rs crates/core/src/model_load.rs crates/artifact/src/kv_budget.rs crates/server/src/load.rs crates/server/src/loader.rs crates/server/src/active.rs crates/server/src/model_switch.rs crates/server/src/adaptation.rs crates/server/src/idle.rs crates/server/src/starting.rs crates/server/src/shutdown.rs crates/server/src/config.rs crates/server/src/config/** crates/server/src/config_http.rs kernel/tests/test_model_load_* kernel/tests/test_card_lever.cpp
 area artifact crates/artifact/src/*.rs crates/artifact/src/ignis/** crates/artifact/build.rs
 area serving crates/server/src/api.rs crates/server/src/responses/** crates/server/src/openai_fields.rs crates/server/src/template.rs crates/server/src/artifact_template.rs crates/server/src/tokenize.rs crates/server/src/decoder.rs crates/server/src/stop.rs crates/server/src/thinking.rs crates/server/src/loop_guard.rs crates/server/src/deadline.rs crates/server/src/engine.rs crates/server/src/runtime.rs crates/server/src/toolcall.rs crates/server/src/toolcall/** crates/server/src/instruction.rs crates/server/src/catalog_http.rs crates/server/src/metrics.rs crates/server/src/telemetry.rs crates/server/src/lib.rs crates/server/src/main.rs crates/server/build.rs crates/core/src/concrete/overtake.rs
@@ -283,6 +283,7 @@ measured crates/server/tests/classify_readout_gpu.rs             20s
 measured crates/server/tests/decide_number_width_gpu.rs          70s
 measured crates/server/tests/decide_no_value_gpu.rs              140s
 measured crates/server/tests/decide_reasoned_gpu.rs              61s
+measured crates/server/tests/decide_repeats_gpu.rs               216s
 measured crates/server/tests/decide_undetermined_gpu.rs          55s
 measured crates/server/tests/flash_next_decide_gpu.rs            581s
 measured crates/server/tests/flash_next_serving_gpu.rs           142s
@@ -510,6 +511,7 @@ quick crates/server/tests/decide_no_value_gpu.rs decide qwen4 fn
 full crates/server/tests/decide_point_acceptance_gpu.rs decide
 quick crates/server/tests/decide_point_gpu.rs decide
 quick crates/server/tests/decide_reasoned_gpu.rs decide qwen4
+quick crates/server/tests/decide_repeats_gpu.rs decide reuse qwen4 fn
 quick crates/server/tests/decide_scalar_gpu.rs decide
 quick crates/server/tests/decide_undetermined_gpu.rs decide qwen4
 quick crates/server/tests/expert_context_adaptation_gpu.rs load qwen4

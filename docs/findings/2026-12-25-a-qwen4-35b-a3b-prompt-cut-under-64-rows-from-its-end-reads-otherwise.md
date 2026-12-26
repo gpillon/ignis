@@ -127,5 +127,6 @@ context already differ as much.
 
 ## Follow-ups
 
-- The change of the two cuts, on #1032 or a ticket of its own.
+- The change of the two cuts, on #1032: made, and read on the served files, the 27B's too
+  ([a decision asked again answers in the same bits](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).
 - The raw runs and the scripts: `.scratch/1031/1032/` of the machine they ran on.

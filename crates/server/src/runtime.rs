@@ -836,6 +836,9 @@ fn scheduler_config_for_shape(
         max_prefill_batch: lanes as usize,
         resident_slot_capacity: lanes,
         kv_page_tokens,
+        // GitHub #1032: every served model is a GDN hybrid on the one leaf.
+        #[cfg(feature = "cuda")]
+        prompt_route_tokens: ignis_core::gdn_layer::prompt_route_tokens(),
         max_sequence_tokens: shape.max_context,
         // ADR 0045: one home for the default cap, on both models' loads.
         default_max_tokens: shape.default_max_tokens,

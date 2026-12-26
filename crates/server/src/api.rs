@@ -1114,6 +1114,9 @@ async fn prepare_input(
 /// With an `enlargement`, the question's first image is prepared enlarged
 /// where it takes its size (GitHub #1027): for this question alone, since
 /// each prepares its own media.
+///
+/// Its input's `system_block_tokens` is not the end of the evidence but the
+/// furthest it is kept, for any question over it to claim (GitHub #1032).
 pub(crate) async fn prepare_decision_request(
     server: &Server,
     model: Option<String>,
@@ -1125,6 +1128,15 @@ pub(crate) async fn prepare_decision_request(
 ) -> Result<PreparedRequest, (&'static str, String)> {
     prepare_input(server, model, messages, params, thinking, &[], structure, None, enlargement)
         .await
+        .map(|mut prepared| {
+            // GitHub #1032: a question resumes only with the prompt route's
+            // width left to read, so its evidence is kept that much short of
+            // its end. Any question over it can then resume there, however
+            // short its own turn is, one that reasons first included.
+            let short = server.active().text_engine().prompt_route_tokens().saturating_sub(1);
+            prepared.input.system_block_tokens = prepared.input.system_block_tokens.map(|end| end.saturating_sub(short));
+            prepared
+        })
         .map_err(|response| {
             // The shared path answers with a rendered `Response`, which is
             // the wrong shape here: a decision's refusal is one of N, and

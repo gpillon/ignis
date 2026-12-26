@@ -1,0 +1,242 @@
+//! GitHub #1032: a decision asked again answers the same, to the last bit,
+//! with the host's retained slots on, whatever the server kept in between.
+//!
+//! The twin set (`fixtures/twins/`, over texts and images, every kind asked),
+//! a `choice` over arrays of one page to twenty, six questions of six lengths
+//! over one of those arrays, and a `locate` over it, asked of the 27B and of
+//! both served Qwen4-35B-A3B files, each loaded the way `main` loads it
+//! (`load::prepare_model` then `load::load_model`) under `--profile rtx5090`:
+//! once with nothing kept, then again over what the requests before left.
+//! Every answer of the second pass is the first one's JSON, its shares
+//! included, and the load must have resumed from what it kept, or the pass
+//! would have shown nothing.
+//!
+//! Then once more of a load with no slot (not the NVFP4 file, for the quick
+//! tier's time), which reads every prompt whole: the same answers again, on
+//! the 27B for the prompts of [`WHOLE_ON_THE_27B`] tokens or fewer. A longer
+//! one's answer there moves with where its cut falls: a chunk of the 27B's
+//! reads its own keys as it computed them and those more than 512 before it
+//! from the KV codec, where one of Qwen4-35B-A3B's reads each as the row's
+//! position has it (GitHub #891).
+//!
+//! What cuts a prompt is held on the CPU
+//! (`crates/core/tests/core_cpu/question_cuts.rs`), and that a cut there moves
+//! no bit on the leaf alone by `crates/core/tests/qwen4_resumed_prompt_gpu.rs`,
+//! which no profile runs; this is the two together, on the served route. On
+//! 2026-12-25, before the cuts were held, 32 of 80 twins moved between two
+//! passes on the NVFP4 file and 32 on the trellis one
+//! (`docs/findings/2026-12-25-a-qwen4-35b-a3b-prompt-cut-under-64-rows-from-its-end-reads-otherwise.md`).
+//!
+//! Machine-local: CI has neither the models' files nor a card. Explicit GPU
+//! profile (ADR 0006): a missing artifact or GPU is a skip outside it, a
+//! failure under it.
+
+#![cfg(feature = "cuda")]
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::http::Request;
+use ignis_bench::decisions::sets;
+use ignis_bench::decisions::{request_body, Setting, NO_EFFORT};
+use ignis_core::compute::ModelFamily;
+use ignis_core::gpu_profile;
+use serde_json::Value as JsonValue;
+use tower::ServiceExt;
+
+#[path = "support/decide_arms.rs"]
+mod decide_arms;
+
+/// A prompt of this many tokens the 27B reads in the same bits however it is
+/// cut: its attention splits a row's keys from 481 on, by the chunk's width
+/// (`pick_splits` in `kernel/src/hq_prompt_attention.cu`), and a cut past the
+/// codec's 544 exact keys leaves some it reads otherwise.
+const WHOLE_ON_THE_27B: u64 = 480;
+
+/// `n` records, as `/v1/decide` takes them in a `state`.
+fn records(n: usize) -> String {
+    let names = ["Ana", "Bo", "Cy", "Dana", "Eli", "Finn", "Gus", "Hana", "Ivo", "Jun", "Kai"];
+    let teams = ["red", "blue", "green"];
+    let items: Vec<String> = (0..n)
+        .map(|i| format!(r#"{{"id":{},"name":"{} {i}","team":"{}"}}"#, i + 1, names[i * 7 % names.len()], teams[i * i % 3]))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// The requests, in the order each pass asks them; the `locate` is the last,
+/// which a load without slots is not asked.
+fn asks() -> Vec<(String, String)> {
+    let mut asks = Vec::new();
+    for item in sets::twins(&sets::default_fixtures()).expect("the twin set") {
+        asks.push((item.id.clone(), request_body(&item, Setting::Hidden, NO_EFFORT, false)));
+    }
+    let team = |of: usize| {
+        format!(
+            r#"{{"type":"choice","instructions":"Which team is the person with id {of} in?","criteria":{{"red":"the red team","blue":"the blue team","green":"the green team"}}}}"#
+        )
+    };
+    for n in [3, 8, 20, 60] {
+        for of in [1, n / 2 + 1, n] {
+            asks.push((format!("{n} records, id {of}"), format!(r#"{{"state":{},"questions":{{"q":{}}}}}"#, records(n), team(of))));
+        }
+    }
+    // Together, so what one leaves is claimed by the ones beside it.
+    let together: Vec<String> = [0, 5, 15, 30, 60, 110]
+        .iter()
+        .enumerate()
+        .map(|(n, &words)| {
+            let more = "Read every record before you answer. ".repeat(words / 5);
+            format!(r#""q{n}":{{"type":"noul","instructions":"{more}Is anyone in team red?"}}"#)
+        })
+        .collect();
+    asks.push(("six together".into(), format!(r#"{{"state":{},"questions":{{{}}}}}"#, records(20), together.join(","))));
+    asks.push((
+        "a locate".into(),
+        format!(r#"{{"state":{},"questions":{{"q":{{"type":"locate","kind":"records","instructions":"the person with id 17"}}}}}}"#, records(60)),
+    ));
+    asks
+}
+
+/// Send `body`: the status, and the answer as text.
+async fn send(app: &axum::Router, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    let request = Request::builder().method(method).uri(path).header("content-type", "application/json");
+    let request = request.body(body.map_or_else(Body::empty, |body| Body::from(body.to_owned()))).expect("a well-formed request");
+    let response = app.clone().oneshot(request).await.expect("the router answers");
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("a body");
+    (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+}
+
+/// The prompt tokens the load resumed from kept or live state, so far.
+async fn reused(metrics: &axum::Router) -> u64 {
+    let (_, text) = send(metrics, "GET", "/metrics", None).await;
+    text.lines()
+        .filter(|line| line.starts_with("ignis_prefix_reused_tokens_total") || line.starts_with("ignis_retained_reused_tokens_total"))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum::<f64>() as u64
+}
+
+/// What a load answered: each pass's answers, and the tokens it resumed from
+/// kept or live state in each.
+struct Passes {
+    answers: Vec<Vec<JsonValue>>,
+    /// Each request's prompt tokens, all its questions' together.
+    tokens: Vec<u64>,
+    resumed: Vec<u64>,
+}
+
+/// `family`'s file at `path` under the RTX 5090's profile and `slots` more
+/// options, asked `asks` in order, `passes` times over; `None` where the
+/// profile allows a skip.
+async fn answers(family: ModelFamily, path: &PathBuf, slots: &[&str], asks: &[(String, String)], passes: usize) -> Option<Passes> {
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
+        return None;
+    }
+    // The arena is smaller than the default, which this set does not fill. The
+    // context is named: one fitted to the free memory differs from load to
+    // load, and the 27B's rope factor, so every answer, follows it.
+    let args: Vec<String> =
+        ["--profile", "rtx5090", "--reuse-kv-host-pool-bytes", "512M", "--model-idle-unload", "0", "--model-loop-guard", "off"]
+            .iter()
+            .chain(&["--model-max-context", "262144"])
+            .chain(slots)
+            .map(|flag| flag.to_string())
+            .collect();
+    let ignis_server::config::ConfigOutcome::Config(config) =
+        ignis_server::config::resolve(&args, |_| None).expect("the options resolve")
+    else {
+        unreachable!("flags without --help are a config")
+    };
+    let config = config.for_family(family).expect("the family's options");
+    let config = ignis_server::config::Config { model: family.model_id().to_owned(), model_named: true, ..config };
+    let loaded = match ignis_server::load::prepare_model(&config, path).and_then(ignis_server::load::load_model) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {}: {e}", path.display()));
+            return None;
+        }
+    };
+    let server = ignis_server::Server::from_active(loaded.model.clone())
+        .with_metrics()
+        .with_request_timeout(Duration::from_secs(180));
+    let (app, metrics) = (server.app(), server.metrics_app().expect("metrics are on"));
+    let mut out = Passes { answers: Vec::new(), tokens: Vec::new(), resumed: Vec::new() };
+    for _ in 0..passes {
+        let before = reused(&metrics).await;
+        let mut answers = Vec::new();
+        out.tokens.clear();
+        for (name, body) in asks {
+            let (status, text) = send(&app, "POST", "/v1/decide", Some(body)).await;
+            assert_eq!(status, 200, "{family:?}, {name}: {text}");
+            let answer: JsonValue = serde_json::from_str(&text).expect("JSON");
+            answers.push(answer["answers"].clone());
+            out.tokens.push(answer["usage"]["input_tokens"].as_u64().expect("the prompt's tokens"));
+        }
+        out.answers.push(answers);
+        out.resumed.push(reused(&metrics).await - before);
+    }
+    drop((app, metrics, server));
+    loaded.model.shut_down();
+    Some(out)
+}
+
+/// The answers of `again` in other bits than `first`'s, by request.
+fn moved(asks: &[(String, String)], first: &[JsonValue], again: &[JsonValue]) -> Vec<String> {
+    asks.iter()
+        .zip(first.iter().zip(again))
+        .filter(|(_, (first, again))| first != again)
+        .map(|((name, _), (first, again))| format!("{name}:\n  {first}\n  {again}"))
+        .collect()
+}
+
+/// Every request asked twice of one load with its slots, then, where
+/// `whole_up_to` names a length, once of one with none, which reads each
+/// prompt whole: held for a prompt of that many tokens or fewer.
+async fn answers_the_same_every_time(family: ModelFamily, path: PathBuf, what: &str, whole_up_to: Option<u64>) {
+    let asks = asks();
+    let Some(kept) = answers(family, &path, &[], &asks, 2).await else { return };
+    let resumed = &kept.resumed;
+    let again = moved(&asks, &kept.answers[0], &kept.answers[1]);
+    println!("{what}: {} requests a pass, tokens resumed in each {resumed:?}, moved in the second {}", asks.len(), again.len());
+    assert!(resumed[1] > resumed[0], "{what}: the second pass resumes from what the first left: {resumed:?}");
+    assert!(again.is_empty(), "{what}: answers moved between passes:\n{}", again.join("\n"));
+
+    let Some(whole_up_to) = whole_up_to else { return };
+    // A `locate` over records is refused without slots, and its rows are read
+    // over a baseline's kept prefix: it is held between the passes alone.
+    let whole: Vec<(String, String)> = asks.iter().filter(|(name, _)| name != "a locate").cloned().collect();
+    let Some(alone) = answers(family, &path, &["--reuse-retained-host", "0"], &whole, 1).await else { return };
+    let held: Vec<usize> = (0..whole.len()).filter(|&n| kept.tokens[n] <= whole_up_to).collect();
+    let of = |answers: &[JsonValue]| -> Vec<JsonValue> { held.iter().map(|&n| answers[n].clone()).collect() };
+    let held_asks: Vec<(String, String)> = held.iter().map(|&n| whole[n].clone()).collect();
+    let slots = moved(&held_asks, &of(&kept.answers[0]), &of(&alone.answers[0]));
+    println!(
+        "{what}: moved without the slots {} of {} held, {} of {} in all",
+        slots.len(),
+        held.len(),
+        moved(&whole, &kept.answers[0], &alone.answers[0]).len(),
+        whole.len(),
+    );
+    assert!(slots.is_empty(), "{what}: answers moved without the slots:\n{}", slots.join("\n"));
+}
+
+#[tokio::test]
+#[ignore = "GPU profile only: the 27B's file, and the card exclusively"]
+async fn the_27b_answers_a_decision_asked_again_in_the_same_bits() {
+    answers_the_same_every_time(ModelFamily::Qwen38_27b, decide_arms::artifact(), "27b", Some(WHOLE_ON_THE_27B)).await;
+}
+
+#[tokio::test]
+#[ignore = "GPU profile only: Qwen4-35B-A3B's served trellis file, and the card exclusively"]
+async fn qwen4s_trellis_file_answers_a_decision_asked_again_in_the_same_bits() {
+    let path = ignis_core::flash_next::qwen4_nvfp4_dir().join("qwen4_35b_a3b.ignis");
+    answers_the_same_every_time(ModelFamily::Qwen4_35bA3b, path, "qwen4/trellis", Some(u64::MAX)).await;
+}
+
+#[tokio::test]
+#[ignore = "GPU profile only: Qwen4-35B-A3B's NVFP4 file, and the card exclusively"]
+async fn qwen4s_nvfp4_file_answers_a_decision_asked_again_in_the_same_bits() {
+    let path = ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME);
+    answers_the_same_every_time(ModelFamily::Qwen4_35bA3b, path, "qwen4/nvfp4", None).await;
+}

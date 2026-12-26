@@ -34,6 +34,13 @@ by default (`--reuse-prompt`).
   `config::arch::opener_page_rides_capture` decides, so the core reads no card; a request whose image spans that
   floor lends on any load
   ([the finding](../findings/2026-10-31-a-checkpoint-forms-when-an-image-spans-the-openers-page-floor.md)).
+- **A question's prompt is cut only where no cut moves a bit** (`crates/core/src/question_cuts.rs`): on whole KV
+  pages, and with the width at which the prompt kernels take over (`ignis_gdn_prompt_route_tokens`, 64 rows) left
+  before its end, whatever makes the cut: a point kept, one resumed from, an image, a chunk narrowed while others
+  write. A `number` or `scalar` step takes no checkpoint at its opener: no turn follows it, and it stood a few tokens
+  from the end. The price is up to 64 tokens more read again, and a prompt under two pages never kept. A chat keeps
+  its checkpoint: its next turn is worth more than its bits
+  ([the finding](../findings/2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).
 - **A multimodal claim leaves one prompt token to prefill**, since only a prefill span gives the leaf its
   `rope_delta` (#201), and no publish point ends inside a media item.
 - **A blob is reused only under the load's blob identity** (`GLOSSARY.md`). Its content hash digests the container's
@@ -44,6 +51,8 @@ by default (`--reuse-prompt`).
 
 - **Bit-exactness is against a cold prefill split at the same boundaries.** A reused request splits its chunks unlike
   a cold prefill of its whole prompt and can diverge at near-ties, information and not a failure, and moving a cut
-  moves greedy text there (ADR 0007).
+  moves greedy text there (ADR 0007). A question is the exception on Qwen4-35B-A3B, whose cuts move nothing, and
+  on the 27B up to 480 tokens: past them, as on Flash-Next at any length, the attention reads a key by the chunk that
+  computed it, or splits a row's keys by the chunk's width.
 - **Rendering must be stable.** A template that renders history unlike the reference (tool-argument order,
   `preserve_thinking`) turns every match into a miss.

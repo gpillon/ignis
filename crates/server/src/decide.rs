@@ -4839,13 +4839,17 @@ fn place_reuse_boundaries(
         return None;
     }
     let prompts: Vec<&ignis_core::types::RequestInput> = asked.iter().map(|&i| &rendered[i].input).collect();
-    let head = crate::reuse::common_head(&prompts);
+    // GitHub #1032: no further than the last position every one of them may
+    // resume from, so the shortest question claims it as the longest does.
+    let engine = server.active().text_engine().clone();
+    let common = crate::reuse::common_head(&prompts);
+    let head = prompts.iter().map(|input| engine.kept_floor(input, common)).min().unwrap_or(0);
     if head == 0 {
         return None;
     }
     let owner = server.next_fan_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     rendered[0].input.reuse_boundaries.push(ReuseBoundary::fan_out(head, owner));
-    Some(FanOutEnd { engine: server.active().text_engine().clone(), owner })
+    Some(FanOutEnd { engine, owner })
 }
 
 /// Keep each reasoned question's reasoning prompt for the prompt its answer
@@ -5348,7 +5352,7 @@ fn count_follower(server: &crate::Server, step: Option<FollowerStep>, kept: u32,
 fn kept_block(engine: &crate::engine::Engine, input: &ignis_core::types::RequestInput) -> u32 {
     match engine.retained_prefix_slots() {
         0 => 0,
-        _ => input.retained_block(engine.kv_page_tokens()),
+        _ => engine.retained_block(input),
     }
 }
 
@@ -5423,7 +5427,7 @@ async fn ask(
     // only over a kept prefix (GitHub #1012) is held to it on an engine that
     // keeps none too, which its calibration refuses before it gets here.
     let kept = match collect {
-        Collect::RowsOnPrefix { must_claim: true } => ready.input.retained_block(engine.kv_page_tokens()),
+        Collect::RowsOnPrefix { must_claim: true } => engine.retained_block(&ready.input),
         _ => kept_block(&engine, &ready.input),
     };
     let submitted = match &ready.reasoned {

@@ -122,6 +122,7 @@ pub mod exception_weights;
 pub mod prefill_attention;
 pub mod prefix;
 pub mod constrained;
+pub mod question_cuts;
 pub mod request;
 pub mod residency;
 #[cfg(all(feature = "cuda", feature = "residual-tap"))]

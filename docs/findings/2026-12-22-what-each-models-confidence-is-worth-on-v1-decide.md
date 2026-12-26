@@ -440,7 +440,12 @@ Nothing here changes a default; each is the owner's choice.
 - The host's retained slots move every Qwen4-35B-A3B readout by 2.3 in
   log-odds and the 27B's by 0.7, and cost a decision about 70 ms: find which
   reading is the model's own and why a prompt read with the slots on reads
-  otherwise (a ticket for the owner to open).
+  otherwise (a ticket for the owner to open). *Answered 2026-12-26
+  ([GitHub #1032](https://github.com/gpillon/ignis/issues/1032)): a last chunk under
+  64 rows took another kernel, and [no question is cut so any more](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md):
+  with the slots on a decision now reads as it did without them. Every figure
+  above but the runs without slots is of the reading before; the temperatures
+  are to be fitted again.*
 - Under `answer` at a temperature other than 1 a constrained decode's "no
   value" share reads otherwise than under `hidden`, and one draw changed
   (GitHub #1004, #1001's kernel path). *Corrected 2026-12-22

@@ -531,6 +531,37 @@ async fn four_same_kind_questions_over_an_image_prefill_the_state_once() {
 }
 
 #[tokio::test]
+async fn the_shortest_question_of_a_fan_out_claims_its_head_as_the_longest_does() {
+    // GitHub #1032: a question resumes only with the prompt route's width
+    // left to read, 64 rows on the served leaf, and the shortest has the
+    // least past the head they share.
+    for words_of_state in 150..230 {
+        let compute = Arc::new(MockCompute::new());
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig { model: MODEL.into(), kv_page_tokens: 64, prompt_route_tokens: 64, ..SchedulerConfig::default() },
+            compute.clone(),
+        );
+        let app = Server::new(Engine::new(Box::new(scheduler)), Box::new(PartsTemplate)).app();
+        let asked: Vec<String> = [100, 2, 30, 1]
+            .iter()
+            .enumerate()
+            .map(|(n, &length)| format!(r#""q{n}":{{"type":"noul","instructions":"{}"}}"#, words(&format!("q{n}w"), length)))
+            .collect();
+        let state = JsonValue::Array(vec![text(&words("s", words_of_state))]);
+        let (status, body) = decide(&app, &format!(r#"{{"state":{state},"questions":{{{}}}}}"#, asked.join(","))).await;
+        assert_eq!(status, 200, "{body}");
+
+        let head = *published(&compute, 0).last().expect("the first publishes the head");
+        assert!(head + 2 * 64 > system() + words_of_state as u32, "{words_of_state} words: kept to {head}");
+        for request in 1..4 {
+            assert_eq!(resumed_at(&compute, request), head, "{words_of_state} words: question {request}");
+        }
+        let short = compute.prefill_calls().iter().flatten().filter(|job| job.readout.is_some() && job.tokens.len() < 64).count();
+        assert_eq!(short, 0, "{words_of_state} words: every answer is read off the prompt route");
+    }
+}
+
+#[tokio::test]
 async fn a_head_that_would_end_inside_an_image_stops_before_it() {
     // #193's rule, which a fan-out's head keeps like every other boundary: a
     // shared prefix is whole pages and never half a picture. Here the image

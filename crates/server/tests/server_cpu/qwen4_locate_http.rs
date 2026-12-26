@@ -754,6 +754,45 @@ async fn a_records_array_under_one_page_is_answered_each_time_and_never_counted_
     }
 }
 
+/// GitHub #1032: on a load as it serves, with 64-token pages and a prompt
+/// route of 64 rows, every step claims what the one before it kept, however
+/// short its own turn is and wherever its evidence ends in a page. The
+/// evidence is kept where any question over it can resume, so none is
+/// refused as lost, one that reasons first included.
+#[tokio::test]
+async fn a_step_of_any_length_claims_what_the_one_before_it_kept_at_the_served_widths() {
+    let mut claimed = 0;
+    for (file, family, effort) in [
+        (compute(TRELLIS), ModelFamily::Qwen4_35bA3b, ""),
+        (compute(NVFP4), ModelFamily::Qwen4_35bA3b, ""),
+        (the_27b(), ModelFamily::Qwen38_27b, ""),
+        (the_27b(), ModelFamily::Qwen38_27b, r#","reasoning_effort":"low""#),
+    ] {
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig {
+                model: "test-model".into(),
+                kv_page_tokens: 64,
+                prompt_route_tokens: 64,
+                kv_capacity_pages: 1_000_000,
+                ..SchedulerConfig::default()
+            },
+            file as Arc<dyn ignis_core::Compute>,
+        );
+        let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(OpenerTemplate))
+            .with_family(family)
+            .with_decide(DecideGroup { thinking_budget: 3, ..DecideGroup::default() })
+            .with_metrics();
+        for state in (8..40).map(records).chain((3..20).map(|each| log(3, each))) {
+            let (status, response) = decide(&server.app(), &body(&state, effort)).await;
+            assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("locate")), "{family:?}{effort}: {response}");
+        }
+        let [reading, found, _] = follower_steps(&server);
+        assert_eq!([reading[1], found[1]], [0, 0], "{family:?}{effort}: none lost of {reading:?} and {found:?}");
+        claimed += reading[0] + found[0];
+    }
+    assert!(claimed > 100, "the steps claim what is kept: {claimed}");
+}
+
 /// A server of `family` over `compute` with one retained slot, and that slot
 /// held by a request still generating: nothing a decision asks is kept for
 /// its next request until [`Held::let_go`].
