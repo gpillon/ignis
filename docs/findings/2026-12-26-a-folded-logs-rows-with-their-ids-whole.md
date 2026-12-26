@@ -11,7 +11,7 @@
     [the logs' `found` cuts](2026-12-24-qwen4-35b-a3b-logs-found-cut-that-keeps-every-right-pick.md);
     [ADR 0042](../adr/0042-locate-copies-over-a-folded-state.md); `tools/locate-sets/fold_cut.py`
 - Superseded by: none
-- Summary: Registered, not yet run: on 0.12.2's fold, whose rows keep every id whole, whether ids are found and absent ids flagged on the 27B and both Qwen4-35B-A3B files, and whether other folded logs lose nothing.
+- Summary: RTX 5090, ids kept whole by the fold: ids in sequence named 33-36 of 36 on the 27B and both Qwen4-35B-A3B files, 20-22 before; other folded logs lose nothing. Trellis `found` keeps 90% of right real-log picks, as before.
 
 ## Question
 
@@ -192,11 +192,37 @@ and `judge <out>/second.json`.
 
 ## Finding
 
-Not run yet.
+Observed, one run a file on 2026-12-26, all 394 questions answered by both
+builds: **the 27B and the NVFP4 file hold every bar; the trellis file holds,
+under a floor the build before misses too.**
+
+| | 27B | Trellis | NVFP4 |
+|---|---|---|---|
+| present ids named, of 108 | 92 to **105** | 89 to **108** | 86 to **107** |
+| those in sequence, of 36 | 22 to **33** | 21 to **36** | 20 to **36** |
+| absent ids flagged, of 36 | 36 to 36 | 36 to 36 | 36 to 36 |
+| other logs' lines named, of 125 | 113 to 114 | 104 to 107 | 115 to 118 |
+| other logs' absent questions flagged, of 125 | 115 to 116 | 115 to 114 | 114 to 114 |
+| right picks `found` keeps | 113 of 113 to 114 of 114 | 104 of 115 to **107 of 119** | 115 of 115 to 118 of 118 |
+| removed, flagged | 73 to 73 of 80 | 52 to 52 of 60 | 53 to 53 of 60 |
+| written absent, flagged | 42 to 43 of 45 | 63 to 62 of 65 | 61 to 61 of 65 |
+
+Each cell is the build before, then this one. The trellis file's `found`
+rejects 12 right picks of 119 on real logs, 90% kept against a floor of 95%;
+the build before rejected 11 of 115 of the same questions. Its floor had been
+read on synthetic logs.
+
+Beside the bars: a question took a median 1.10 times as long on the 27B and
+1.02 (ids) to 1.05 (other logs) on the NVFP4 file. The build before was always
+asked first, so the order is in that figure. The trellis file's times say
+nothing: other work held the machine during the first of its two passes.
 
 ## Implications
 
-None yet.
+- A line of a folded log can be asked for by its id, ids in sequence included.
+- No cut on `found` moves: no bar was missed by `found` alone.
+- On the trellis file an "absent" over a real log is wrong more often than its
+  floor says. A cut for real logs would need a calibration on real logs.
 
 ## Limits and unknowns
 
@@ -209,4 +235,4 @@ None yet.
 
 ## Follow-ups
 
-- [GitHub #1031](https://github.com/gpillon/ignis/issues/1031) carries the run.
+- None for this change. The trellis file's `found` on real logs has no issue yet.
