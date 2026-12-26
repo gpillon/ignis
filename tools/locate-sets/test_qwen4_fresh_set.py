@@ -9,13 +9,14 @@ import unittest
 
 import qwen4_fresh_set
 
-FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates", "server", "tests", "fixtures",
-                        "locate")
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.path.join(HERE, "..", "..", "crates", "server", "tests", "fixtures", "locate")
 # Each `--kinds`' committed fixture.
 COMMITTED = {"all": "qwen4-fresh.json.gz", "records": "qwen4-records-fresh.json.gz",
              "trellis-records": "qwen4-trellis-records-fresh.json.gz", "logs": "qwen4-logs-fresh.json.gz",
              "trellis-records-found": "qwen4-trellis-records-found.json.gz",
-             "nvfp4-records-margin": "qwen4-nvfp4-records-margin.json.gz"}
+             "nvfp4-records-margin": "qwen4-nvfp4-records-margin.json.gz",
+             "repeated-logs": os.path.join(HERE, "..", "decide-repeats", "logs.json.gz")}
 
 
 def committed(kinds):
@@ -35,7 +36,8 @@ class Qwen4FreshSetTest(unittest.TestCase):
             with self.subTest(kinds):
                 doc = committed(kinds)
                 self.assertEqual((doc["made_by"], doc["seeds"]), (fresh.made_by, fresh.seeds))
-                self.assertEqual({q["family"] for q in doc["questions"]}, set(fresh.short))
+                families = set(fresh.short) | ({"logs"} if fresh.hosts else set())
+                self.assertEqual({q["family"] for q in doc["questions"]}, families)
 
     def test_no_two_sets_share_a_seed(self):
         seeds = [seed for fresh in qwen4_fresh_set.SETS.values() for seed in fresh.seeds.values()]

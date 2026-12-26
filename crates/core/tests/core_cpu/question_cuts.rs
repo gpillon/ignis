@@ -1,15 +1,16 @@
 //! GitHub #1032 — a question's prompt is cut the same way whatever the host
 //! keeps of it.
 //!
-//! The leaf reads a chunk under the prompt route's width on other kernels, and
-//! the route sums in spans counted from the chunk's first row, so where a
-//! prompt is cut decides the bits of its answer. These tests hold the
+//! The leaf reads a chunk under a width ([`WIDTH`]) on other kernels, and the
+//! kernels past it sum in spans counted from the chunk's first row, so where
+//! a prompt is cut decides the bits of its answer. These tests hold the
 //! scheduler to a reading of what the leaf is measured to do
-//! (`qwen4_resumed_prompt_gpu`, `qwen4_prompt_cuts_gpu`): two chunks read as
-//! one where the cut between them is on a page and both, from a page, are the
-//! width or more ([`reading`]). A question's reading must then be the same
-//! with nothing kept, on its first ask, on its repeats, over a state other
-//! questions kept, and in chunks narrowed while others write.
+//! (`qwen4_resumed_prompt_gpu`, `qwen4_prompt_cuts_gpu`, and over pictures
+//! `decide_repeats_gpu`): two chunks read as one where the cut between them is
+//! on a page and both, from a page, are the width or more ([`reading`]),
+//! inside a picture as anywhere else. A question's reading must then be the
+//! same with nothing kept, on its first ask, on its repeats, over a state
+//! other questions kept, and in chunks narrowed while others write.
 //!
 //! Seams (ADR 0006): the `Scheduler` trait over a `MockCompute`; no GPU.
 
@@ -28,7 +29,7 @@ use ignis_grammar::{GrammarCache, Vocab, VocabEntry, DEFAULT_CACHE_BYTES};
 const MODEL: &str = "qwen4-35b-a3b";
 const PAGE: u32 = 64;
 /// `ignis::gdn_prefill::kMinTokens`, the leaf's own.
-const ROUTE: u32 = 64;
+const WIDTH: u32 = 64;
 /// The tokens of a template after its generation opener with thinking off.
 const CLOSED_THINKING: u32 = 4;
 
@@ -36,7 +37,7 @@ fn config(retained_slots: u32) -> SchedulerConfig {
     SchedulerConfig {
         model: MODEL.into(),
         kv_page_tokens: PAGE,
-        prompt_route_tokens: ROUTE,
+        gdn_prefill_min_tokens: WIDTH,
         kv_capacity_pages: 4096,
         max_sequence_tokens: 32_768,
         serving_chunk_tokens: 2048,
@@ -183,13 +184,13 @@ impl Engine {
 
 /// What the leaf computes of a prompt read in `chunks`, as the cuts that move
 /// its bits: two chunks read as one where both count their spans from a page
-/// and both are the prompt route's width or more.
+/// and both are the width or more.
 fn reading(chunks: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut read: Vec<(u32, u32)> = Vec::new();
     for &(start, end) in chunks {
         match read.last_mut() {
             Some(last)
-                if last.0 % PAGE == 0 && start % PAGE == 0 && start - last.0 >= ROUTE && end - start >= ROUTE =>
+                if last.0 % PAGE == 0 && start % PAGE == 0 && start - last.0 >= WIDTH && end - start >= WIDTH =>
             {
                 last.1 = end;
             }
@@ -227,14 +228,26 @@ fn a_question_reads_the_same_on_every_ask_and_with_nothing_kept() {
     }
 }
 
+/// Held to resume at `kept`, or past it on a number, whose own head is kept
+/// beside its evidence.
+fn assert_resumed(reads: Reads, resumed: u32, kept: u32, what: &str) {
+    match reads {
+        Reads::Number => assert!(resumed >= kept, "{what}: {resumed}, not {kept}"),
+        Reads::Choice | Reads::Heads => assert_eq!(resumed, kept, "{what}"),
+    }
+}
+
 #[test]
 fn a_question_over_kept_evidence_still_resumes_from_it() {
     for reads in KINDS {
-        for (block, turn, kept) in [(700, 130, 640), (700, 90, 640), (2040, 20, 1984), (704, 70, 704)] {
+        // The width short of the evidence's end, in whole pages, where the
+        // shortest question over it may resume too.
+        for (block, turn, kept) in [(700, 130, 576), (700, 90, 576), (2040, 20, 1920), (704, 5, 640)] {
             let mut engine = Engine::new(config(8));
             engine.ask(question(reads, 1, block, 1, turn));
             let next = engine.ask(question(reads, 1, block, 2, turn));
-            assert_eq!(engine.resumed(next), kept, "{reads:?} over {block} tokens of evidence, {turn} of question");
+            let what = format!("{reads:?} over {block} tokens of evidence, {turn} of question");
+            assert_resumed(reads, engine.resumed(next), kept, &what);
         }
     }
 }
@@ -287,15 +300,25 @@ fn a_question_in_chunks_narrowed_while_a_chat_writes_reads_as_it_does_alone() {
 }
 
 #[test]
-fn a_number_leaves_no_checkpoint_at_its_opener() {
-    let mut engine = Engine::new(config(8));
-    engine.ask(question(Reads::Number, 1, 700, 1, 130));
-    let captured = engine.compute.prefill_calls().iter().flatten().any(|job| job.capture_checkpoint.is_some());
-    assert!(!captured, "its opener is four tokens before its end");
+fn a_number_leaves_no_checkpoint_at_its_opener_and_resumes_from_its_own_head() {
+    let evidence = question(Reads::Number, 1, 700, 1, 130);
+    let mut picture = question(Reads::Number, 1, 1017, 1, 40);
+    picture.system_block_tokens = Some(12);
+    let picture = over_images(picture, &[(16, 1000)]);
+    // The last page with 64 tokens left before its end, at 830, and before the
+    // picture's, at 1,016.
+    for (asked, kept) in [(evidence, 704), (picture, 896)] {
+        let mut engine = Engine::new(config(8));
+        engine.ask(asked.clone());
+        let captured = engine.compute.prefill_calls().iter().flatten().any(|job| job.capture_checkpoint.is_some());
+        assert!(!captured, "its opener is four tokens before its end");
+        let again = engine.ask(asked.clone());
+        assert_eq!((engine.resumed(again), engine.reading(again)), (kept, whole(&asked)));
+    }
 }
 
 #[test]
-fn a_question_resumes_at_an_opener_only_with_the_routes_width_after_it() {
+fn a_question_resumes_at_an_opener_only_with_the_width_after_it() {
     // A chat over the question's own text keeps a checkpoint at its opener,
     // which is off the page grid.
     for (after, resumes) in [(CLOSED_THINKING, false), (63, false), (64, true), (300, true)] {
@@ -309,7 +332,7 @@ fn a_question_resumes_at_an_opener_only_with_the_routes_width_after_it() {
         let id = engine.ask(read);
         assert_eq!(engine.resumed(id) == opener, resumes, "{after} tokens after the opener: {:?}", engine.chunks()[&id]);
         let (start, end) = *engine.chunks()[&id].last().unwrap();
-        assert!(end - start >= ROUTE, "no last chunk is under the width");
+        assert!(end - start >= WIDTH, "no last chunk is under the width");
     }
 }
 
@@ -375,7 +398,7 @@ fn a_question_over_images_reads_the_same_whatever_is_kept_of_it() {
             .enumerate()
             .map(|(n, &turn)| question_over_images(KINDS[n % 3], images, text, n as u32, turn))
             .collect();
-        for chunk in [256, 2048] {
+        for chunk in [128, 256, 2048] {
             let mut engine = Engine::new(SchedulerConfig { serving_chunk_tokens: chunk, ..config(8) });
             for pass in 0..3 {
                 let ids: Vec<RequestId> = asked.iter().map(|input| engine.submit(input.clone())).collect();
@@ -394,23 +417,158 @@ fn a_question_over_images_reads_the_same_whatever_is_kept_of_it() {
 }
 
 #[test]
-fn a_question_over_images_resumes_after_them_where_its_width_is_left() {
-    let one: &[(u32, u32)] = &[(16, 1000)];
-    // The second begins two tokens after the first, off the page grid, and
-    // the chunk after that cut ends on it again, at 1,088.
-    let two: &[(u32, u32)] = &[(16, 1000), (1018, 1000)];
-    // A state ends 91 tokens past its last image: at 1,107 and at 2,109.
-    for (images, turn, kept) in [(one, 130, 1088), (one, 40, 1024), (two, 130, 2048), (two, 14, 2048)] {
-        let mut engine = Engine::new(config(8));
-        engine.ask(question_over_images(Reads::Choice, images, 90, 1, turn));
-        let next = engine.ask(question_over_images(Reads::Choice, images, 90, 2, turn));
-        assert_eq!(engine.resumed(next), kept, "{images:?}, a turn of {turn}");
+fn a_question_over_a_picture_rereads_no_more_than_its_last_rows() {
+    // The picture ends 1 token before the state does, 91 or 201: a state
+    // whose text after it leaves a page of it on both sides is kept there.
+    for (images, text, kept) in [
+        (&[(16, 4000)][..], 0, 3904),
+        (&[(16, 4000)][..], 90, 3904),
+        (&[(16, 4000)][..], 200, 4096),
+        // The second begins two tokens after the first, off the page grid, and
+        // the chunk after that cut ends on it again, at 1,088.
+        (&[(16, 1000), (1018, 1000)][..], 0, 1920),
+        (&[(16, 1000), (1018, 1000)][..], 90, 1920),
+    ] {
+        for reads in KINDS {
+            for turn in [6, 14, 40, 130] {
+                let mut engine = Engine::new(config(8));
+                engine.ask(question_over_images(reads, images, text, 1, turn));
+                for asked in [2, 1] {
+                    let input = question_over_images(reads, images, text, asked, turn);
+                    let id = engine.ask(input.clone());
+                    let what = format!("{reads:?} over {images:?}, {text} tokens of text, a turn of {turn}");
+                    assert_resumed(reads, engine.resumed(id), kept, &what);
+                    assert_eq!(engine.reading(id), whole(&input), "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_picture_is_cut_at_one_place_whatever_is_kept_of_it() {
+    // The 27B reads a key otherwise by the chunk it was computed in, wherever
+    // the cut falls in a prompt over 480 tokens: only the same chunks give it
+    // the same bits. So a question read whole ends one where another resumes.
+    for images in [&[(16, 4000)][..], &[(45, 4000)], &[(70, 100)], &[(16, 1000), (1018, 1000)], &[(16, 1000), (1100, 300)]] {
+        for reads in KINDS {
+            for turn in [6, 14, 40, 100] {
+                let input = question_over_images(reads, images, 0, 1, turn);
+                let mut cold = Engine::new(config(0));
+                let id = cold.ask(input.clone());
+                let alone = cold.chunks()[&id].clone();
+                let mut engine = Engine::new(config(8));
+                // Its siblings' state, one of them read past the picture's page.
+                engine.ask(question_over_images(reads, images, 0, 2, 126));
+                engine.ask(question_over_images(reads, images, 0, 3, 6));
+                for ask in 0..3 {
+                    let id = engine.ask(input.clone());
+                    let what = format!("{reads:?} over {images:?}, a turn of {turn}, ask {ask}");
+                    assert_eq!(engine.chunks()[&id], alone, "{what}");
+                    assert_eq!(engine.resumed(id), alone[alone.len() - 2].1, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The prompt a question's reasoning is written after, over `like`'s evidence:
+/// kept at its opener for the read, as the server asks it.
+fn reasoning(like: &RequestInput) -> RequestInput {
+    let mut asked = chat(like, 4);
+    asked.params.question_reasoning = true;
+    asked.reuse_boundaries.push(ReuseBoundary::fan_out(asked.opener_tokens.unwrap(), 7));
+    asked
+}
+
+/// `like` read `tail` tokens after its opener, once it has reasoned.
+fn read_after(like: &RequestInput, tail: u32) -> RequestInput {
+    let mut read = like.clone();
+    let added = tail - (like.tokens.len() as u32 - like.opener_tokens.unwrap());
+    read.tokens.extend((0..added).map(|t| 800_000_000 + t));
+    read.reuse_boundaries.clear();
+    if let Some(multimodal) = &mut read.multimodal {
+        assert!(Arc::make_mut(multimodal).append_text(added as usize));
+    }
+    read
+}
+
+#[test]
+fn a_reasoned_questions_read_claims_what_its_reasoning_kept_however_short_it_is() {
+    for rides in [true, false] {
+        for images in [&[][..], &[(16, 1000)][..], &[(16, 1000), (1018, 1000)][..]] {
+            let asked = match images {
+                [] => question(Reads::Choice, 1, 700, 1, 30),
+                images => question_over_images(Reads::Choice, images, 0, 1, 30),
+            };
+            let opener = asked.opener_tokens.unwrap();
+            // The width before the picture's end, or before the prompt's.
+            let read_up_to = images.last().map_or(asked.tokens.len() as u32, |&(begin, count)| begin + count);
+            let kept = (read_up_to - WIDTH) / PAGE * PAGE;
+            for tail in [6, 40, 63, 64, 300] {
+                let what = format!("{images:?}, {tail} tokens after the opener, the opener's page rides: {rides}");
+                let mut engine = Engine::new(SchedulerConfig { opener_page_rides_capture: rides, ..config(8) });
+                engine.ask(reasoning(&asked));
+                let read = engine.ask(read_after(&asked, tail));
+                let resumed = engine.resumed(read);
+                assert_eq!(resumed, if tail < WIDTH { kept } else { opener }, "{what}");
+                let (start, end) = *engine.chunks()[&read].last().unwrap();
+                assert!(end - start >= WIDTH, "{what}: its last chunk is {} tokens", end - start);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_question_beside_a_reasoned_one_over_the_same_images_reads_as_it_does_alone() {
+    let images: &[(u32, u32)] = &[(16, 300), (318, 200), (700, 700)];
+    let asked = question_over_images(Reads::Choice, images, 0, 1, 30);
+    let beside = question_over_images(Reads::Number, images, 0, 2, 20);
+    for chunk in [128, 2048] {
+        let mut engine = Engine::new(SchedulerConfig { serving_chunk_tokens: chunk, ..config(8) });
+        engine.ask(reasoning(&asked));
+        for input in [&beside, &asked] {
+            let id = engine.ask(input.clone());
+            assert!(engine.resumed(id) > 700, "it resumes inside the last picture");
+            assert_eq!(engine.reading(id), whole(input), "chunks of {chunk}: {:?}", engine.chunks()[&id]);
+        }
+    }
+}
+
+#[test]
+fn no_chunk_of_a_question_is_under_the_width_at_any_chunk_the_server_takes() {
+    // Pictures of 64 tokens and more, the fewest a picture is resized to, laid
+    // at random: a template's few tokens apart, or some text.
+    let mut state = 1032u64;
+    let mut draw = |least: u32, most: u32| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        least + ((state >> 33) as u32) % (most - least + 1)
+    };
+    for case in 0..300u32 {
+        let mut images = Vec::new();
+        let mut at = draw(3, 90);
+        for _ in 0..draw(1, 5) {
+            let count = draw(64, 260);
+            images.push((at, count));
+            at += count + if draw(0, 1) == 0 { 2 } else { draw(2, 150) };
+        }
+        let input = question_over_images(KINDS[case as usize % 3], &images, 0, case, draw(6, 90));
+        for (chunk, slots) in [(128, 8), (128, 0), (256, 8), (2048, 8)] {
+            let mut engine = Engine::new(SchedulerConfig { serving_chunk_tokens: chunk, ..config(slots) });
+            for pass in 0..2 {
+                let id = engine.ask(input.clone());
+                let chunks = &engine.chunks()[&id];
+                let what = format!("{images:?}, {} tokens, chunks of {chunk}, pass {pass}: {chunks:?}", input.tokens.len());
+                assert!(chunks.iter().all(|&(start, end)| (WIDTH..=chunk).contains(&(end - start))), "{what}");
+                assert_eq!(engine.reading(id), whole(&input), "{what}");
+            }
+        }
     }
 }
 
 #[test]
 fn a_backend_that_reads_every_width_alike_moves_no_cut() {
-    let mut engine = Engine::new(SchedulerConfig { prompt_route_tokens: 1, ..config(8) });
+    let mut engine = Engine::new(SchedulerConfig { gdn_prefill_min_tokens: 1, ..config(8) });
     let id = engine.ask(question(Reads::Choice, 1, 700, 1, 69));
     assert_eq!(engine.chunks()[&id], [(0, 640), (640, 704), (704, 769)]);
 }

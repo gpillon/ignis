@@ -838,7 +838,7 @@ fn scheduler_config_for_shape(
         kv_page_tokens,
         // GitHub #1032: every served model is a GDN hybrid on the one leaf.
         #[cfg(feature = "cuda")]
-        prompt_route_tokens: ignis_core::gdn_layer::prompt_route_tokens(),
+        gdn_prefill_min_tokens: ignis_core::gdn_layer::prefill_min_tokens(),
         max_sequence_tokens: shape.max_context,
         // ADR 0045: one home for the default cap, on both models' loads.
         default_max_tokens: shape.default_max_tokens,

@@ -168,6 +168,18 @@ fn scheduler(compute: Arc<dyn ignis_core::Compute>) -> ConcreteScheduler {
 /// A `--vision-enabled` server over `compute`, images acquired from `data:` URIs by
 /// the real processor.
 fn server_over(compute: Arc<dyn ignis_core::Compute>) -> Server {
+    server_on(scheduler(compute))
+}
+
+/// [`server_over`] at the served leaf's widths (GitHub #1032): KV pages of 64
+/// tokens, a chunk under 64 read by other kernels, and the 16 retained slots a
+/// load on the 5090 has.
+fn served_over(compute: Arc<dyn ignis_core::Compute>) -> Server {
+    let config = SchedulerConfig { model: MODEL.into(), kv_page_tokens: 64, gdn_prefill_min_tokens: 64, ..SchedulerConfig::default() };
+    server_on(ConcreteScheduler::with_config(SchedulerConfig { retained_slots: 16, ..config }, compute))
+}
+
+fn server_on(scheduler: ConcreteScheduler) -> Server {
     use ignis_server::media::{MediaAcquirer, MediaPolicy};
     let limits = ignis_artifact::vision::ProcessorOptions {
         min_pixels: 32 * 32,
@@ -177,7 +189,7 @@ fn server_over(compute: Arc<dyn ignis_core::Compute>) -> Server {
         max_raw_patches: 1 << 16,
         max_vision_tokens: 1 << 14,
     };
-    Server::new(Engine::new(Box::new(scheduler(compute))), Box::new(PartsTemplate))
+    Server::new(Engine::new(Box::new(scheduler)), Box::new(PartsTemplate))
         .with_request_timeout(std::time::Duration::from_secs(10))
         .with_media(Arc::new(MediaAcquirer::new(
             Arc::new(support::media::processor(limits.clone())),
@@ -532,16 +544,12 @@ async fn four_same_kind_questions_over_an_image_prefill_the_state_once() {
 
 #[tokio::test]
 async fn the_shortest_question_of_a_fan_out_claims_its_head_as_the_longest_does() {
-    // GitHub #1032: a question resumes only with the prompt route's width
-    // left to read, 64 rows on the served leaf, and the shortest has the
-    // least past the head they share.
+    // GitHub #1032: a question resumes only with 64 rows left to read, the
+    // width under which the served leaf reads in other bits, and the shortest
+    // has the least past the head they share.
     for words_of_state in 150..230 {
         let compute = Arc::new(MockCompute::new());
-        let scheduler = ConcreteScheduler::with_config(
-            SchedulerConfig { model: MODEL.into(), kv_page_tokens: 64, prompt_route_tokens: 64, ..SchedulerConfig::default() },
-            compute.clone(),
-        );
-        let app = Server::new(Engine::new(Box::new(scheduler)), Box::new(PartsTemplate)).app();
+        let app = served_over(compute.clone()).app();
         let asked: Vec<String> = [100, 2, 30, 1]
             .iter()
             .enumerate()
@@ -557,14 +565,51 @@ async fn the_shortest_question_of_a_fan_out_claims_its_head_as_the_longest_does(
             assert_eq!(resumed_at(&compute, request), head, "{words_of_state} words: question {request}");
         }
         let short = compute.prefill_calls().iter().flatten().filter(|job| job.readout.is_some() && job.tokens.len() < 64).count();
-        assert_eq!(short, 0, "{words_of_state} words: every answer is read off the prompt route");
+        assert_eq!(short, 0, "{words_of_state} words: no answer is read off a chunk under the width");
+    }
+}
+
+#[tokio::test]
+async fn a_short_question_over_a_picture_leaves_its_siblings_a_head_inside_it() {
+    // GitHub #1032: the text after the picture is shorter than the 64 tokens
+    // a question is left to read, so the head ends inside the picture, and no
+    // follower reads more of it than its last 127 tokens. Asked again, the
+    // first question resumes inside it too: a constrained decode from its own
+    // head, a readout from the fork the server sees the second time.
+    let picture = json!({"type": "image_url", "image_url": {"url": support::media::data_uri(&support::media::png(640, 480))}});
+    let state = JsonValue::Array(vec![text(&words("s", 38)), picture]);
+    for (kind, options) in [("noul", ""), ("number", r#","min":0,"max":99"#), ("scalar", "")] {
+        let compute = Arc::new(MockCompute::new());
+        let app = served_over(compute.clone()).app();
+        let asked: Vec<String> = [60, 2, 30, 1]
+            .iter()
+            .enumerate()
+            .map(|(n, &length)| {
+                format!(r#""q{n}":{{"type":"{kind}","instructions":"{}"{options}}}"#, words(&format!("q{n}w"), length))
+            })
+            .collect();
+        for pass in 0..3u64 {
+            let (status, body) = decide(&app, &format!(r#"{{"state":{state},"questions":{{{}}}}}"#, asked.join(","))).await;
+            assert_eq!(status, 200, "{kind}: {body}");
+            let jobs = compute.prefill_calls();
+            let picture = jobs[0][0].multimodal.as_ref().expect("the state's picture").media[0].token_span;
+            let (begin, end) = (picture.begin as u32, (picture.begin + picture.count) as u32);
+            for request in 4 * pass..4 * pass + 4 {
+                let resumed = resumed_at(&compute, request);
+                if request > 0 && (kind, request) != ("noul", 4) {
+                    assert!(begin < resumed && resumed + 2 * 64 > end, "{kind} {request} resumed at {resumed}, the picture at {begin}..{end}");
+                }
+                let last = jobs.iter().flatten().filter(|job| job.request == request).last().unwrap();
+                assert!(last.tokens.len() >= 64, "{kind} {request}: its last chunk is {} tokens", last.tokens.len());
+            }
+        }
     }
 }
 
 #[tokio::test]
 async fn a_head_that_would_end_inside_an_image_stops_before_it() {
-    // #193's rule, which a fan-out's head keeps like every other boundary: a
-    // shared prefix is whole pages and never half a picture. Here the image
+    // #193's rule, which a fan-out's head keeps like every other boundary on
+    // a backend that reads every chunk width alike. Here the image
     // spans a page boundary and the questions share one word after it, so the
     // head's page floor lands inside the image and walks back before it — and
     // every follower prefills the picture again.

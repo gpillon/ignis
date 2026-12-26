@@ -297,7 +297,8 @@ impl RequestInput {
     /// whatever is kept of it ([`crate::question_cuts::QuestionCuts`], GitHub
     /// #1032). A chat's answer held to a grammar or opened by a forced
     /// literal is none, nor is a reasoned question's reasoning, which
-    /// generates.
+    /// generates: it is only cut as one
+    /// ([`DecodeParams::question_reasoning`]).
     pub fn is_question(&self) -> bool {
         self.is_decision() || self.is_constrained()
     }
@@ -455,41 +456,16 @@ impl RequestInput {
     }
 
     /// The last whole-page boundary at or before `at` that a prefix of this
-    /// prompt may end at: the plain page floor, walked back out of any media
+    /// prompt ends at: the plain page floor, walked back out of any media
     /// item it would land inside (GitHub #193,
-    /// [`crate::vision::Multimodal::floor_outside_media`]).
+    /// [`crate::vision::Multimodal::floor_outside_media`]). A question's may
+    /// end inside one ([`crate::question_cuts::QuestionCuts`]).
     pub fn prefix_floor(&self, at: u32, page_tokens: u32) -> u32 {
         match &self.multimodal {
             Some(multimodal) => multimodal.floor_outside_media(at, page_tokens),
             None if page_tokens == 0 => 0,
             None => (at / page_tokens) * page_tokens,
         }
-    }
-
-    /// The last position at or before `at` where this prompt's state may be
-    /// kept: a question's by its `cuts` (GitHub #1032), and any other's in
-    /// whole pages outside every media item, never past what the request may
-    /// publish at all (GitHub #260). A head point holds back an attention
-    /// readout's tail, and a head published inside it would both be an entry
-    /// no head point can claim and cut this request's own reading chunk below
-    /// what the leaf can read. `publish_reach` is the whole prompt for every
-    /// request that holds nothing back.
-    pub fn kept_floor(&self, at: u32, page_tokens: u32, cuts: Option<&crate::question_cuts::QuestionCuts>) -> u32 {
-        match cuts {
-            Some(cuts) => cuts.floor(self, at),
-            None => {
-                let reach = u32::try_from(self.publish_reach()).unwrap_or(u32::MAX);
-                self.prefix_floor(at.min(reach), page_tokens)
-            }
-        }
-    }
-
-    /// Where this prompt's system block is kept as a retained prefix, in whole
-    /// pages, or 0 where none is ([`crate::request::Request::retained_prefix_point`]
-    /// says when): what a later prompt with the same block claims of it. `cuts`
-    /// are a question's ([`crate::question_cuts::QuestionCuts::of`]).
-    pub fn retained_block(&self, page_tokens: u32, cuts: Option<&crate::question_cuts::QuestionCuts>) -> u32 {
-        self.system_block_tokens.map_or(0, |block| self.kept_floor(block, page_tokens, cuts))
     }
 
     /// Whether a media item spans the generation opener's page floor
@@ -545,6 +521,11 @@ pub struct DecodeParams {
     /// of a turn with no answer. Inert on a scheduler configured without a
     /// close sequence.
     pub starts_in_reasoning: bool,
+    /// The generation is the reasoning of a reasoned question of `/v1/decide`
+    /// (GitHub #1032). Its read, and other questions over the same evidence,
+    /// resume from what its prompt leaves, so that prompt is cut as theirs
+    /// ([`crate::question_cuts::QuestionCuts`]).
+    pub question_reasoning: bool,
     /// The temperature a **permitted draw's probability** is read at (GitHub
     /// #1004): the share the drawn token holds of its step's set, which is
     /// what a constrained decode reports for each digit, computed from the
@@ -577,6 +558,7 @@ impl Default for DecodeParams {
             ignore_eos: false,
             thinking_budget: None,
             starts_in_reasoning: false,
+            question_reasoning: false,
             permitted_temperature: 1.0,
             measured: None,
         }

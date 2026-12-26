@@ -34,15 +34,15 @@ by default (`--reuse-prompt`).
   `config::arch::opener_page_rides_capture` decides, so the core reads no card; a request whose image spans that
   floor lends on any load
   ([the finding](../findings/2026-10-31-a-checkpoint-forms-when-an-image-spans-the-openers-page-floor.md)).
-- **A question's prompt is cut only where no cut moves a bit** (`crates/core/src/question_cuts.rs`): on whole KV
-  pages, and with the width at which the prompt kernels take over (`ignis_gdn_prompt_route_tokens`, 64 rows) left
-  before its end, whatever makes the cut: a point kept, one resumed from, an image, a chunk narrowed while others
-  write. A `number` or `scalar` step takes no checkpoint at its opener: no turn follows it, and it stood a few tokens
-  from the end. The price is up to 64 tokens more read again, and a prompt under two pages never kept. A chat keeps
-  its checkpoint: its next turn is worth more than its bits
+- **A question's prompt is cut by one rule, whatever is kept of it** (`crates/core/src/question_cuts.rs`). A cut is
+  either always made (between two images, and inside the last one, where alone a state is kept in an image), or falls
+  on a whole KV page with the width the prompt kernels start at (`ignis_gdn_prefill_min_tokens`) on both sides. A
+  `number` or `scalar` step takes no checkpoint at its opener, since no turn follows it. The price is less than two
+  such widths read again, of an image too, and a prompt shorter than that never kept. A chat keeps its checkpoint: its
+  next turn is worth more than its bits
   ([the finding](../findings/2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).
 - **A multimodal claim leaves one prompt token to prefill**, since only a prefill span gives the leaf its
-  `rope_delta` (#201), and no publish point ends inside a media item.
+  `rope_delta` (#201), and no publish point but a question's ends inside a media item.
 - **A blob is reused only under the load's blob identity** (`GLOSSARY.md`). Its content hash digests the container's
   directory, not the weights, so an in-place re-quantization under the same layout is the one hole
   (`a_rewritten_payload_alone_is_the_proxys_known_limit`); a payload digest in the container is open.

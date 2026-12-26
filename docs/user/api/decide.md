@@ -728,7 +728,7 @@ several sentences a two-part answer needs.
   labelled `choice` kept. From 0.12.2, on every model, one that finds them
   gone, their retained slot given up to other requests meanwhile or none free
   to keep them, answers its question with the error `locate_prefix_lost`:
-  read whole, the same prompt can give another `found`. 0.12.1 reads the
+  `found` was measured over a kept prompt alone. 0.12.1 reads the
   whole prompt there and answers, saying nothing. Retry it
   ([troubleshooting](../troubleshooting.md#a-locate-answers-locate_prefix_lost)).
   From 0.12.2 the questions of one request do not do this to each other,
@@ -747,9 +747,11 @@ several sentences a two-part answer needs.
   Qwen4-35B-A3B. **Answered all the same, from the whole prompt**: the heads'
   other readings, any on the 27B, the vote's among them, and a log's on
   Qwen4-35B-A3B; and the read of any question that reasoned first, whose
-  reasoning you have paid for. Read whole, such an answer can differ from the
-  one the same question gets when its prompt is still kept, and nothing in it
-  says so. From 0.12.2 the metric `ignis_decide_follower_steps_total` counts
+  reasoning you have paid for. Read whole, such an answer is from 0.12.2 the
+  one the same question gets when its prompt is still kept, but on the 27B
+  past 480 tokens of prompt, where it can differ and nothing in it says so
+  ([the same question asked again](#the-same-question-asked-again)). From
+  0.12.2 the metric `ignis_decide_follower_steps_total` counts
   both: `prefix="lost"` with `step="found"` is a refusal, with
   `step="reasoned"` an answer read whole, and with `step="reading"` a refusal
   for records on Qwen4-35B-A3B and an answer read whole elsewhere
@@ -966,14 +968,22 @@ What holds, on the same server started the same way:
 
 - **On Qwen4-35B-A3B**, a question read without a reasoning answers the same
   whatever was asked before, with the retained slots on or off, whatever the
-  context size.
+  context size. One exception is known: 2 of 24 questions over folded logs
+  read 0.0017 or less apart with the slots on and off.
 - **On the 27B**, so does one whose prompt is at most 480 tokens. A longer
   one repeats too as long as the server resumes it from the same place, which
   is the rule when the same requests come again. It may move where the server
-  resumes from another request's state, or reads the prompt whole: this model
-  computes a token's attention from its exact neighbours in the piece being
-  read, and from the compressed cache beyond them. On an array of 60 records
-  a sure answer moved by 0.003, and a doubtful one from 0.52 to 0.62.
+  resumes from another request's state, reads the prompt whole, or reads it
+  while other requests are writing: this model computes a token's attention
+  from its exact neighbours in the piece being read, and from the compressed
+  cache beyond them. On an array of 60 records a sure answer moved by 0.003,
+  and a doubtful one from 0.52 to 0.62.
+- **On the 27B, over an image** followed by a short text, a longer question
+  is read from one place in the image, kept or not, and so repeats. It moves
+  where the server resumes from text kept before the image: a `scalar`'s own
+  instructions, which another `scalar` leaves kept, moved its first digit's
+  probability from 0.59 to 0.89 over an image of 4,000 tokens, the answer the
+  same.
 - **On Flash-Next** a question repeats where the server resumes it from the
   same place, at any length. This is read from the code: it has not been
   measured.
@@ -984,13 +994,26 @@ What does not repeat:
 - **Two builds, two cards or two artifacts**, and a load whose settings change
   the arithmetic (the KV format, the prompt's precision): the same answer
   almost always, in other digits.
-- **An unreasoned question over several images, beside a reasoned one over
-  the same images**: it can resume from the state the reasoning left, cut at
-  another place.
 
-A question over an image rereads the image when it is asked again, unless 64
-tokens or more follow the picture's last whole page: the text after the image
-is usually shorter.
+**A question over an image keeps the image.** The state is kept inside it,
+at the last page with 64 tokens of the image left, and a question that resumes
+there reads those last 64 to 127 tokens again, then its own text: every
+question of a request but the first, a `number` or a `scalar` from its second
+ask, any other from the third question over the same `state`
+([what the server keeps](#keeping-a-state-for-later-requests)). Up to 0.12.1 a
+short question usually read the whole image each time. On the RTX 5090 at 450 W, over
+an image of 4,000 tokens (2,560 by 1,600 px):
+
+| Question, asked again | Qwen4-35B-A3B | 27B |
+|---|---|---|
+| `noul` or `choice` | 56 to 95 ms, 217 to 281 before | 76 to 98 ms, 344 to 378 before |
+| `number` or `scalar` | 85 to 165 ms, 80 to 148 before | 134 to 223 ms, 120 to 197 before |
+| four `noul` in one request | 225 to 247 ms, 897 to 960 before | 321 to 358 ms, 1,454 to 1,467 before |
+
+The server keeps the encoded image too, while the images asked meanwhile leave
+it room; encoding this one again adds about 0.35 s. With several images, one
+before the last is not kept part way: a `state` that adds an image to the one
+before it reads that one again, once.
 
 ## Keeping a state for later requests
 
@@ -1014,6 +1037,8 @@ server keeps it at points of its own:
 
 A fork or a marker changes no byte of the prompt and never what a request may
 reuse, which is matched by content: it only chooses where state is kept. Each
-point is rounded down to whole KV pages, leaves at least 64 tokens of every
-question it is for to read after it, and never ends inside an image, so one
-placed after a picture usually keeps the text before it.
+point is rounded down to whole KV pages. From 0.12.2 it leaves at least 64
+tokens of every question it is for to read after it, and may end inside the
+last image, at one place alone
+([above](#the-same-question-asked-again)); up to 0.12.1 it never ends inside
+an image, so one placed after a picture usually keeps the text before it.

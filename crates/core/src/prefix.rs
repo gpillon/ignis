@@ -277,12 +277,11 @@ impl PrefixCache {
     /// under it are still charged once. It is refused when it would cover
     /// nothing its parent does not.
     ///
-    /// `head` is the published head with its media (GitHub #193), and it is
-    /// also refused when the page floor lands **inside** a media item: half an
-    /// image's placeholders would be shared, and a claimant's prefill would
-    /// start in the middle of an item whose encode it never runs. The
-    /// scheduler never publishes there (`RequestInput::prefix_floor`); this is
-    /// the ledger refusing to record it if it ever did.
+    /// `head` is the published head with its media (GitHub #193). It may end
+    /// **inside** a media item, as a question's does (GitHub #1032): the key
+    /// commits to the whole item at its first placeholder, and a claimant
+    /// reads the rows left of it from the encoder's output, kept or made
+    /// again.
     pub fn register<'a>(
         &mut self,
         publisher: RequestId,
@@ -292,8 +291,8 @@ impl PrefixCache {
     ) -> Option<(PrefixId, u32)> {
         let head = head.into();
         let length = (head.tokens() / self.page_tokens) * self.page_tokens;
-        if length == 0 || head.splits_media(length) {
-            return None; // fewer than one page, or an image cut in two
+        if length == 0 {
+            return None; // fewer than one page
         }
         self.insert(publisher, head.key_at(length), length, gdn, parent, false)
     }
@@ -305,8 +304,8 @@ impl PrefixCache {
     /// same way when it would cover nothing its parent does not.
     ///
     /// Nothing else `register` asks of a head applies: the link is never
-    /// matched, so it carries no resumable GDN state, may cut a media item,
-    /// and is no duplicate of anything a prompt could claim.
+    /// matched, so it carries no resumable GDN state and is no duplicate of
+    /// anything a prompt could claim.
     pub fn register_link<'a>(
         &mut self,
         publisher: RequestId,
@@ -1600,19 +1599,17 @@ mod tests {
     }
 
     #[test]
-    fn a_prefix_never_ends_inside_an_image() {
-        // A 70-token head floors to 64, which is inside the image at 50..80:
-        // refused, rather than sharing half of a picture's placeholders.
+    fn a_prefix_that_ends_inside_an_image_is_claimed_by_that_image_alone() {
+        // A 70-token head floors to 64, which is inside the image at 50..80
+        // (GitHub #1032): its key commits to the whole picture.
         let mut cache = PrefixCache::new(16);
         let tokens = prompt96();
-        let items = [image(50, 30, 0xAA)];
-        let prompt = PromptContent::new(&tokens, &items);
-        assert!(cache.register(7, prompt.head(70), &gdn_boundary(0), None).is_none());
-        assert_eq!(cache.entry_count(), 0);
-        // Ending exactly where the image begins is a legal head, and so is
-        // ending past it.
-        assert!(cache.register(7, prompt.head(48), &gdn_boundary(0), None).is_some());
-        assert!(cache.register(7, prompt, &gdn_boundary(0), None).is_some());
+        let (mine, yours) = ([image(50, 30, 0xAA)], [image(50, 30, 0xBB)]);
+        let prompt = PromptContent::new(&tokens, &mine);
+        let (id, _) = cache.register(7, prompt.head(70), &gdn_boundary(0), None).unwrap();
+        assert!(cache.claim(&cache.keys(PromptContent::new(&tokens, &yours))).is_none());
+        let claim = cache.claim(&cache.keys(prompt)).unwrap();
+        assert_eq!((claim.id, claim.tokens), (id, 64));
     }
 
     #[test]

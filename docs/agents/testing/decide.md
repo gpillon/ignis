@@ -202,10 +202,13 @@ the server's.
 ## The same question asked again (GitHub #1032)
 
 `crates/server/tests/decide_repeats_gpu.rs` (`quick` tier) asks the twin set,
-arrays of 3 to 60 records, a fan-out of six lengths and a `locate` twice of a
-load that keeps what it read, and requires the first pass's answers of the
-second, bit for bit; then once of a load without retained slots, which reads
-every prompt whole. It loads the 27B (`IGNIS_ARTIFACT_27B`) and the two served
+arrays of 3 to 60 records, a fan-out of six lengths, every kind over a picture
+of 4,000 tokens and a `locate` twice of a load that keeps what it read, and
+requires the first pass's answers of the second, bit for bit; then once of a
+load without retained slots, which reads every prompt whole. The pictures are
+asked twice a pass, and their times printed: whole, then from a state kept
+inside the picture (one `scalar` over them is held on the 27B within a pass
+alone: the file says why). It loads the 27B (`IGNIS_ARTIFACT_27B`) and the two served
 Qwen4-35B-A3B files, both in `IGNIS_QWEN4_NVFP4_DIR`, at a context it names:
 the 27B's rope factor follows the context, and every answer the factor.
 Where a prompt is cut is held without a card, source by source, by
@@ -214,7 +217,9 @@ the leaf by `crates/core/tests/qwen4_resumed_prompt_gpu.rs`, run by hand.
 
 `tools/decide-repeats/decide_repeats.py` compares two builds of the server on
 the three files, start against start: answers between passes, how many are
-right, time a question, and whether the proposed temperature still fits
+right, and the time of each kind on text, pictures and a large picture; a run
+short of anything is an error by name. Its tests need no card
+(`python tools/decide-repeats/test_decide_repeats.py`)
 ([what it was written for](../../findings/2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).
 
 ## The pointing scenes and the `locate` questions (GitHub #1021)

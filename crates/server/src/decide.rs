@@ -4729,6 +4729,7 @@ async fn render_reasoned(
         .map_err(|message| Refusal::new("malformed_request", message))?;
     let params = ignis_core::types::DecodeParams {
         starts_in_reasoning: template.decoder_starts_in_reasoning(&thinking),
+        question_reasoning: true,
         ..params
     };
     let crate::api::PreparedRequest { input, model, prompt_tokens, media, part_ends, .. } =
@@ -4840,7 +4841,8 @@ fn place_reuse_boundaries(
     }
     let prompts: Vec<&ignis_core::types::RequestInput> = asked.iter().map(|&i| &rendered[i].input).collect();
     // GitHub #1032: no further than the last position every one of them may
-    // resume from, so the shortest question claims it as the longest does.
+    // resume from, so the shortest question claims it as the longest does,
+    // inside a picture where the text after it is shorter than that.
     let engine = server.active().text_engine().clone();
     let common = crate::reuse::common_head(&prompts);
     let head = prompts.iter().map(|input| engine.kept_floor(input, common)).min().unwrap_or(0);
@@ -4854,25 +4856,32 @@ fn place_reuse_boundaries(
 
 /// Keep each reasoned question's reasoning prompt for the prompt its answer
 /// is read at, which begins with it (GitHub #1002), until the request is
-/// done: a **reuse boundary** at its end, or at its generation opener where
-/// the template says where that is (GitHub #1003), of a fan-out's lifetime,
-/// so the read prefills only the reasoning and what follows it — an image in
-/// the state included. `None` when no question reasons.
+/// done: a **reuse boundary** at the end of what it asks ([`asked_tokens`]),
+/// of a fan-out's lifetime, so the read prefills only the reasoning and what
+/// follows it, and past an image in the state no more than its last rows. The
+/// reasoning captures a checkpoint at that end too, which a read long enough
+/// to resume there claims in its place (GitHub #1032). `None` when no question
+/// reasons.
 fn keep_reasoning_prompts(server: &crate::Server, rendered: &mut [Rendered]) -> Option<FanOutEnd> {
     if rendered.iter().all(|ready| ready.reasoned.is_none()) {
         return None;
     }
     let owner = server.next_fan_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for ready in rendered.iter_mut().filter(|ready| ready.reasoned.is_some()) {
-        let tokens = u32::try_from(ready.input.tokens.len()).unwrap_or(u32::MAX);
-        // GitHub #1003: at its generation opener where the template says
-        // where it is. The reasoning, which generates, captures a checkpoint
-        // there, and a boundary past it on the page after would fall in the
-        // chunk that captures, which the scheduler cuts at one point only.
-        let at = ready.input.opener_tokens.filter(|&opener| opener > 0 && opener < tokens).unwrap_or(tokens);
+        let at = asked_tokens(&ready.input);
         ready.input.reuse_boundaries.push(ignis_core::types::ReuseBoundary::fan_out(at, owner));
     }
     Some(FanOutEnd { engine: server.active().text_engine().clone(), owner })
+}
+
+/// Where what a reasoning's prompt `input` asks ends: at its generation opener
+/// where the template says where that is (GitHub #1003), else at its end. The
+/// reasoning, which generates, captures a checkpoint at the opener, and a
+/// boundary past it on the page after would fall in the chunk that captures,
+/// which the scheduler cuts at one point only.
+fn asked_tokens(input: &ignis_core::types::RequestInput) -> u32 {
+    let tokens = u32::try_from(input.tokens.len()).unwrap_or(u32::MAX);
+    input.opener_tokens.filter(|&opener| opener > 0 && opener < tokens).unwrap_or(tokens)
 }
 
 /// The **observed fork** (GitHub #270): each question whose `state` begins
@@ -5356,21 +5365,19 @@ fn kept_block(engine: &crate::engine::Engine, input: &ignis_core::types::Request
     }
 }
 
-/// Up to where `input`, a reasoning's prompt, holds the evidence its read
-/// claims: past its last image (with no opener to capture at, the last whole
-/// page its end leaves outside it), else its system block, else — a state of
-/// text parts — its opener's page. 0 where `engine` keeps none of it.
+/// Up to where `input`, a reasoning's prompt, is kept for its read with the
+/// evidence in it ([`keep_reasoning_prompts`]), and no further than that
+/// evidence goes: its last image, else its system block. 0 where `engine`
+/// keeps none of it.
 fn kept_reasoning(engine: &crate::engine::Engine, input: &ignis_core::types::RequestInput) -> u32 {
     if engine.retained_prefix_slots() == 0 {
         return 0;
     }
+    let kept = engine.kept_floor(input, asked_tokens(input));
     let media = input.multimodal.as_ref().and_then(|multimodal| multimodal.media.last());
     match (media, kept_block(engine, input)) {
-        (Some(_), _) if input.opener_tokens.is_none() => {
-            input.prefix_floor(u32::try_from(input.publish_reach()).unwrap_or(u32::MAX), engine.kv_page_tokens())
-        }
-        (Some(item), _) => u32::try_from(item.token_span.begin + item.token_span.count).unwrap_or(u32::MAX),
-        (None, 0) => input.opener_tokens.map_or(0, |opener| input.prefix_floor(opener, engine.kv_page_tokens())),
+        (Some(item), _) => kept.min(u32::try_from(item.token_span.begin + item.token_span.count).unwrap_or(u32::MAX)),
+        (None, 0) => kept,
         (None, block) => block,
     }
 }
@@ -5786,7 +5793,7 @@ fn no_image() -> Answer {
 fn prefix_lost(collect: Collect<'_>) -> Answer {
     let message = match collect {
         Collect::RowsOnPrefix { .. } => "this `locate`'s reading found the prefix its content-free baseline kept gone (its retained slot was given up meanwhile, or none was free to keep it), so it read its whole prompt, a reading this kind was not measured to hold under on this file; retry",
-        _ => "the step this `locate` reads its `found` from found the prompt its labelled `choice` kept gone (its retained slot was given up to another request meanwhile, or none was free to keep it), and a whole prompt reads otherwise than a kept one; retry",
+        _ => "the step this `locate` reads its `found` from found the prompt its labelled `choice` kept gone (its retained slot was given up to another request meanwhile, or none was free to keep it), and `found` was measured over a kept prompt alone; retry",
     };
     failed("locate_prefix_lost", message.to_owned())
 }

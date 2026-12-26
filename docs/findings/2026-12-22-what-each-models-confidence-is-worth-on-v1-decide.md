@@ -15,7 +15,8 @@
   [A reasoned decision on the entailment set](2026-12-22-a-reasoned-decision-on-the-entailment-set.md),
   [A constrained decode says no value](2026-12-22-a-constrained-decode-says-no-value.md)
 - Superseded by: none
-- Corrected by: [GitHub #1004](https://github.com/gpillon/ignis/issues/1004)
+- Corrected by: [GitHub #1004](https://github.com/gpillon/ignis/issues/1004), [GitHub #1032](https://github.com/gpillon/ignis/issues/1032),
+  [a decision asked again answers in the same bits](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)
 - Summary: RTX 5090, read under hidden: Qwen4-35B-A3B's authored answers at 0.9+ are wrong 8 of 121 (NVFP4), 10 of 130 (trellis), 2 of 75 and 103 at a temperature of 2.5; the 27B none of 106; its order turns 31 of 144 choices.
 
 ## Question

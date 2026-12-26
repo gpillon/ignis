@@ -1237,10 +1237,10 @@ pub trait Scheduler: Send {
         crate::KV_PAGE_TOKENS
     }
 
-    /// The fewest rows a prefill chunk runs on the model's prompt route
+    /// The fewest rows of a prefill chunk on the GDN's prefill kernels
     /// (GitHub #1032, [`crate::question_cuts::QuestionCuts`]): 1 from a
     /// scheduler whose backend reads every width alike (the default).
-    fn prompt_route_tokens(&self) -> u32 {
+    fn gdn_prefill_min_tokens(&self) -> u32 {
         1
     }
 

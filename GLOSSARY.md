@@ -1079,8 +1079,12 @@ description, which the next turn does not share. A decision's `number` or
 **Question cut**:
 A position where the prompt of a question (a **decision** or a step of its
 **constrained decode**) may end a prefill chunk, a kept state included: on a
-whole KV page, with 64 tokens or more of it left, so that where the cuts fall
-moves no bit of the answer (ADR 0029).
+whole KV page, with as much of the prompt left as the prompt kernels take a
+chunk from. Such a cut moves no bit of the answer on Qwen4-35B-A3B, nor on
+the 27B in a prompt of at most 480 tokens. Some are made whatever is kept,
+which moves nothing on any model: one inside the last image, the only place a
+state is kept in one, and one between two images, off the page where none
+begins between them (ADR 0029).
 
 **Retained prefix**:
 A **shared prefix** kept alive with no claimant, so a later, non-concurrent

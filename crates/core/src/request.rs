@@ -19,6 +19,7 @@
 use crate::admission::AdmissionResources;
 use crate::gdn::GdnState;
 use crate::prefix::PrefixId;
+use crate::question_cuts::{KeptPoints, QuestionCuts};
 use crate::types::{
     BackfillClass, BoundaryLifetime, ComputeError, LaneId, PrefillQueue, RequestClass, RequestId,
     RequestInput, RequestState, ReuseBoundary, SpecCounters, TokenId,
@@ -61,7 +62,9 @@ pub enum CaptureLink {
     #[default]
     None,
     /// The load's opener page rides the capture (#306, #508,
-    /// [`crate::SchedulerConfig::opener_page_rides_capture`]): the
+    /// [`crate::SchedulerConfig::opener_page_rides_capture`]), or the request
+    /// is a question's reasoning, which keeps its prompt for its read at a
+    /// reuse boundary rather than at that floor (GitHub #1032): the
     /// request publishes nothing at its floor, so its `publish_tokens` is 0,
     /// and the capture lends the pages instead.
     OpenerPageRides,
@@ -271,10 +274,10 @@ pub struct Request {
     /// [`Request::publish_point`], which also answers whether this request
     /// publishes at all.
     pub publish_tokens: u32,
-    /// Where a question's prompt may be cut (GitHub #1032), set at submit:
-    /// `None` for any other request, and on a load whose backend reads every
-    /// chunk width alike.
-    pub cuts: Option<crate::question_cuts::QuestionCuts>,
+    /// Where a question's prompt, or its reasoning's, may be cut (GitHub
+    /// #1032), set at submit: `None` for any other request, and on a load
+    /// whose backend reads every chunk width alike.
+    pub cuts: Option<QuestionCuts>,
     /// Whether, and why, this request's capture hands the whole pages below
     /// its generation opener over as a **pages-only link** (ADR 0029,
     /// GitHub #306) instead of a chained prefix published
@@ -531,6 +534,7 @@ impl Request {
         let structural = [self.retained_prefix_point(page_tokens), self.publish_tokens];
         self.predicted_boundaries(page_tokens)
             .map(|boundary| boundary.tokens)
+            .chain([self.own_head()])
             .chain(structural.into_iter().filter(move |_| !gated))
             .filter(move |&at| !lender && at > shared)
     }
@@ -560,16 +564,19 @@ impl Request {
     /// Every **reuse boundary** this request publishes a shared prefix at
     /// (GitHub #270, ADR 0029), ascending: the system block's
     /// ([`Request::retained_prefix_point`], kept until the device needs the
-    /// room) and every one the server predicted, each floored as the block
-    /// is ([`Request::predicted_boundaries`]). Two that land on one position
-    /// are one boundary with the longer lifetime — one cut, one slot.
+    /// room), every one the server predicted, each floored as the block
+    /// is ([`Request::predicted_boundaries`]), and a constrained decode's own
+    /// head ([`Request::own_head`]). Two that land on one position are one
+    /// boundary with the longer lifetime — one cut, one slot.
     ///
     /// A property of the prompt, not of what the request holds, for the reason
     /// [`Request::retained_prefix_point`] is one: the registration asks it what
     /// the head it just published is kept for.
     pub fn reuse_boundaries(&self, page_tokens: u32) -> Vec<ReuseBoundary> {
         let block = ReuseBoundary::retained(self.retained_prefix_point(page_tokens));
-        let mut out: Vec<ReuseBoundary> = std::iter::once(block)
+        let own = ReuseBoundary::retained(self.own_head());
+        let mut out: Vec<ReuseBoundary> = [block, own]
+            .into_iter()
             .chain(self.predicted_boundaries(page_tokens))
             .filter(|boundary| boundary.tokens > 0)
             .collect();
@@ -580,18 +587,21 @@ impl Request {
         out
     }
 
-    /// The boundaries the server predicted, where they are actually cut: each
-    /// capped at the publish reach (GitHub #238), floored to whole KV pages and
-    /// walked back out of any media item it lands inside (GitHub #193), and a
-    /// question's to where a cut moves none of its bits (GitHub #1032) — the
-    /// system block's own treatment ([`RequestInput::kept_floor`]). One that
-    /// lands on 0 is none.
+    /// Where a constrained decode's own head is kept for the same question
+    /// asked again, 0 for any other request (GitHub #1032): the retained slot
+    /// a checkpoint at its opener would take, which would move its bits.
+    fn own_head(&self) -> u32 {
+        if self.input.is_constrained() { self.publish_tokens } else { 0 }
+    }
+
+    /// The boundaries the server predicted, where they are actually cut
+    /// ([`KeptPoints::boundary`]). One that lands on 0 is none.
     fn predicted_boundaries(&self, page_tokens: u32) -> impl Iterator<Item = ReuseBoundary> + '_ {
         self.input
             .reuse_boundaries
             .iter()
             .map(move |b| ReuseBoundary {
-                tokens: self.input.kept_floor(b.tokens, page_tokens, self.cuts.as_ref()),
+                tokens: self.kept_points(page_tokens).boundary(b),
                 ..*b
             })
             .filter(|boundary| boundary.tokens > 0)
@@ -622,10 +632,10 @@ impl Request {
     ///   so there is nothing to publish there. The request falls back to
     ///   #186's opener page and takes its prompt checkpoint as before;
     /// - **an image starts in the block's first page** — the boundary never
-    ///   ends inside a media item's placeholders (GitHub #193), so it walks
-    ///   back to the page holding the item's first one, and that can be
-    ///   page 0. A system block carries no images today; this is the rule
-    ///   holding if one ever does.
+    ///   ends inside a media item's placeholders (GitHub #193) but on a
+    ///   question (GitHub #1032), so it walks back to the page holding the
+    ///   item's first one, and that can be page 0. A system block carries no
+    ///   images today; this is the rule holding if one ever does.
     ///
     /// Unlike [`Request::publish_point`] this is a property of the *prompt*,
     /// not of what the request is currently holding, so it stays answerable
@@ -633,7 +643,12 @@ impl Request {
     /// I just published the retained one?" instead of re-deriving a condition
     /// that could disagree with the one the chunk was cut at.
     pub fn retained_prefix_point(&self, page_tokens: u32) -> u32 {
-        self.input.retained_block(page_tokens, self.cuts.as_ref())
+        self.kept_points(page_tokens).block()
+    }
+
+    /// Where this request's prompt is kept for others.
+    pub fn kept_points(&self, page_tokens: u32) -> KeptPoints<'_> {
+        KeptPoints { input: &self.input, page_tokens, cuts: self.cuts.as_ref() }
     }
 
     /// The **capture point** (GitHub #186, ADR 0029): the prefill position at

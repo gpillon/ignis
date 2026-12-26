@@ -754,8 +754,8 @@ async fn a_records_array_under_one_page_is_answered_each_time_and_never_counted_
     }
 }
 
-/// GitHub #1032: on a load as it serves, with 64-token pages and a prompt
-/// route of 64 rows, every step claims what the one before it kept, however
+/// GitHub #1032: on a load as it serves, with 64-token pages and a chunk under
+/// 64 rows read by other kernels, every step claims what the one before it kept, however
 /// short its own turn is and wherever its evidence ends in a page. The
 /// evidence is kept where any question over it can resume, so none is
 /// refused as lost, one that reasons first included.
@@ -772,7 +772,7 @@ async fn a_step_of_any_length_claims_what_the_one_before_it_kept_at_the_served_w
             SchedulerConfig {
                 model: "test-model".into(),
                 kv_page_tokens: 64,
-                prompt_route_tokens: 64,
+                gdn_prefill_min_tokens: 64,
                 kv_capacity_pages: 1_000_000,
                 ..SchedulerConfig::default()
             },

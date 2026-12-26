@@ -1,7 +1,7 @@
 # A Qwen4-35B-A3B prompt whose last chunk is under 64 rows reads otherwise than the same prompt whole: a decision's answer moves with what the host's retained slots hold
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-25
 - Last verified: 2026-12-25
 - Scope: kernel / the gated delta net's prompt route (`kernel/src/gdn_prefill.h`, `kernel/src/flash_next/gdn.cu`) and
@@ -13,7 +13,9 @@
   [what each model's confidence is worth](2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md),
   [a request's own questions took each other's kept prompts](2026-12-24-a-requests-own-questions-took-each-others-kept-prompts.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B: a last chunk under 64 rows takes the GDN's recurrent kernel and moves the logits by 0.5 to 4.8; retained slots decide whether a decision is cut there. Kept state is exact, and no run is nondeterministic
+- Corrected by: [GitHub #1032](https://github.com/gpillon/ignis/issues/1032),
+  [a decision asked again answers in the same bits](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)
+- Summary: RTX 5090, Qwen4-35B-A3B: a last chunk under 64 rows takes the GDN's recurrent kernel and moves the logits by 0.5 to 4.8; retained slots cut decisions there until #1032, none since. Kept state is exact, no run nondeterministic
 
 ## Question
 
@@ -96,6 +98,9 @@ Observed:
    one token, so its last chunk is usually under 64 rows; a constrained decode (`number`, `scalar`) also takes a
    checkpoint at its opener, about 5 rows from the end. Neither cut is made when the prefix is held already in another
    form, when no slot is free, or with the slots off.
+   *2026-12-26: no longer so. Since GitHub #1032 a decision's last chunk always holds 64 rows or more and a constrained
+   decode takes no such checkpoint, whatever the slots hold
+   ([what it reads since](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).*
 4. **It is one cause for the three observations.** Holding every last chunk to 64 rows and refusing that checkpoint
    leaves no answer that moves between passes; the context's size moved nothing once the tail was held.
 5. The trellis file has it too, a little smaller; the NVFP4 file is not special.

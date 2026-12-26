@@ -171,7 +171,7 @@ fn a_prompt_cut_at_a_page_reads_as_the_whole_when_its_tail_is_a_page_or_more() {
             if !same(&cut, &claimed) {
                 failures.push(format!("{what}: a claimed prefix reads otherwise than the cut that made it"));
             }
-            if tail >= ignis_core::gdn_layer::prompt_route_tokens() as usize && !same(&whole, &cut) {
+            if tail >= ignis_core::gdn_layer::prefill_min_tokens() as usize && !same(&whole, &cut) {
                 failures.push(format!("{what}: a tail on the prompt's routes moves the bits"));
             }
         }

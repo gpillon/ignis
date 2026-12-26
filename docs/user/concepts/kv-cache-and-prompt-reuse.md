@@ -213,7 +213,10 @@ Qwen4-35B-A3B and 16,384 on the 27B), so a tie always goes to the tier above.
   greedy text can change where two tokens are nearly tied.
 - **A reused request may differ in the last bit.** A reused request and a cold
   prefill split their chunks differently, so they can diverge at near-ties of
-  the model's own choice.
+  the model's own choice. A question of `/v1/decide` is the exception from
+  0.12.2: it is cut only where its answer stays the same to the last digit, on
+  Qwen4-35B-A3B at any length and on the 27B up to 480 tokens
+  ([the same question asked again](../api/decide.md#the-same-question-asked-again)).
 
 ## When reuse misses
 
@@ -274,8 +277,12 @@ retained tokens:
   without drafting, since the model verifies every draft; only the drafter's
   window and the reuse of the saved prompt are lost. The same file reuses
   everything as before.
-- **An image inside the matched part.** A prefix never ends inside an image; it
-  walks back to before it, and an image's identity is part of the match. The
+- **An image inside the matched part.** A chat's prefix never ends inside an
+  image; it walks back to before it. A `/v1/decide` question's may end inside
+  the last one from 0.12.2, 64 to 127 tokens before its end: those are read
+  again, from the image's encoding, made again if it is no longer kept
+  ([what it costs](../api/decide.md#the-same-question-asked-again)). Either
+  way an image's identity is part of the match. The
   prompt checkpoint at the opener still forms after a picture, even when a
   short question puts the opener in the picture's last KV page, so an
   identical repeat and the conversation's next turn resume there. A

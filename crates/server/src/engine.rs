@@ -48,6 +48,7 @@ use crate::media::MediaStats;
 use crate::metrics::Metrics;
 use ignis_core::chain_timing::{self, Part};
 use ignis_core::flash_next_counters::FlashNextCounterSource;
+use ignis_core::question_cuts::{KeptPoints, QuestionCuts};
 use crate::telemetry::{
     CancelCause, IntervalCounters, IntervalStatsProvider, SystemClock, Telemetry, TelemetryClock,
 };
@@ -202,9 +203,9 @@ pub struct Engine {
     /// one KV page (GitHub #1025), captured the same way.
     retained_prefix_slots: u32,
     kv_page_tokens: u32,
-    /// The scheduler's prompt route width (GitHub #1032), captured the same
+    /// The width of the GDN's prefill kernels (GitHub #1032), captured the same
     /// way.
-    prompt_route_tokens: u32,
+    gdn_prefill_min_tokens: u32,
     /// The content hash of the artifact the backend runs on (GitHub #260),
     /// captured the same way: what the pointing head is keyed on.
     artifact: ignis_core::ArtifactHash,
@@ -290,7 +291,7 @@ impl Clone for Engine {
             prefill_chunk_solo: self.prefill_chunk_solo,
             retained_prefix_slots: self.retained_prefix_slots,
             kv_page_tokens: self.kv_page_tokens,
-            prompt_route_tokens: self.prompt_route_tokens,
+            gdn_prefill_min_tokens: self.gdn_prefill_min_tokens,
             artifact: self.artifact,
             commands: Arc::clone(&self.commands),
             facts: self.facts.clone(),
@@ -341,7 +342,7 @@ impl Engine {
         let prefill_chunk_solo = scheduler.prefill_chunk_solo();
         let retained_prefix_slots = scheduler.retained_prefix_slots();
         let kv_page_tokens = scheduler.kv_page_tokens();
-        let prompt_route_tokens = scheduler.prompt_route_tokens();
+        let gdn_prefill_min_tokens = scheduler.gdn_prefill_min_tokens();
         let artifact = scheduler.artifact();
         let (command_tx, command_rx) = std_mpsc::channel();
         let commands = Arc::new(command_tx);
@@ -372,7 +373,7 @@ impl Engine {
                 prefill_chunk_solo,
                 retained_prefix_slots,
                 kv_page_tokens,
-                prompt_route_tokens,
+                gdn_prefill_min_tokens,
                 artifact,
                 commands,
                 facts: facts_tx,
@@ -445,28 +446,22 @@ impl Engine {
         self.kv_page_tokens
     }
 
-    /// The fewest rows of a prefill chunk on the model's prompt route
-    /// ([`Scheduler::prompt_route_tokens`], GitHub #1032): how much of its
-    /// prompt every question is left to read past what is kept for it.
-    pub fn prompt_route_tokens(&self) -> u32 {
-        self.prompt_route_tokens
-    }
-
     /// The last position at or before `at` where this engine keeps `input`'s
-    /// state, by the scheduler's own rule
-    /// ([`ignis_core::types::RequestInput::kept_floor`]); 0 for none.
+    /// state; 0 for none.
     pub fn kept_floor(&self, input: &ignis_core::types::RequestInput, at: u32) -> u32 {
-        input.kept_floor(at, self.kv_page_tokens, self.cuts(input).as_ref())
+        self.kept_points(input, |points| points.floor(at))
     }
 
-    /// Where this engine keeps `input`'s system block, by the scheduler's own
-    /// rule ([`ignis_core::types::RequestInput::retained_block`]); 0 for none.
+    /// Where this engine keeps `input`'s system block; 0 for none.
     pub fn retained_block(&self, input: &ignis_core::types::RequestInput) -> u32 {
-        input.retained_block(self.kv_page_tokens, self.cuts(input).as_ref())
+        self.kept_points(input, |points| points.block())
     }
 
-    fn cuts(&self, input: &ignis_core::types::RequestInput) -> Option<ignis_core::question_cuts::QuestionCuts> {
-        ignis_core::question_cuts::QuestionCuts::of(input, self.kv_page_tokens, self.prompt_route_tokens)
+    /// Ask where this engine keeps `input`'s prompt, by the scheduler's own
+    /// rule.
+    fn kept_points(&self, input: &ignis_core::types::RequestInput, ask: impl FnOnce(KeptPoints<'_>) -> u32) -> u32 {
+        let cuts = QuestionCuts::of(input, self.kv_page_tokens, self.gdn_prefill_min_tokens);
+        ask(KeptPoints { input, page_tokens: self.kv_page_tokens, cuts: cuts.as_ref() })
     }
 
     /// The content hash of the artifact this engine's backend runs on
@@ -2125,7 +2120,7 @@ mod tests {
             prefill_chunk_solo: None,
             retained_prefix_slots: 0,
             kv_page_tokens: ignis_core::KV_PAGE_TOKENS,
-            prompt_route_tokens: 1,
+            gdn_prefill_min_tokens: 1,
             commands: Arc::new(command_tx),
             facts: consumer_tx.clone(),
             counters,
@@ -2209,7 +2204,7 @@ mod tests {
             prefill_chunk_solo: None,
             retained_prefix_slots: 0,
             kv_page_tokens: ignis_core::KV_PAGE_TOKENS,
-            prompt_route_tokens: 1,
+            gdn_prefill_min_tokens: 1,
             commands: Arc::new(command_tx),
             facts: consumer_tx.clone(),
             counters,

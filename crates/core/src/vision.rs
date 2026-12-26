@@ -449,7 +449,10 @@ impl Multimodal {
     /// does. The boundary walks back to the page holding the item's first
     /// placeholder rather than being refused: the head before the image is
     /// still the history every sibling shares, whatever picture it sent. A
-    /// boundary exactly at an item's first placeholder is outside it.
+    /// boundary exactly at an item's first placeholder is outside it. A
+    /// question's state is kept inside an item too (GitHub #1032,
+    /// [`crate::question_cuts::QuestionCuts`]): the text after its picture is
+    /// usually too short to keep any outside it.
     pub fn floor_outside_media(&self, at: u32, page_tokens: u32) -> u32 {
         if page_tokens == 0 {
             return 0;

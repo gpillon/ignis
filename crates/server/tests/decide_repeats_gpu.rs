@@ -3,7 +3,8 @@
 //!
 //! The twin set (`fixtures/twins/`, over texts and images, every kind asked),
 //! a `choice` over arrays of one page to twenty, six questions of six lengths
-//! over one of those arrays, and a `locate` over it, asked of the 27B and of
+//! over one of those arrays, a `locate` over it, and every kind over a picture
+//! of 4,000 tokens, asked of the 27B and of
 //! both served Qwen4-35B-A3B files, each loaded the way `main` loads it
 //! (`load::prepare_model` then `load::load_model`) under `--profile rtx5090`:
 //! once with nothing kept, then again over what the requests before left.
@@ -11,13 +12,21 @@
 //! included, and the load must have resumed from what it kept, or the pass
 //! would have shown nothing.
 //!
+//! The pictures are asked twice a pass ([`over_pictures`]): with nothing kept,
+//! with the state the first ask had the server keep, inside the picture, and
+//! then resumed from there, the encoder's output at hand in a request and made
+//! again between two pictures its pool has no room for both of. All four
+//! readings are the same but one kind's on the 27B ([`LARGE_SCALAR`]), and
+//! their times are printed.
+//!
 //! Then once more of a load with no slot (not the NVFP4 file, for the quick
 //! tier's time), which reads every prompt whole: the same answers again, on
-//! the 27B for the prompts of [`WHOLE_ON_THE_27B`] tokens or fewer. A longer
-//! one's answer there moves with where its cut falls: a chunk of the 27B's
-//! reads its own keys as it computed them and those more than 512 before it
-//! from the KV codec, where one of Qwen4-35B-A3B's reads each as the row's
-//! position has it (GitHub #891).
+//! the 27B for the prompts of [`WHOLE_ON_THE_27B`] tokens or fewer and for the
+//! large pictures, which a prompt is always cut in at the place its state is
+//! kept at. Another longer one's answer there moves with where its cut falls:
+//! a chunk of the 27B's reads its own keys as it computed them and those more
+//! than 512 before it from the KV codec, where one of Qwen4-35B-A3B's reads
+//! each as the row's position has it (GitHub #891).
 //!
 //! What cuts a prompt is held on the CPU
 //! (`crates/core/tests/core_cpu/question_cuts.rs`), and that a cut there moves
@@ -34,7 +43,7 @@
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
@@ -47,6 +56,8 @@ use tower::ServiceExt;
 
 #[path = "support/decide_arms.rs"]
 mod decide_arms;
+#[path = "support/media.rs"]
+mod media;
 
 /// A prompt of this many tokens the 27B reads in the same bits however it is
 /// cut: its attention splits a row's keys from 481 on, by the chunk's width
@@ -98,6 +109,69 @@ fn asks() -> Vec<(String, String)> {
     asks
 }
 
+/// A picture of 2,560 by 1,600 pixels, 4,000 tokens, as a content part:
+/// squares of three colours over a graded ground, `seed` moving them.
+fn picture(seed: usize) -> String {
+    let (width, height, side) = (2560, 1600, 200);
+    let mut pixels: Vec<u8> = (0..height)
+        .flat_map(|y| (0..width).flat_map(move |x| [235 - (x / 40) as u8, 235 - (y / 40) as u8, 200 + ((x + y) / 100) as u8]))
+        .collect();
+    for n in 0..11 {
+        let (left, top) = ((n * 7 + seed) % 12 * 210 + 5, (n * 5 + seed * 3) % 7 * 225 + 5);
+        for y in top..top + side {
+            for x in left..left + side {
+                pixels[3 * (y * width + x)..][..3].copy_from_slice(&[[200, 30, 30], [30, 60, 200], [20, 140, 60]][n * n % 3]);
+            }
+        }
+    }
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+    format!(r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#, media::data_uri(&png))
+}
+
+/// What begins the name of a request over a picture of 4,000 tokens.
+const LARGE: &str = "a large picture";
+
+/// Its instructions alone fill a page, which any other `scalar` leaves kept: the
+/// first reading of a pass resumes from there or from nothing, and on the 27B a
+/// prompt of that length moves with that (below). Held there within a pass.
+const LARGE_SCALAR: &str = "a large picture, a scalar";
+
+/// Every kind over one large picture, short questions beside a long one, then
+/// a question over another, which takes the first one's place in the encoder's
+/// pool, and one over two pictures. All of them twice, in that order. The
+/// long question ends under two widths past the picture, where the prompt's
+/// one kept state is inside it.
+fn over_pictures() -> Vec<(String, String)> {
+    let (one, other) = (picture(0), picture(5));
+    let small = format!(r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#, media::data_uri(&media::png(640, 480)));
+    let ask = |what: &str, state: &str, questions: &str| {
+        (format!("{LARGE}, {what}"), format!(r#"{{"state":[{state}],"questions":{{{questions}}}}}"#))
+    };
+    let red = r#""q":{"type":"noul","instructions":"Is any square red?"}"#;
+    let long = "Look at every square before you answer. ".repeat(4);
+    let asks = [
+        ask("a noul", &one, red),
+        ask("a choice", &one, r#""q":{"type":"choice","instructions":"Which colour has the most squares?","criteria":{"red":null,"blue":null,"green":null}}"#),
+        ask("a number", &one, r#""q":{"type":"number","instructions":"How many squares are there?"}"#),
+        ask("a scalar", &one, r#""q":{"type":"scalar","instructions":"How much of the picture do the squares cover?"}"#),
+        ask("a point", &one, r#""q":{"type":"point","instructions":"the red square nearest the top"}"#),
+        ask(
+            "four together",
+            &one,
+            &format!(
+                r#""a":{{"type":"noul","instructions":"{long}Do two squares touch?"}},"b":{{"type":"noul","instructions":"Is any square blue?"}},"c":{{"type":"noul","instructions":"Yellow?"}},"d":{{"type":"noul","instructions":"Is the ground darker at the right than at the left?"}}"#
+            ),
+        ),
+        ask("another one", &other, red),
+        ask("and a small one", &format!("{one},{small}"), red),
+    ];
+    [&asks[..], &asks[..]].concat()
+}
+
 /// Send `body`: the status, and the answer as text.
 async fn send(app: &axum::Router, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
     let request = Request::builder().method(method).uri(path).header("content-type", "application/json");
@@ -123,6 +197,9 @@ struct Passes {
     answers: Vec<Vec<JsonValue>>,
     /// Each request's prompt tokens, all its questions' together.
     tokens: Vec<u64>,
+    /// Each pass's requests' milliseconds, and the tokens each resumed from:
+    /// printed over the pictures.
+    asked: Vec<Vec<(f64, u64)>>,
     resumed: Vec<u64>,
 }
 
@@ -135,11 +212,12 @@ async fn answers(family: ModelFamily, path: &PathBuf, slots: &[&str], asks: &[(S
     }
     // The arena is smaller than the default, which this set does not fill. The
     // context is named: one fitted to the free memory differs from load to
-    // load, and the 27B's rope factor, so every answer, follows it.
+    // load, and the 27B's rope factor, so every answer, follows it. The
+    // vision envelope, so the encoder's pool, holds one large picture.
     let args: Vec<String> =
         ["--profile", "rtx5090", "--reuse-kv-host-pool-bytes", "512M", "--model-idle-unload", "0", "--model-loop-guard", "off"]
             .iter()
-            .chain(&["--model-max-context", "262144"])
+            .chain(&["--model-max-context", "262144", "--vision-max-tokens", "6000"])
             .chain(slots)
             .map(|flag| flag.to_string())
             .collect();
@@ -161,20 +239,24 @@ async fn answers(family: ModelFamily, path: &PathBuf, slots: &[&str], asks: &[(S
         .with_metrics()
         .with_request_timeout(Duration::from_secs(180));
     let (app, metrics) = (server.app(), server.metrics_app().expect("metrics are on"));
-    let mut out = Passes { answers: Vec::new(), tokens: Vec::new(), resumed: Vec::new() };
+    let mut out = Passes { answers: Vec::new(), tokens: Vec::new(), asked: Vec::new(), resumed: Vec::new() };
     for _ in 0..passes {
-        let before = reused(&metrics).await;
-        let mut answers = Vec::new();
+        let (mut answers, mut each) = (Vec::new(), Vec::new());
         out.tokens.clear();
         for (name, body) in asks {
+            let before = reused(&metrics).await;
+            let began = Instant::now();
             let (status, text) = send(&app, "POST", "/v1/decide", Some(body)).await;
+            let ms = began.elapsed().as_secs_f64() * 1000.0;
+            each.push((ms, reused(&metrics).await - before));
             assert_eq!(status, 200, "{family:?}, {name}: {text}");
             let answer: JsonValue = serde_json::from_str(&text).expect("JSON");
             answers.push(answer["answers"].clone());
             out.tokens.push(answer["usage"]["input_tokens"].as_u64().expect("the prompt's tokens"));
         }
         out.answers.push(answers);
-        out.resumed.push(reused(&metrics).await - before);
+        out.resumed.push(each.iter().map(|&(_, resumed)| resumed).sum());
+        out.asked.push(each);
     }
     drop((app, metrics, server));
     loaded.model.shut_down();
@@ -192,14 +274,34 @@ fn moved(asks: &[(String, String)], first: &[JsonValue], again: &[JsonValue]) ->
 
 /// Every request asked twice of one load with its slots, then, where
 /// `whole_up_to` names a length, once of one with none, which reads each
-/// prompt whole: held for a prompt of that many tokens or fewer.
+/// prompt whole: held for a prompt of that many tokens or fewer and over the
+/// large pictures.
 async fn answers_the_same_every_time(family: ModelFamily, path: PathBuf, what: &str, whole_up_to: Option<u64>) {
-    let asks = asks();
+    let mut asks = asks();
+    // The `locate` stays the last.
+    let pictures = asks.len() - 1;
+    let over_pictures = over_pictures();
+    let twice = over_pictures.len() / 2;
+    asks.splice(pictures..pictures, over_pictures);
     let Some(kept) = answers(family, &path, &[], &asks, 2).await else { return };
     let resumed = &kept.resumed;
     let again = moved(&asks, &kept.answers[0], &kept.answers[1]);
     println!("{what}: {} requests a pass, tokens resumed in each {resumed:?}, moved in the second {}", asks.len(), again.len());
+    // A request over a picture, `n` of them in: asked twice in each pass.
+    let over = |pass: usize, time: usize| -> Vec<JsonValue> { kept.answers[pass][pictures + time * twice..][..twice].to_vec() };
+    let large = &asks[pictures..][..twice];
+    let first = moved(large, &over(0, 0), &over(0, 1));
+    println!("{what}: over pictures, moved between the first reading and the second {} of {twice}", first.len());
+    for (n, (name, _)) in large.iter().enumerate() {
+        let readings = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(pass, time)| {
+            let (ms, resumed) = kept.asked[pass][pictures + time * twice + n];
+            format!("{ms:.0} ms from {resumed}")
+        });
+        println!("{what}: {name}: {}", readings.join(", "));
+    }
     assert!(resumed[1] > resumed[0], "{what}: the second pass resumes from what the first left: {resumed:?}");
+    let moves = |name: &str| family == ModelFamily::Qwen38_27b && name.starts_with(LARGE_SCALAR);
+    let again: Vec<String> = again.into_iter().filter(|moved| !moves(moved)).chain(first).chain(moved(large, &over(1, 0), &over(1, 1))).collect();
     assert!(again.is_empty(), "{what}: answers moved between passes:\n{}", again.join("\n"));
 
     let Some(whole_up_to) = whole_up_to else { return };
@@ -207,7 +309,9 @@ async fn answers_the_same_every_time(family: ModelFamily, path: PathBuf, what: &
     // over a baseline's kept prefix: it is held between the passes alone.
     let whole: Vec<(String, String)> = asks.iter().filter(|(name, _)| name != "a locate").cloned().collect();
     let Some(alone) = answers(family, &path, &["--reuse-retained-host", "0"], &whole, 1).await else { return };
-    let held: Vec<usize> = (0..whole.len()).filter(|&n| kept.tokens[n] <= whole_up_to).collect();
+    let held: Vec<usize> = (0..whole.len())
+        .filter(|&n| kept.tokens[n] <= whole_up_to || whole[n].0.starts_with(LARGE) && !moves(&whole[n].0))
+        .collect();
     let of = |answers: &[JsonValue]| -> Vec<JsonValue> { held.iter().map(|&n| answers[n].clone()).collect() };
     let held_asks: Vec<(String, String)> = held.iter().map(|&n| whole[n].clone()).collect();
     let slots = moved(&held_asks, &of(&kept.answers[0]), &of(&alone.answers[0]));

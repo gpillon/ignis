@@ -6,7 +6,7 @@
 //! GitHub #193 — it publishes and claims shared prefixes like a text request,
 //! under an identity that is its token ids **and** its images: a sibling
 //! sending another picture of the same size never matches past it, and no
-//! prefix ever ends inside an image.
+//! prefix but a question's (`question_cuts.rs`) ends inside an image.
 //!
 //! GitHub #559: `flash_next_reuse.rs` mounts this suite at Flash-Next's blob
 //! sizes, as it mounts the text reuse suites.

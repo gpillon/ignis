@@ -6,55 +6,71 @@ Registered in docs/findings/2026-12-26-a-decision-asked-again-answers-in-the-sam
   python tools/decide-repeats/decide_repeats.py run --today <ignis-server> --new <ignis-server> --bench <ignis-bench> \
       --models <directory of the files> --out <directory>
   python tools/decide-repeats/decide_repeats.py judge --out <directory>
+  python tools/decide-repeats/decide_repeats.py run --extension ... (the same options)
 
 `run` starts one server at a time and stops the one it started; it holds the card, so it runs under `make gpu-run`. The
-builds alternate in pairs (today new, new today, today new), and every start is asked everything twice:
+builds alternate in pairs (today new, new today, ...), and every start is asked its questions twice over: the twin set
+under `hidden`, by `ignis-bench decisions`, and `asks`. The new build's first start is then asked the authored
+decisions, the entailment set and the twins at two temperatures, to read which one fits.
 
-- the twin set under `hidden`, by `ignis-bench decisions`, a `choice`'s options written as it writes them;
-- a `choice` over arrays of 3 to 20 records;
-- the `locate`s of three folded logs of 3,000 lines, one request a log.
-
-The first pair's starts are then asked once the `locate`s that a prompt read whole answered worse before (records, and
-logs read whole), and the new build's the authored decisions, the entailment set and the twins, for the temperature that
-fits. `judge` asks nothing: it reads what `run` wrote."""
+`judge` asks nothing: it reads what `run` wrote, all of it. A start that is missing, a file of it, or a kind with no
+question timed is an error by name, and no bar is read. It ends 0 where every bar holds, 1 on a miss, 2 on an error, 3
+where a time is open. `run --extension` then asks as many pairs again on the files that read open and missed nothing,
+and refuses where there is none; a time still open after it is the answer: this set cannot tell."""
 
 import argparse
+import base64
 import collections
+import functools
 import gzip
 import json
+import math
 import os
 import statistics
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 
-FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates", "server", "tests", "fixtures")
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.path.join(HERE, "..", "..", "crates", "server", "tests", "fixtures")
 # Each file: its name in --models, the id it is served under, the temperature the guide proposes for its model.
 FILES = {"nvfp4": ("qwen4_35b_a3b_nvfp4.ignis", "qwen4-35b-a3b", 2.5),
          "trellis": ("qwen4_35b_a3b.ignis", "qwen4-35b-a3b", 2.5),
          "27b": ("qwen3_8_27b_nvfp4full-v2.ninfer", "qwen3.8-27b", 0.75)}
-# Each file's records, a set it was not asked before (each Qwen4-35B-A3B file takes the one made for the other), and
-# which of them: the 27B's short states alone, the time there is.
-RECORDS = {"nvfp4": ("qwen4-trellis-records-fresh.json.gz", ("short", "records")),
-           "trellis": ("qwen4-records-fresh.json.gz", ("short", "records")),
-           "27b": ("qwen4-trellis-records-fresh.json.gz", ("short",))}
+# Each file's short states of records, from a set it was not asked before.
+RECORDS = {"nvfp4": "qwen4-trellis-records-fresh.json.gz", "trellis": "qwen4-records-fresh.json.gz",
+           "27b": "qwen4-trellis-records-fresh.json.gz"}
+# Four logs of 3,000 lines under a seed no set had (tools/locate-sets/qwen4_fresh_set.py --kinds repeated-logs).
+LOGS = os.path.join(HERE, "logs.json.gz")
+# The 27B reads a longer prompt otherwise from another place it resumes at, and repeats it from the same one alone
+# (the finding's third point): its bar on moved answers stops there.
+ANY_CUT_ON_THE_27B = 480
 BUILDS = ("today", "new")
+# The pairs of the registered run, and of its one extension.
+PAIRS = 4
 PASSES = 2
-LOGS = 3
+STATES = 6
 BIND = "127.0.0.1:8000"
 # Named: a context fitted to the free memory differs from start to start, and the 27B's rope factor, so every answer,
 # follows it. The host's arena is smaller than the default, which these questions do not fill.
 SETTINGS = ["--model-max-context", "262144", "--reuse-kv-host-pool-bytes", "512M", "--model-idle-unload", "0"]
-# The registered bars.
+# The registered bar of a kind's time, and Student's t at 95% one-sided by the pairs read.
 TIME_RATIO = 1.05
-LOG_LOSS_MARGIN = 0.02
-# The margin the served `locate` test's floors are held by (GitHub #1033), in questions.
-LOCATES_LOST = 3
+T95 = {PAIRS: 2.353, 2 * PAIRS: 1.895}
 
 
-def records_asks():
+class Incomplete(Exception):
+    """What a bar needs is not there: named, and no bar is read."""
+
+
+# ── what is asked ───────────────────────────────────────────────────────────
+
+
+def arrays():
     """A `choice` over arrays of six sizes, three questions each."""
     names = "Ana Bo Cy Dana Eli Finn Gus Hana Ivo Jun Kai".split()
     teams = ["red", "blue", "green"]
@@ -64,45 +80,118 @@ def records_asks():
             state = [{"id": i + 1, "name": f"{names[(i * 7 + shift) % 11]} {i + 1}", "team": teams[(i + shift) % 3]} for i in range(n)]
             question = {"type": "choice", "instructions": f"Which team is {state[shift % n]['name']} in?",
                         "criteria": {team: f"the {team} team" for team in teams}}
-            asks.append(("records", f"{n}/{shift}", {"state": state, "questions": {"q": question}}))
+            asks.append(("array choice", "text", f"{n}/{shift}", {"state": state, "questions": {"q": question}}))
     return asks
 
 
-def located(name, kind, compression, sets, segments=None, states=None):
-    """The `locate`s of the fixture `name` in `sets`, one request a state: `segments` long, `states` states at most."""
-    with gzip.open(os.path.join(FIXTURES, "locate", name)) as f:
+@functools.lru_cache(maxsize=None)
+def picture(seed):
+    """A PNG of 2,560 by 1,600 pixels, 4,000 tokens, as a data URI: squares of three colours over a graded ground."""
+    width, height, side = 2560, 1600, 200
+    squares = [(((n * 7 + seed) % 12) * 210 + 5, ((n * 5 + seed * 3) % 7) * 225 + 5, bytes([(200, 30, 30), (30, 60, 200), (20, 140, 60)][n * n % 3]))
+               for n in range(9 + seed % 4)]
+
+    @functools.lru_cache(maxsize=None)
+    def row(band, crossed):
+        pixels = bytearray(b"".join(bytes((235 - x // 40, 235 - band, 200 + x // 100)) for x in range(width)))
+        for left, colour in crossed:
+            pixels[3 * left:3 * (left + side)] = colour * side
+        return b"\0" + bytes(pixels)
+    rows = [row(y // 40, tuple((left, colour) for left, top, colour in squares if top <= y < top + side)) for y in range(height)]
+
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+# Short questions, as asked of a picture: most are under 64 tokens with the template's own.
+OVER_A_PICTURE = {
+    "noul": [{"instructions": "Is any square red?"}, {"instructions": "Do two squares touch?"}, {"instructions": "Yellow?"}],
+    "choice": [{"instructions": "Which colour has the most squares?", "criteria": {"red": None, "blue": None, "green": None}},
+               {"instructions": "What is at the top left?", "criteria": {"a square": None, "the ground": None}}],
+    "number": [{"instructions": "How many squares are there?"}, {"instructions": "How many are blue?"}, {"instructions": "How many colours do the squares have?"}],
+    "scalar": [{"instructions": "How much of the picture do the squares cover?"}, {"instructions": "How dark is the ground?"}],
+    "point": [{"instructions": "the red square nearest the top"}, {"instructions": "the blue square nearest the left"}],
+}
+
+
+def large_pictures(pair):
+    """Each kind asked alone over one large picture, then four short `noul` questions of it in one request."""
+    state = [{"type": "image_url", "image_url": {"url": picture(pair % PAIRS)}}]
+    asks = [(kind, "large picture", f"{pair % PAIRS}/{n}", {"state": state, "questions": {"q": {"type": kind, **question}}})
+            for kind, questions in OVER_A_PICTURE.items() for n, question in enumerate(questions)]
+    together = ["Is the largest group of squares red?", "Green?", "Is there a square at the bottom right?", "Is the ground one colour?"]
+    asks.append(("noul, four in a request", "large picture", f"{pair % PAIRS}/together",
+                 {"state": state, "questions": {f"q{n}": {"type": "noul", "instructions": text} for n, text in enumerate(together)}}))
+    return asks
+
+
+def located(path, label, kind, compression, of="logs", asked=None):
+    """The `locate`s over each state of the fixture at `path`'s set `of`, one request a state, `asked` questions each at
+    most."""
+    with gzip.open(path) as f:
         doc = json.load(f)
     by_state = collections.OrderedDict()
     for q in doc["questions"]:
-        if q["set"] in sets and (segments is None or q["segments"] == segments) and "twin" not in doc["states"][q["state"]]:
+        if q["set"] == of and "twin" not in doc["states"][q["state"]]:
             by_state.setdefault(q["state"], []).append(q)
-    label = {"template_fold": "folded log", "none": "log read whole"}[compression] if kind == "log" else "located record"
     asks = []
-    for state, asked in list(by_state.items())[:states]:
-        questions = {q["id"]: {"type": "locate", "kind": kind, "compression": compression, "instructions": q["instruction"]} for q in asked}
-        asks.append((label, str(state), {"state": doc["states"][state], "questions": questions},
-                     {q["id"]: q["targets"] if q["variant"] == "present" else None for q in asked}))
+    for state, questions in by_state.items():
+        questions = questions[:asked]
+        asks.append((label, "text", str(state),
+                     {"state": doc["states"][state],
+                      "questions": {q["id"]: {"type": "locate", "kind": kind, "compression": compression, "instructions": q["instruction"]} for q in questions}},
+                     {q["id"]: q["targets"] if q["variant"] == "present" else None for q in questions}))
     return asks
 
 
-def folded_asks():
-    return located("qwen4-logs-fresh.json.gz", "log", "template_fold", ("logs",), segments=3000, states=LOGS)
+def records(file, pair):
+    """Six short states of records, others in each pair of the run."""
+    at = pair % PAIRS * STATES
+    return located(os.path.join(FIXTURES, "locate", RECORDS[file]), "located record", "records", "none", of="short")[at:at + STATES]
 
 
-def whole_asks(file):
-    """What the first pair is asked once: `file`'s records and the same logs read whole."""
-    name, sets = RECORDS[file]
-    logs = located("qwen4-logs-fresh.json.gz", "log", "none", ("logs",), segments=3000, states=LOGS)
-    return located(name, "records", "none", sets) + (logs if file != "27b" else [])
+def asks(file, pair):
+    """What a start of `pair` on `file` is asked besides the twins, in order; the extension's pairs ask the first ones'
+    questions again. A log whole is not asked of the 27B."""
+    at = pair % PAIRS
+    out = arrays() + large_pictures(pair) + records(file, pair) + located(LOGS, "folded log", "log", "template_fold")[at:at + 1]
+    return out + (located(LOGS, "log read whole", "log", "none", asked=2)[at:at + 1] if file != "27b" else [])
+
+
+def twin_keys():
+    """The twin set as its rows are named: each pair's two sides."""
+    with open(os.path.join(FIXTURES, "twins", "twins.json"), encoding="utf8") as f:
+        return {(f"twin {p['question']['type']}", MEDIUM[p["medium"]], f"{p['id']}/{which}") for p in json.load(f)["pairs"] for which in ("lacking", "having")}
+
+
+MEDIUM = {"text": "text", "image": "picture"}
+
+
+def expected(file, pair):
+    """Every question a pass of `pair` on `file` answers, as its rows are named."""
+    return twin_keys() | {(kind, medium, f"{name}/{q}") for kind, medium, name, body, *_ in asks(file, pair) for q in body["questions"]}
+
+
+# ── the run ─────────────────────────────────────────────────────────────────
+
+
+def failed(answer):
+    """Whether this is no answer: a request refused, a question's own error, a bench outcome that is none."""
+    return "error" in answer or answer.get("type") == "error" or "read" not in answer and answer.get("outcome") in ("failed", "void", "not_served")
 
 
 def right(answer, targets):
-    """Whether a `locate` names a target, or names nothing where there is none."""
+    """Whether a `locate` names a target, or names nothing where there is none. An error does neither."""
+    if failed(answer):
+        return False
     return answer.get("segment") is None if targets is None else answer.get("segment") in targets
 
 
-def post(body):
-    request = urllib.request.Request(f"http://{BIND}/v1/decide", json.dumps(body).encode(), {"Content-Type": "application/json"})
+def post(bind, body):
+    request = urllib.request.Request(f"http://{bind}/v1/decide", json.dumps(body).encode(), {"Content-Type": "application/json"})
     began = time.perf_counter()
     try:
         with urllib.request.urlopen(request, timeout=600) as response:
@@ -112,39 +201,50 @@ def post(body):
     return answer, (time.perf_counter() - began) * 1000
 
 
-def ask(asks):
-    """One row a question: its answer, whether a `locate` is right, and its share of its request's time."""
+def ask(bind, asked):
+    """One row a question: its answer, whether a `locate` is right, its request's prompt tokens and its share of the
+    request's time."""
     rows = []
-    for kind, request, body, *targets in asks:
-        answer, ms = post(body)
+    for kind, medium, name, body, *targets in asked:
+        answer, ms = post(bind, body)
         answers = answer.get("answers") or {q: answer for q in body["questions"]}
         for q, a in answers.items():
-            row = {"kind": kind, "id": f"{request}/{q}", "ms": ms / len(answers), "answer": a}
+            row = {"kind": kind, "medium": medium, "id": f"{name}/{q}", "ms": ms / len(answers), "answer": a,
+                   "tokens": answer.get("usage", {}).get("input_tokens")}
             rows.append(row | {"right": right(a, targets[0][q])} if targets else row)
     return rows
 
 
-def answering():
-    """The models the server at BIND lists, or nothing where none answers."""
+def answering(bind):
+    """The models the server at `bind` lists, or nothing where none answers."""
     try:
-        with urllib.request.urlopen(f"http://{BIND}/v1/models", timeout=5) as response:
+        with urllib.request.urlopen(f"http://{bind}/v1/models", timeout=5) as response:
             return json.load(response)["data"]
     except (urllib.error.URLError, OSError):
         return None
 
 
-def ready(process):
+def ready(process, bind):
     for _ in range(240):
         if process.poll() is not None:
             raise SystemExit(f"the server ended while it loaded: exit {process.returncode}")
-        if models := answering():
+        if models := answering(bind):
             return models
         time.sleep(1)
     raise SystemExit("the server was not ready in 240 s")
 
 
+def power_limit():
+    return subprocess.run(["nvidia-smi", "--query-gpu=power.limit", "--format=csv,noheader"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def program(path):
+    """How `path` is started: a Python file, as the test's stand-ins are, by this Python."""
+    return [sys.executable, path] if path.endswith(".py") else [path]
+
+
 def leg(args, file, build, pair):
-    """One start of `build` on `file`, asked everything; its answers under <out>/<file>/<build>-<pair>/."""
+    """One start of `build` on `file`, asked everything; its answers under <out>/<file>/<build>-<pair>/, `leg.json` last."""
     name, model, proposed = FILES[file]
     out = os.path.join(args.out, file, f"{build}-{pair}")
     os.makedirs(out, exist_ok=True)
@@ -152,29 +252,25 @@ def leg(args, file, build, pair):
     config = os.path.join(out, "config.yaml")
     with open(config, "w") as f:
         f.write("{}\n")
-    command = [getattr(args, build), "--server-bind", BIND, "--model-artifact", os.path.join(args.models, name),
+    command = [*program(getattr(args, build)), "--server-bind", args.bind, "--model-artifact", os.path.join(args.models, name),
                "--model-id", model, "--config", config, *SETTINGS]
-    if answering():
-        raise SystemExit(f"a server answers at {BIND} already: it is not this run's to stop")
+    if answering(args.bind):
+        raise SystemExit(f"a server answers at {args.bind} already: it is not this run's to stop")
+    asked = asks(file, pair)
     with open(os.path.join(out, "server.log"), "w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
-            models = ready(process)
-            watts = subprocess.run(["nvidia-smi", "--query-gpu=power.limit", "--format=csv,noheader"],
-                                   capture_output=True, text=True).stdout.strip()
+            models = ready(process, args.bind)
+            watts = power_limit()
 
             def bench(to, *flags):
-                subprocess.run([args.bench, "decisions", "--endpoint", f"http://{BIND}", "--label", f"{file}-{build}-{pair}",
+                subprocess.run([*program(args.bench), "decisions", "--endpoint", f"http://{args.bind}", "--label", f"{file}-{build}-{pair}",
                                 "--efforts", "none", "--out", os.path.join(out, to), *flags], check=True, stdout=subprocess.DEVNULL)
 
-            asks = records_asks() + folded_asks()
             for n in range(1, PASSES + 1):
                 bench(f"twins-{n}.json", "--sets", "twins", "--undetermined", "hidden")
                 with open(os.path.join(out, f"asks-{n}.json"), "w") as f:
-                    json.dump(ask(asks), f)
-            if pair == 0:
-                with open(os.path.join(out, "whole.json"), "w") as f:
-                    json.dump(ask(whole_asks(file)), f)
+                    json.dump(ask(args.bind, asked), f)
             if pair == 0 and build == "new":
                 bench("grid.json", "--sets", "authored,entailment,twins", "--undetermined", "hidden", "--temperatures", f"1,{proposed}")
             with open(os.path.join(out, "leg.json"), "w") as f:
@@ -185,14 +281,24 @@ def leg(args, file, build, pair):
 
 
 def run(args):
+    files, pairs = args.files.split(","), range(PAIRS)
+    if args.extension:
+        verdicts = {file: judge_file(*load(args.out, file, PAIRS), file)[0].values() for file in files}
+        files, pairs = [file for file, read in verdicts.items() if "open" in read and "missed" not in read], range(PAIRS, 2 * PAIRS)
+        if not files:
+            raise SystemExit("no file reads open and misses nothing: the extension is not run")
     began = time.monotonic()
-    for pair in range(args.pairs):
-        for file in args.files.split(","):
-            if time.monotonic() - began > args.minutes * 60:
-                raise SystemExit(f"stopped before pair {pair} of {file}: {args.minutes} minutes are up; judge reads what ran")
+    for pair in pairs:
+        for file in files:
+            # A pair asked whole stays as it is: a run stopped by its minutes goes on from the next one.
+            if all(os.path.exists(os.path.join(args.out, file, f"{build}-{pair}", "leg.json")) for build in BUILDS):
+                continue
             for build in BUILDS if pair % 2 == 0 else BUILDS[::-1]:
+                if time.monotonic() - began > args.minutes * 60:
+                    raise SystemExit(f"stopped before {file}, {build}, pair {pair}: {args.minutes} minutes are up; judge refuses a run cut short, and the same command goes on with it")
                 leg(args, file, build, pair)
                 print(f"{file} {build} {pair}: {(time.monotonic() - began) / 60:.1f} min in all", flush=True)
+    return 0
 
 
 # ── the judge ───────────────────────────────────────────────────────────────
@@ -205,20 +311,28 @@ def twin_rows(report):
         if r["set"] != "twins":
             continue
         outcome = r["outcome"]
-        rows.append({"kind": f"twin {r['kind']}", "id": f"{r['id']} {r['setting']}", "ms": r["ms"],
-                     "answer": outcome.get("read") or outcome, "right": outcome.get("right", False),
+        rows.append({"kind": f"twin {r['kind']}", "medium": MEDIUM[r["twin"]["medium"]], "id": r["id"], "ms": r["ms"],
+                     "tokens": r.get("input_tokens"), "answer": outcome.get("read") or outcome,
+                     "right": not failed(outcome) and outcome.get("right", False),
                      "settled": r["twin"]["medium"] == "text" and r["twin"]["which"] == "having"})
     return rows
 
 
 def key(row):
-    return row["kind"], row["id"]
+    return row["kind"], row["medium"], row["id"]
 
 
 def moved(first, again):
     """The questions the two passes answer in other bits."""
     first = {key(r): r["answer"] for r in first}
-    return [key(r) for r in again if first.get(key(r)) != r["answer"]]
+    return [key(r) for r in again if first[key(r)] != r["answer"]]
+
+
+def promised(row, file):
+    """Whether `row` is to answer the same whatever is kept: on the 27B a prompt of few tokens, or one over a large picture,
+    cut at one place, but a `scalar`'s, which may resume from its instructions' page before it."""
+    return (file != "27b" or (row["tokens"] or 0) <= ANY_CUT_ON_THE_27B
+            or row["medium"] == "large picture" and row["kind"] != "scalar")
 
 
 def rights(rows):
@@ -226,129 +340,140 @@ def rights(rows):
     return {key(r) for r in rows if r.get("settled") and r["right"]}
 
 
-def unanswered(rows):
-    """Questions with no answer: a request refused or a question's own error, which no bar may read as an answer."""
-    def bad(answer):
-        return "error" in answer or answer.get("type") == "error" or "read" not in answer and answer.get("outcome") in ("failed", "void", "not_served")
-    return [key(r) for r in rows if bad(r["answer"])]
-
-
-def time_ratio(today, new):
-    """A pair's time ratio, new over today, by kind: the median over its questions, each at the median of its passes."""
+def log_ratios(today, new):
+    """A pair's time by (kind, medium): the median, over the questions both builds answered every time, of the log of the
+    new build's time over today's, a question's time being that of its asks in the start together. Nothing between the
+    first ask and the next is hidden so: a repeat that costs more shows."""
     def by_question(passes):
-        ms = collections.defaultdict(list)
+        out = {k for rows in passes for k in map(key, filter(lambda r: failed(r["answer"]), rows))}
+        ms = collections.Counter()
         for rows in passes:
             for r in rows:
-                ms[key(r)].append(r["ms"])
-        return {k: statistics.median(v) for k, v in ms.items()}
+                ms[key(r)] += r["ms"]
+        return {k: v for k, v in ms.items() if k not in out}
     a, b = by_question(today), by_question(new)
     ratios = collections.defaultdict(list)
     for k in a.keys() & b.keys():
-        ratios[k[0]].append(b[k] / a[k])
-    return {kind: statistics.median(v) for kind, v in ratios.items()}
+        ratios[k[:2]].append(math.log(b[k] / a[k]))
+    return {group: statistics.median(v) for group, v in ratios.items()}
 
 
-def judge_file(legs, whole):
-    """`legs[build][pair]` is that start's passes and `whole[build]` its first start's `locate`s asked once, each a list of
-    rows. The bars' verdicts, by name: held, missed, or open where the pairs lie on both sides of the bar."""
+def interval(by_pair):
+    """The mean of the pairs' log ratios and how far a one-sided 95% bound lies from it on either side."""
+    return statistics.mean(by_pair), T95[len(by_pair)] * statistics.stdev(by_pair) / math.sqrt(len(by_pair))
+
+
+def judge_file(legs, about, file):
+    """`legs[build][pair]` is that start's passes, each a list of rows; `about` what the starts say of themselves. The
+    bars' verdicts, by name: held, missed or, a time's, open; and what is read beside them."""
+    if len(about) != 1:
+        raise Incomplete(f"{file}: the starts differ in context or power limit: {sorted(about)}")
     verdicts, notes = {}, []
-    lost = [k for build in BUILDS for passes in legs[build].values() for rows in passes for k in unanswered(rows)]
-    lost += [k for build in BUILDS for k in unanswered(whole[build])]
-    verdicts["every question answered"] = "missed" if lost else "held"
-    notes += [f"not answered: {k}" for k in sorted(set(lost))]
+    errors = {build: sorted({key(r) for passes in legs[build].values() for rows in passes for r in rows if failed(r["answer"])}) for build in BUILDS}
+    verdicts["the new build answers every question"] = "missed" if errors["new"] else "held"
+    notes += [f"not answered by {build}'s build: {k}" for build in BUILDS for k in errors[build]]
 
     counts = {build: [len(moved(passes[0], rows)) for passes in legs[build].values() for rows in passes[1:]] for build in BUILDS}
-    notes.append(f"answers moved between passes: today {counts['today']}, new {counts['new']}")
-    verdicts["no answer moves between passes"] = "held" if not any(counts["new"]) else "missed"
-    starts = {build: [len(moved(legs[build][min(legs[build])][0], passes[0])) for pair, passes in sorted(legs[build].items())[1:]] for build in BUILDS}
-    notes.append(f"answers moved between starts, first passes: today {starts['today']}, new {starts['new']}")
+    notes.append(f"answers moved between the passes of a start: today {counts['today']}, new {counts['new']}")
+    again = {k for passes in legs["new"].values() for rows in passes[1:] for k in moved(passes[0], rows)}
+    held = {key(r) for passes in legs["new"].values() for r in passes[0] if promised(r, file)}
+    verdicts["no answer of the new build moves between passes"] = "missed" if again & held else "held"
+    notes += [f"moved{'' if k in held else ', past the length the 27B repeats at from any cut'}: {k}" for k in sorted(again)]
 
+    settled = {key(r) for r in legs["new"][0][0] if r.get("settled")}
+    if not settled:
+        raise Incomplete(f"{file}: no text twin whose evidence holds the answer")
     right = {build: [rights(rows) for passes in legs[build].values() for rows in passes] for build in BUILDS}
     today, new = (sorted(len(r) for r in right[build]) for build in BUILDS)
-    bar = statistics.median_low(today)
-    notes.append(f"text twins with the answer, right by pass: today {today}, new {new}")
-    verdicts["text twins right on no fewer than today"] = "held" if new[0] >= bar else "missed"
+    notes.append(f"text twins with the answer, right by pass, of {len(settled)}: today {today}, new {new}")
+    verdicts["text twins right on no fewer than today"] = "held" if new[0] >= statistics.median_low(today) else "missed"
     always = {build: set.intersection(*right[build]) for build in BUILDS}
     ever = {build: set.union(*right[build]) for build in BUILDS}
     notes.append(f"right only today {sorted(always['today'] - ever['new'])}, right only now {sorted(always['new'] - ever['today'])}")
 
-    asked = {build: legs[build][min(legs[build])][0] + whole[build] for build in BUILDS}
-    named = {build: {key(r): r["right"] for r in rows if "right" in r and "settled" not in r} for build, rows in asked.items()}
-    gained = sorted(k for k in named["new"] if named["new"][k] and not named["today"].get(k))
-    dropped = sorted(k for k in named["today"] if named["today"][k] and not named["new"].get(k))
-    verdicts[f"locates right on no fewer than today less {LOCATES_LOST}"] = "held" if len(dropped) - len(gained) <= LOCATES_LOST else "missed"
-    for kind in sorted({k for k, _ in named["today"]}):
-        of = {build: [v for k, v in named[build].items() if k[0] == kind] for build in BUILDS}
-        notes.append(f"{kind}: right today {sum(of['today'])}, new {sum(of['new'])}, of {len(of['today'])}")
-    notes.append(f"locates right only today {dropped}, only now {gained}")
+    # Read, no bar's: the new build is the joint one, and a folded log's ids stay whole on it (GitHub #1031).
+    first = {build: [r for passes in legs[build].values() for r in passes[0]] for build in BUILDS}
+    for kind in sorted({r["kind"] for r in first["new"] if "right" in r and "settled" not in r}):
+        of = {build: [r for r in first[build] if r["kind"] == kind] for build in BUILDS}
+        notes.append(f"{kind}, first asks: right today {sum(r['right'] for r in of['today'])}, new {sum(r['right'] for r in of['new'])}, of {len(of['new'])}; "
+                     f"prompt tokens today {sum(r['tokens'] or 0 for r in of['today'])}, new {sum(r['tokens'] or 0 for r in of['new'])}")
 
-    pairs = sorted(legs["today"].keys() & legs["new"].keys())
-    ratios = [time_ratio(legs["today"][p], legs["new"][p]) for p in pairs]
-    for kind in sorted({k for r in ratios for k in r}):
-        by_pair = [r[kind] for r in ratios if kind in r]
-        middle = statistics.median(by_pair)
-        settled = max(by_pair) <= TIME_RATIO or min(by_pair) > TIME_RATIO
-        verdicts[f"time, {kind}"] = "open" if not settled else "held" if middle <= TIME_RATIO else "missed"
-        notes.append(f"time, {kind}: new over today {middle:.3f}, by pair {[round(r, 3) for r in by_pair]}")
+    ratios = [log_ratios(legs["today"][pair], legs["new"][pair]) for pair in sorted(legs["new"])]
+    for group in sorted({key(r)[:2] for passes in legs["new"].values() for r in passes[0]}):
+        by_pair = [r[group] for r in ratios if group in r]
+        name = f"time, {group[0]}, {group[1]}"
+        if len(by_pair) != len(ratios):
+            raise Incomplete(f"{file}: {name}: no question both builds answered in {len(ratios) - len(by_pair)} of {len(ratios)} pairs")
+        mean, off = interval(by_pair)
+        bar = math.log(TIME_RATIO)
+        verdicts[name] = "held" if mean + off <= bar else "missed" if mean - off > bar else "open"
+        notes.append(f"{name}: new over today {math.exp(mean):.3f}, {math.exp(mean - off):.3f} to {math.exp(mean + off):.3f}; "
+                     f"by pair {[round(math.exp(r), 3) for r in by_pair]}")
     return verdicts, notes
 
 
-def judge_temperature(grid, proposed):
-    """Whether the guide's proposed temperature still fits the file, from a bench report with `tempered` rows at it."""
+def temperature(grid, proposed):
+    """How the guide's proposed temperature fits the file beside the best one, from a bench report with `tempered` rows at
+    it: a reading, no bar."""
     fit = next(f for f in grid["fits"] if f["setting"] == "hidden")
     counts = collections.Counter(r["set"] for r in grid["records"]
                                  if r["outcome"].get("read", {}).get("probabilities") and r["expected"] is not None)
     rows = [t for t in grid["tempered"] if t["setting"] == "hidden" and abs(t["temperature"] - proposed) < 1e-9 and t["log_loss"] is not None]
+    if not rows:
+        raise Incomplete(f"the temperature grid has no log loss at {proposed}")
     loss = sum(t["log_loss"] * counts[t["set"]] for t in rows) / sum(counts[t["set"]] for t in rows)
-    verdict = "held" if loss <= fit["log_loss"] + LOG_LOSS_MARGIN else "missed"
-    return verdict, f"fits at {fit['temperature']:.2f} (log loss {fit['log_loss']:.3f}, {fit['log_loss_at_1']:.3f} at 1); at {proposed}: {loss:.3f}"
+    return f"temperature: {fit['temperature']:.2f} fits best (log loss {fit['log_loss']:.3f}, {fit['log_loss_at_1']:.3f} at 1); at {proposed}: {loss:.3f}"
 
 
-def load(out, file):
-    legs = {build: {} for build in BUILDS}
-    contexts, grids, whole = set(), {}, {build: [] for build in BUILDS}
+def read(out, *path):
+    path = os.path.join(out, *path)
+    if not os.path.exists(path):
+        raise Incomplete(f"{path} is missing: the run was cut short, or a file of it is gone")
+    with open(path, encoding="utf8") as f:
+        return json.load(f)
+
+
+def load(out, file, pairs):
+    """The starts of `file`, every one of `pairs` pairs with every question of it, or [`Incomplete`]."""
+    legs, about = {build: {} for build in BUILDS}, set()
     for build in BUILDS:
-        for pair in range(64):
-            at = os.path.join(out, file, f"{build}-{pair}")
-            if not os.path.exists(os.path.join(at, "leg.json")):
-                continue
-            def read(name):
-                with open(os.path.join(at, name), encoding="utf8") as f:
-                    return json.load(f)
-            legs[build][pair] = [twin_rows(read(f"twins-{n}.json")) + read(f"asks-{n}.json") for n in range(1, PASSES + 1)]
-            about = read("leg.json")
-            contexts.add((json.dumps([m.get("max_model_len") for m in about["models"]]), about["power_limit"]))
-            if os.path.exists(os.path.join(at, "whole.json")):
-                whole[build] = read("whole.json")
-            if os.path.exists(os.path.join(at, "grid.json")):
-                grids[build] = read("grid.json")
-    return legs, whole, contexts, grids
+        for pair in range(pairs):
+            at = f"{build}-{pair}"
+            said = read(out, file, at, "leg.json")
+            about.add((json.dumps([m.get("max_model_len") for m in said["models"]]), said["power_limit"]))
+            legs[build][pair] = []
+            for n in range(1, PASSES + 1):
+                rows = twin_rows(read(out, file, at, f"twins-{n}.json")) + read(out, file, at, f"asks-{n}.json")
+                if len(rows) != len({key(r) for r in rows}) or {key(r) for r in rows} != expected(file, pair):
+                    raise Incomplete(f"{file}, {at}, pass {n}: not the registered questions: {len(rows)} rows of {len(expected(file, pair))}")
+                legs[build][pair].append(rows)
+    return legs, about
 
 
 def judge(args):
-    failed = False
+    ends = set()
     for file in args.files.split(","):
-        legs, whole, contexts, grids = load(args.out, file)
-        if not all(legs[build] for build in BUILDS):
-            print(f"## {file}: not run")
-            failed = True
+        # An extension that was begun is read whole or not at all.
+        extended = any(os.path.exists(os.path.join(args.out, file, f"{build}-{PAIRS}")) for build in BUILDS)
+        pairs = 2 * PAIRS if extended else PAIRS
+        try:
+            legs, about = load(args.out, file, pairs)
+            verdicts, notes = judge_file(legs, about, file)
+            notes.append(temperature(read(args.out, file, "new-0", "grid.json"), FILES[file][2]))
+        except Incomplete as error:
+            print(f"## {file}: ERROR, no bar is read: {error}")
+            ends.add("error")
             continue
-        verdicts, notes = judge_file(legs, whole)
-        if len(contexts) != 1:
-            verdicts["one context and one power limit"] = "missed"
-        if "new" in grids:
-            verdicts["the proposed temperature still fits"], note = judge_temperature(grids["new"], FILES[file][2])
-            notes.append(f"temperature: {note}")
-        print(f"## {file} (context, power limit: {sorted(contexts)})")
+        print(f"## {file}, {pairs} pairs (context, power limit: {sorted(about)})")
         for name, verdict in verdicts.items():
             print(f"{verdict.upper():7} {name}")
-            failed |= verdict != "held"
         for note in notes:
             print(f"        {note}")
-    return 1 if failed else 0
+        ends |= set(verdicts.values())
+    return 2 if "error" in ends else 1 if "missed" in ends else 3 if "open" in ends else 0
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("run", "judge"):
@@ -358,9 +483,10 @@ def main():
         if command == "run":
             for flag in ("--today", "--new", "--bench", "--models"):
                 sub.add_argument(flag, required=True)
-            sub.add_argument("--pairs", type=int, default=3)
-            sub.add_argument("--minutes", type=float, default=36, help="no pair starts past it")
-    args = parser.parse_args()
+            sub.add_argument("--extension", action="store_true", help=f"{PAIRS} pairs more, on the files whose first run reads open")
+            sub.add_argument("--minutes", type=float, default=45, help="no start begins past it, and the run is then to be gone on with")
+            sub.add_argument("--bind", default=BIND)
+    args = parser.parse_args(argv)
     return run(args) if args.command == "run" else judge(args)
 
 

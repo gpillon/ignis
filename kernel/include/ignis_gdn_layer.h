@@ -52,11 +52,11 @@ int32_t ignis_gdn_layer_step(struct ignis_model *model, struct ignis_seq_pool *p
                              struct ignis_seq *seq, uint32_t layer, const void *in_residual,
                              void *out_residual, uint64_t num_tokens);
 
-/* The fewest rows a prefill chunk runs on the GDN's prompt kernels (GitHub
+/* The fewest rows of a prefill chunk on the GDN's prefill kernels (GitHub
  * #1032): ignis::gdn_prefill::kMinTokens, the switch every model's GDN takes.
  * A narrower chunk runs the recurrent kernel, in other bits; the scheduler
  * reads the width here to cut no question's prompt under it. */
-uint32_t ignis_gdn_prompt_route_tokens(void);
+uint32_t ignis_gdn_prefill_min_tokens(void);
 
 /* The message from the most recent failing ignis_gdn_layer_step call on this
  * thread (thread-local; overwritten by the next call; empty string if none

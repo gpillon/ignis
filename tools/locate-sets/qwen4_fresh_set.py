@@ -52,6 +52,10 @@ four of 30,000, six asked events each, their removed twins and two
 written-absent questions each (seed 20261249), so that the logs read whole, to
 10,500 lines, are as many questions as GitHub #1019's long set (156 present).
 
+`--kinds repeated-logs` makes GitHub #1032's set, no GPU test's but that of
+`tools/decide-repeats` (`tools/decide-repeats/logs.json.gz`): four logs of 3,000
+lines, asked events and absent questions as `--kinds logs`' (seed 20261260).
+
 `--tokenizer` is the 27B's
 tokenizer file (`IGNIS_27B_TOKENIZER`), which counts a records array's
 tokens; `--locate` the 27B's study directory the makers read at import
@@ -110,6 +114,8 @@ SETS = {
     # Logs, at GitHub #1019's long-set size or more.
     "logs": FreshSet(f"{TOOL} --kinds logs (GitHub #1029)", {"short": 20261248, "logs": 20261249},
                      {"logs": 80}, {3000: 13, 10500: 13, 30000: 4}, 2),
+    # Logs a decision is asked again over (tools/decide-repeats).
+    "repeated-logs": FreshSet(f"{TOOL} --kinds repeated-logs (GitHub #1032)", {"logs": 20261260}, {}, {3000: 4}, 2),
 }
 # The seeds of GitHub #1012's first run, read once and not kept.
 FIRST_RUN_SEEDS = (20261240, 20261241, 20261242)
@@ -186,7 +192,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
     ap.add_argument("--kinds", choices=tuple(SETS), default="all",
-                    help="GitHub #1012's set; records alone, GitHub #1022's, #1028's two or #1033's; logs alone, GitHub #1029's")
+                    help="GitHub #1012's set; records alone, GitHub #1022's, #1028's two or #1033's; logs alone, GitHub #1029's or #1032's")
     ap.add_argument("--seeds", type=int, nargs="+", metavar="SEED",
                     help="; ".join(f"{kinds}: {' '.join(fresh.seeds).upper()} (default {' '.join(map(str, fresh.seeds.values()))})"
                                    for kinds, fresh in SETS.items()))

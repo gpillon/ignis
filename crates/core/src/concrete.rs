@@ -242,14 +242,14 @@ pub struct SchedulerConfig {
     /// `Default` is 0, so a CPU test sees the old rule unless it asks; the
     /// server's default is 38,912 (`config::DEFAULT_MAX_TOKENS`).
     pub default_max_tokens: u32,
-    /// The fewest rows a prefill chunk runs on the model's prompt route
+    /// The fewest rows of a prefill chunk on the GDN's prefill kernels
     /// (GitHub #1032): the leaf's own number
-    /// (`ignis_core::gdn_layer::prompt_route_tokens`, one switch the kernel and
+    /// (`ignis_core::gdn_layer::prefill_min_tokens`, one switch the kernel and
     /// the scheduler read). A narrower chunk runs other kernels, in other bits,
     /// so a question's prompt is cut under it nowhere what is kept decides
     /// ([`crate::question_cuts::QuestionCuts`]). 1, this `Default`, for a
     /// backend that reads every width alike: no cut of a question moves.
-    pub prompt_route_tokens: u32,
+    pub gdn_prefill_min_tokens: u32,
     /// The KV pool capacity in pages (core-05: the admission machine's
     /// resource dimension; production auto-sizes this from the pool,
     /// tests pass small values to drive contention).
@@ -615,7 +615,7 @@ impl Default for SchedulerConfig {
             max_in_flight: N_DECODE_LANES,
             max_prefill_batch: N_DECODE_LANES,
             kv_page_tokens: 16,
-            prompt_route_tokens: 1,
+            gdn_prefill_min_tokens: 1,
             max_sequence_tokens: 8192,
             default_max_tokens: 0,
             // Eight full sequences fit by default: the resource dimension
@@ -1308,8 +1308,21 @@ impl ConcreteScheduler {
         }
         let page = self.config.kv_page_tokens;
         let take = cut_at(next, take, r.publish_point_past(page, next));
-        let opener = if self.config.prompt_reuse && !r.input.is_question() { r.checkpoint_point(page) } else { 0 };
+        let opener = if self.captures(r) { r.checkpoint_point(page) } else { 0 };
         cut_at(next, take, opener)
+    }
+
+    /// Whether `r` may leave a prompt checkpoint at its generation opener:
+    /// never with cross-request reuse off (GitHub #215), nor a question
+    /// (GitHub #238, #1032). A checkpoint is a bet on a later request that
+    /// extends this prompt, and nothing extends a question's: only another
+    /// copy of it could claim its opener, and would then read the tokens after
+    /// it, four on the 27B's template
+    /// (`crates/server/tests/server_cpu/decide_prompt_tail.rs`), as a chunk
+    /// under the GDN prefill kernels' width, in other bits than the prompt
+    /// whole.
+    fn captures(&self, r: &Request) -> bool {
+        self.config.prompt_reuse && !r.input.is_question()
     }
 
     /// The KV-RAM tier, for observation.
@@ -2310,7 +2323,7 @@ impl ConcreteScheduler {
         // GitHub #1032: nor does a question match state kept where resuming
         // would move its bits, whoever kept it.
         if let Some(cuts) = &request.cuts {
-            lengths.retain(|&at| cuts.resumes_at(input, at));
+            lengths.retain(|&at| cuts.resumes_at(at));
         }
         let media = media_keys(input);
         let prompt = PromptContent::new(&input.tokens, &media);
@@ -5774,20 +5787,20 @@ impl Scheduler for ConcreteScheduler {
         };
         // GitHub #193: a multimodal request publishes at that head too — its
         // prefixes are keyed by their images as well as their token ids, so a
-        // sibling sending another picture never matches past it. What it must
-        // never do is end *inside* an image: the head walks back to the page
+        // sibling sending another picture never matches past it. It does not
+        // end *inside* an image: the head walks back to the page
         // holding the item's first placeholder. When that page is below the
         // opener's, its whole pages are no longer the prefix
         // (`Request::checkpoint_point`), and the capture lends them instead
         // (below).
         //
         // GitHub #1032: and a question's, where that moves none of its bits:
-        // the prompt route's width before its end, so its last chunk is read
-        // as the whole prompt is.
-        let cuts = QuestionCuts::of(&input, self.config.kv_page_tokens, self.config.prompt_route_tokens);
-        let publish_tokens = input.kept_floor(publish_tokens, self.config.kv_page_tokens, cuts.as_ref());
+        // the width of the GDN's prefill kernels before its end, inside an
+        // image too, so its last chunk is read as the whole prompt is.
+        let cuts = QuestionCuts::of(&input, self.config.kv_page_tokens, self.config.gdn_prefill_min_tokens);
         let mut request = Request::new(id, class, input, resources, effective_max as u64);
         request.cuts = cuts;
+        let publish_tokens = request.kept_points(self.config.kv_page_tokens).floor(publish_tokens);
         // GitHub #187 × #188: the two boundaries **compose** rather than
         // exclude each other. #188 floored this to the system block, because
         // the leaf allowed one prefix per sequence and the block is the only
@@ -5805,7 +5818,9 @@ impl Scheduler for ConcreteScheduler {
         // from this one in the last page before its opener, and the cut it
         // needs costs Flash-Next a whole expert stream. Its capture hands the
         // pages over instead (`Request::checkpoint_point`). A question captures
-        // nothing (below), so it keeps the floor as its siblings' head.
+        // nothing (`Self::captures`), so it keeps the floor as its siblings'
+        // head. Its reasoning (GitHub #1032) keeps its prompt at a reuse
+        // boundary its read may resume from, and lends on any load.
         //
         // GitHub #249 (ADR 0029, coordinator decision 2026-10-31): on any
         // load, a request whose image spans its opener's page floor -- the
@@ -5816,15 +5831,14 @@ impl Scheduler for ConcreteScheduler {
         // floor walked back to and gains one cut, at its opener; a request
         // whose floor lies outside every image publishes its imaged prefix
         // there as before, so the 27B's other cuts do not move.
-        let can_capture = self.config.prompt_reuse
-            && !request.input.is_question()
+        let can_capture = self.captures(&request)
             && request
                 .input
                 .opener_tokens
                 .is_some_and(|opener| opener > 0 && (opener as usize) < request.input.tokens.len());
         request.link_at_capture = match can_capture {
             false => CaptureLink::None,
-            true if self.config.opener_page_rides_capture => CaptureLink::OpenerPageRides,
+            true if self.config.opener_page_rides_capture || request.cuts.is_some() => CaptureLink::OpenerPageRides,
             true if request.input.image_spans_opener_floor(self.config.kv_page_tokens) => CaptureLink::ImageSpansFloor,
             true => CaptureLink::None,
         };
@@ -6012,42 +6026,8 @@ impl Scheduler for ConcreteScheduler {
                 .iter()
                 .enumerate()
                 .map(|(n, &i)| {
-                    // `--reuse-prompt off` captures nothing, whatever slots the
-                    // load gives live siblings (GitHub #215).
-                    if !self.config.prompt_reuse {
-                        return 0;
-                    }
                     let r = &self.requests[i];
-                    // GitHub #238: a decision captures no prompt checkpoint,
-                    // nor does a constrained decode (GitHub #1032): a question
-                    // of either kind is cut nowhere its answer would change.
-                    //
-                    // A checkpoint is retained *after* the capturing request
-                    // is gone, so it is a bet on a later request that
-                    // extends this prompt. Nothing extends a decision: it is
-                    // the whole request, answered at its own last position,
-                    // and the only thing that could claim its opener is
-                    // another copy of itself. The conservative call is to
-                    // spend no retained slot on that bet.
-                    //
-                    // **This may be leaving reuse on the table**, and it is
-                    // stated here rather than left to arithmetic because the
-                    // arithmetic is not what refuses it. An earlier version
-                    // of this comment claimed a decision's prompt ends at
-                    // its generation opener, so a capture there would cover
-                    // everything and be claimable by nobody. That is false
-                    // for the 27B's template, which appends a closed think
-                    // block after the opener
-                    // (`crates/server/tests/server_cpu/decide_prompt_tail.rs`): the
-                    // opener sits four tokens inside the prompt, well within
-                    // `reuse_reach`, so an exact repeat *could* claim it and
-                    // prefill only the tail. GitHub #240 owns measuring
-                    // whether that is worth a retained slot; until it does,
-                    // this refuses rather than guesses. GitHub #1032 is a
-                    // second reason: that tail, a chunk under the prompt
-                    // route's width, is read in other bits than the prompt
-                    // whole.
-                    if r.input.is_question() {
+                    if !self.captures(r) {
                         return 0;
                     }
                     let at = match r.checkpoint_point(self.config.kv_page_tokens) {
@@ -6294,10 +6274,7 @@ impl Scheduler for ConcreteScheduler {
                     // cut at -- a decision, or `--reuse-prompt off`, captures
                     // no checkpoint (the capture points above).
                     drafter_floor: drafter_floor(
-                        r.drafter_read_points(
-                            self.config.kv_page_tokens,
-                            self.config.prompt_reuse && !r.input.is_question(),
-                        ),
+                        r.drafter_read_points(self.config.kv_page_tokens, self.captures(r)),
                         start + take,
                     ),
                     // GitHub #519: the prompt's token after this span; none on
@@ -6520,8 +6497,9 @@ impl Scheduler for ConcreteScheduler {
                                     // fan-out's head is kept only until its
                                     // fan-out ends. What must never be
                                     // retained is the generation opener's
-                                    // page, which is no boundary at all: it is
-                                    // the request's own conversation and no
+                                    // page, which is no boundary at all but on
+                                    // a constrained decode (GitHub #1032): it
+                                    // is the request's own conversation and no
                                     // sibling shares it.
                                     let lifetime = self.requests[i]
                                         .boundary_lifetime(published, self.config.kv_page_tokens);
@@ -7141,8 +7119,8 @@ impl Scheduler for ConcreteScheduler {
         self.config.kv_page_tokens
     }
 
-    fn prompt_route_tokens(&self) -> u32 {
-        self.config.prompt_route_tokens
+    fn gdn_prefill_min_tokens(&self) -> u32 {
+        self.config.gdn_prefill_min_tokens
     }
 
     fn prefill_chunk_solo(&self) -> Option<u32> {

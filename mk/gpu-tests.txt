@@ -283,7 +283,7 @@ measured crates/server/tests/classify_readout_gpu.rs             20s
 measured crates/server/tests/decide_number_width_gpu.rs          70s
 measured crates/server/tests/decide_no_value_gpu.rs              140s
 measured crates/server/tests/decide_reasoned_gpu.rs              61s
-measured crates/server/tests/decide_repeats_gpu.rs               216s
+measured crates/server/tests/decide_repeats_gpu.rs               317s
 measured crates/server/tests/decide_undetermined_gpu.rs          55s
 measured crates/server/tests/flash_next_decide_gpu.rs            581s
 measured crates/server/tests/flash_next_serving_gpu.rs           142s

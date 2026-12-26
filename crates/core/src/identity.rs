@@ -467,10 +467,10 @@ impl<'a> PromptContent<'a> {
     /// The prompt's first `at` tokens and the media items beginning inside
     /// them (GitHub #193) — what a prefix of this prompt is keyed over.
     ///
-    /// An item that begins inside the head but runs past its end is **kept**,
-    /// so [`PromptContent::splits_media`] on the head still names the cut for
-    /// what it is. That is the one place the type's invariant bends, and it
-    /// bends harmlessly: the key never reads past the head's tokens.
+    /// An item that begins inside the head but runs past its end is **kept**:
+    /// the key commits to all of it at its first placeholder. That is the one
+    /// place the type's invariant bends, and it bends harmlessly: the key
+    /// never reads past the head's tokens.
     pub fn head(&self, at: u32) -> PromptContent<'a> {
         let at = at.min(self.tokens());
         let items = self.media.partition_point(|m| m.begin < at);
@@ -595,20 +595,6 @@ impl<'a> PromptContent<'a> {
                 .map(|at| (at, cache.answered[answered(cache, at).expect("answered above")].1))
                 .collect(),
         }
-    }
-
-    /// Whether a prefix of `at` tokens would end **inside** a media item's
-    /// placeholder span.
-    ///
-    /// Such a point is not a legal boundary for retained state (GitHub #193):
-    /// half an image's placeholders are warm and the encoder output the rest
-    /// needs is gone. The key itself stays well defined there — the item was
-    /// absorbed at its first placeholder — so this is a question a caller asks
-    /// and acts on, not a failure mode of the key.
-    pub fn splits_media(&self, at: u32) -> bool {
-        self.media
-            .iter()
-            .any(|m| m.begin < at && at < m.begin + m.count)
     }
 }
 
@@ -927,22 +913,10 @@ mod tests {
     }
 
     #[test]
-    fn a_prefix_ending_inside_an_image_is_named_as_one() {
-        let tokens: Vec<TokenId> = (1..=40).collect();
-        let items = [media(10, 16, 0xAA)];
-        let prompt = PromptContent::new(&tokens, &items);
-        assert!(!prompt.splits_media(10), "the token before the first patch");
-        assert!(prompt.splits_media(11), "one placeholder in");
-        assert!(prompt.splits_media(25));
-        assert!(!prompt.splits_media(26), "the token after the last patch");
-        assert!(!PromptContent::text(&tokens).splits_media(11));
-    }
-
-    #[test]
     fn a_head_keeps_the_media_that_begins_inside_it() {
         // GitHub #193: a prefix is keyed over its own tokens and the items
         // that begin in them, so a head's key is the whole prompt's key at
-        // that length — and an item cut in two by the head is still named.
+        // that length, inside an item too.
         let tokens: Vec<TokenId> = (1..=40).collect();
         let items = [media(5, 8, 0xAA), media(20, 8, 0xBB)];
         let prompt = PromptContent::new(&tokens, &items);
@@ -950,8 +924,6 @@ mod tests {
             assert_eq!(prompt.head(at).key_at(at), prompt.key_at(at), "at {at}");
             assert_eq!(prompt.head(at).tokens(), at);
         }
-        assert!(prompt.head(24).splits_media(24), "the second image is cut");
-        assert!(!prompt.head(28).splits_media(28));
         assert_eq!(prompt.head(99).tokens(), 40, "a head never outgrows its prompt");
     }
 

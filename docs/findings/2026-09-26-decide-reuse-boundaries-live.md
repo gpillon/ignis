@@ -1,13 +1,15 @@
 # Reuse boundaries on /v1/decide, live
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-09-26
 - Last verified: 2026-09-26
 - Scope: serving / `/v1/decide` parts-state reuse, fan-out, retained slots
 - Topic: decide-options
 - Related: GitHub #270, spec `docs/specs/decide/16-reuse-boundaries.md` (acceptance 7), ADR 0029 (amendment 2026-09-26), `docs/findings/2026-09-26-prefix-reuse-prior-art-for-decisions.md`
 - Superseded by: none
+- Corrected by: [GitHub #1032](https://github.com/gpillon/ignis/issues/1032),
+  [a decision asked again answers in the same bits](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)
 - Summary: With #270's boundaries a parts `state` is reused like a JSON one: a repeated ~2.7K-token head drops from ~500 to under 100 ms, a 4-question image fan-out ~10x (1,958 to ~205 ms); spec 16's E <= 2 x D misses by ~50 ms.
 
 ## Question
@@ -77,6 +79,9 @@ the experiment below).
    them, and every follower prefills the image again. F's head, by luck of
    geometry (its picture starts at token ~51), does reach past its image, which
    is why F dropped from 348 to ~225 with no other reuse available to it.
+   *2026-12-26: no longer so. Since GitHub #1032 a question's head may end
+   inside an image, and a follower rereads at most its last 127 tokens
+   ([what it costs since](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).*
 2. **Per-question fixed cost.** F with its head past the image still costs
    ~55 ms per follower. Every question re-acquires and re-renders its image
    and prompt on the CPU, in series, before the first submit (a 320x208 PNG's
@@ -126,6 +131,7 @@ costs ~40–55 ms of per-question work that #270 does not touch.
 - A head that ends inside an image would need a claimant able to resume
   mid-item — the encoder output for the remaining placeholders, which #243's
   lingering embedding cache may already hold — and #193 rules that out today.
+  *2026-12-26: built so on GitHub #1032, for questions alone.*
 
 ## Limits and unknowns
 

@@ -494,6 +494,35 @@ async fn a_reasoned_read_is_counted_by_what_it_claimed_of_its_reasonings_prompt_
     assert_eq!(counts(&server), [1, 0, 0], "a state with an image: claimed, lost, unkept");
 }
 
+/// GitHub #1032: at the served leaf's widths a read with under 64 tokens after
+/// its reasoning's opener resumes from the page its reasoning's prompt was
+/// kept to, inside the picture, and counts as claimed.
+#[tokio::test]
+async fn a_short_reasoned_read_over_a_picture_claims_all_but_its_last_rows() {
+    use ignis_server::metrics::{FollowerPrefix, FollowerStep};
+    let compute = Arc::new(MockCompute::new());
+    let scheduler = ConcreteScheduler::with_config(
+        SchedulerConfig { model: MODEL.into(), kv_page_tokens: 64, gdn_prefill_min_tokens: 64, ..SchedulerConfig::default() },
+        compute.clone() as Arc<dyn ignis_core::Compute>,
+    );
+    let server = with_images(
+        Server::new(Engine::new(Box::new(scheduler)), Box::new(crate::reasoning_template::OpenerTemplate))
+            .with_decide(DecideGroup { thinking_budget: 3, ..DecideGroup::default() })
+            .with_metrics(),
+    );
+    let (status, response) = decide(&server.app(), &over_image(r#""q":{"type":"noul","instructions":"Is it a button?"}"#, "low")).await;
+    assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("noul")), "{response}");
+    let picture = compute.prefill_calls()[0][0].multimodal.as_ref().expect("the state's picture").media[0].token_span;
+    let (start, tokens) = prefilled(&compute, 1);
+    let end = picture.begin + picture.count;
+    assert!(picture.begin < start as usize && start as usize + 2 * 64 > end, "resumed at {start}, the picture ends at {end}");
+    assert!((64..2 * 64 + 64).contains(&tokens.len()), "{} tokens read", tokens.len());
+    let metrics = server.metrics.as_ref().expect("metrics on");
+    let counts = [FollowerPrefix::Claimed, FollowerPrefix::Lost, FollowerPrefix::Unkept]
+        .map(|prefix| metrics.follower_steps(FollowerStep::Reasoned, prefix));
+    assert_eq!(counts, [1, 0, 0], "claimed, lost, unkept");
+}
+
 // ── what is refused ──────────────────────────────────────────────────────
 
 /// What a reasoned decision cannot be asked, each refused by its code
