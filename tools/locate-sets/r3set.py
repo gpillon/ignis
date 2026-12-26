@@ -21,6 +21,10 @@ it; a line whose normalized text occurs twice is not a target; targets are
 drawn round-robin over the sibling bins 0, 1-5, 6-50, > 50. Past 100K tokens
 siblings are counted for 400 sampled eligible lines (against every line),
 as `z23_r4.py` sampled 120: every line's count is quadratic in the window.
+Another set of the same making takes another `--seed`, its own tiers and
+targets, and `--exclude`, which draws no line of an earlier set's windows
+(GitHub #1031's: `--seed 20261256 --exclude r3-windows.json --cluster-tiers
+100000x2 --cluster-targets 5 --loghub-tiers 100000 --loghub-targets 5`).
 
 `show` prints each target with its three nearest lines, for writing a
 question that singles it out. `build` checks each question by
@@ -135,6 +139,17 @@ def stream_of(path, source):
     return [line for line in lines if line.strip()]
 
 
+def fresh_cut(lines, cost, budget, r, taken):
+    """`r2set.cut`'s window of `budget` tokens, drawn again while it shares a
+    line with one of `taken`'s (start, end) in the same stream; None where 200
+    draws find none."""
+    for _ in range(200):
+        got = cut(lines, cost, budget, r)
+        if got is None or all(got[1] <= start or got[0] >= end for start, end in taken):
+            return got
+    return None
+
+
 def pick_targets(lines, want, r, sampled):
     """`want` targets by `r2set.py`'s rule; siblings over a sample of 400
     eligible lines when `sampled`."""
@@ -163,34 +178,47 @@ def pick_targets(lines, want, r, sampled):
     return picks
 
 
+def tiers(text):
+    """`100000x2` as (100000, 2): that many windows of a tier's tokens."""
+    size, count = text.split("x")
+    return int(size), int(count)
+
+
 def windows(args):
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(args.tokenizer)
-    r = random.Random(SEED)
-    out = []
+    r = random.Random(args.seed)
+    out, taken = [], {}
+    for path in args.exclude:
+        for w in json.load(open(path, encoding="utf-8"))["windows"]:
+            taken.setdefault((w["source"], os.path.basename(w["file"])), []).append((w["start"], w["end"]))
+
+    def draw(wid, source, path, lines, cost, tier, want):
+        held = taken.setdefault((source, os.path.basename(path)), [])
+        got = fresh_cut(lines, cost, tier, r, held) if held else cut(lines, cost, tier, r)
+        if got is None:
+            return False
+        if args.exclude:
+            held.append(got[:2])
+        out.append({"id": wid, "source": source, "file": path, "tier": tier, "start": got[0], "end": got[1],
+                    "tokens": got[2], "want": want})
+        return True
+
     stream = stream_of(args.timeline, "cluster")
     cost = cost_of(tok, stream)
-    for tier, count in CLUSTER_TIERS:
+    for tier, count in args.cluster_tiers:
         for w in range(count):
-            got = cut(stream, cost, tier, r)
-            if got is None:
+            if not draw(f"c{tier // 1000:04}k-{w}", "cluster", args.timeline, stream, cost, tier, args.cluster_targets):
                 raise SystemExit(f"the capture holds no window of {tier} tokens")
-            out.append({"id": f"c{tier // 1000:04}k-{w}", "source": "cluster", "file": args.timeline,
-                        "tier": tier, "start": got[0], "end": got[1], "tokens": got[2], "want": 4})
     for system in sorted(SYSTEMS):
         path = os.path.join(args.loghub, f"{system}.log")
         lines = stream_of(path, "loghub")
         c = cost_of(tok, lines)
-        for tier in LOGHUB_TIERS:
+        for tier in args.loghub_tiers:
             if sum(c) < tier:
                 print(f"{system}: its stream holds no window of {tier} tokens ({sum(c)})")
-                continue
-            got = cut(lines, c, tier, r)
-            if got is None:
+            elif not draw(f"h-{system.lower()}-{tier // 1000:03}k", "loghub", path, lines, c, tier, args.loghub_targets):
                 print(f"{system}: no window of {tier} tokens found")
-                continue
-            out.append({"id": f"h-{system.lower()}-{tier // 1000:03}k", "source": "loghub", "file": path,
-                        "tier": tier, "start": got[0], "end": got[1], "tokens": got[2], "want": 3})
     for w in out:
         lines = window_lines(w)
         w["lines"] = len(lines)
@@ -198,7 +226,7 @@ def windows(args):
         print(f"{w['id']:22s} {w['tier']:>8} tokens {w['tokens']:>8} lines {len(lines):>6} targets "
               + " ".join(f"{p['line']}(s{p['siblings']})" for p in w["targets"]), flush=True)
     with open(args.out, "w", encoding="utf-8") as f:
-        json.dump({"seed": SEED, "windows": out}, f, indent=1)
+        json.dump({"seed": args.seed, "windows": out}, f, indent=1)
     at100 = sum(1 for w in out if w["tier"] == 100_000)
     print(f"{len(out)} windows, {sum(len(w['targets']) for w in out)} targets, {at100} at 100K tokens")
 
@@ -244,7 +272,8 @@ def check(q, lines, t, sib):
 
 
 def build(args):
-    meta = {w["id"]: w for w in json.load(open(args.windows, encoding="utf-8"))["windows"]}
+    drawn = json.load(open(args.windows, encoding="utf-8"))
+    meta = {w["id"]: w for w in drawn["windows"]}
     asked = json.load(open(args.questions, encoding="utf-8"))
     texts, rows, dropped = {}, [], []
     for q in asked["questions"]:
@@ -282,7 +311,7 @@ def build(args):
           f"{sum(r['variant'] == 'removed' for r in rows)} target-removed; {at100} windows at 100K tokens; "
           f"{len(dropped)} dropped")
     os.makedirs(args.out, exist_ok=True)
-    manifest = {"seed": SEED, "windows": texts, "questions": rows}
+    manifest = {"seed": drawn["seed"], "windows": texts, "questions": rows}
     body = json.dumps(manifest, ensure_ascii=False)
     with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8", newline="\n") as f:
         f.write(body)
@@ -300,6 +329,12 @@ def main():
     w.add_argument("--timeline", required=True)
     w.add_argument("--loghub", required=True)
     w.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
+    w.add_argument("--seed", type=int, default=SEED)
+    w.add_argument("--exclude", nargs="*", default=[], help="earlier window files: no line of theirs is drawn again")
+    w.add_argument("--cluster-tiers", type=tiers, nargs="*", default=CLUSTER_TIERS, metavar="TOKENSxWINDOWS")
+    w.add_argument("--loghub-tiers", type=int, nargs="*", default=LOGHUB_TIERS, metavar="TOKENS")
+    w.add_argument("--cluster-targets", type=int, default=4)
+    w.add_argument("--loghub-targets", type=int, default=3)
     w.add_argument("--out", required=True)
     s = sub.add_parser("show")
     s.add_argument("--windows", required=True)

@@ -168,6 +168,8 @@ candidates are in its `ignis.decide.located` event and not in the answer.
 
 ## Follow-ups
 
-- [GitHub #1031](https://github.com/gpillon/ignis/issues/1031) carries the
-  choice of a fix. `ids_in_sequence_lose_the_digits_a_question_names_them_by`
-  (`crates/core/tests/core_cpu/locate_fold.rs`) holds the cut as it is served.
+- The fold cuts at a separator since, so its rows are the `whole` render's:
+  [the build and its registered measurement](2026-12-26-a-folded-logs-rows-with-their-ids-whole.md).
+  `ids_in_sequence_keep_the_id_a_question_names_them_by`
+  (`crates/core/tests/core_cpu/locate_fold.rs`) holds it, and
+  `id_lookups.py` writes the rows this set was asked over itself.
