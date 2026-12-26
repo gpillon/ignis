@@ -637,7 +637,8 @@ curl http://127.0.0.1:8000/v1/decide \
  "found": 0.98,
  "segment": 1, "value": "09:21 ERROR billing: provider returned 503", "confidence": 0.999,
  "ranking": [{"segment": 1, "share": 0.999}, {"segment": 0, "share": 0.0004}, {"segment": 2, "share": 0.0001}],
- "pointers": [{"segment": 1, "value": "09:21 ERROR billing: provider returned 503", "share": 0.999}]}
+ "pointers": [{"segment": 1, "value": "09:21 ERROR billing: provider returned 503", "share": 0.999}],
+ "shortlist": {"candidates": 3, "rows": 3, "segments": 3}}
 ```
 
 - **The target** is the `state`, or the part `within` names (a JSON Pointer): a
@@ -707,6 +708,22 @@ answer names nothing: `segment`, `value` and `confidence` are `null` and
 `pointers` is empty, but `ranking` still lists the candidates — apply your own
 threshold, or take the best guess knowingly. The other routes always name a
 segment and carry no `found`.
+
+**`shortlist`**, from 0.12.2 and on every answer of this method, says how much
+of the text the last `choice` was given:
+
+| Field | What it counts |
+|---|---|
+| `candidates` | the rows the last `choice` was given, at most 16 |
+| `rows` | the rows they were kept from. With `compression: none`, every segment that can answer: a line or record with content, a sentence that is not a `# ` title. Folded, the rows of the one template the first `choice` picked, lines identical but for their time being one row |
+| `segments` | the target's segments with content. The lines of the templates a fold did not pick are counted here and not in `rows`: their template was set aside, and the last `choice` read none of them |
+
+**An answer that names nothing says that none of its `candidates` answers**, not
+that the text lacks the line: where `candidates` is less than `rows`, or the
+fold set other templates aside, there are lines the last `choice` never read.
+Before you take it for an absence, ask again with `compression: "none"` (it
+always names a line on the 27B: check it), with a question that quotes more of
+the line, or over less text (`within`, or a shorter `state`).
 
 **`confidence`, `ranking` and `pointers`** are the last `choice`'s
 probabilities — under a fold, times the probability of the template the first

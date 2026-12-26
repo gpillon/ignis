@@ -2095,7 +2095,11 @@ narrow the text to a few candidates — 5 templates at a fold's **level 1**, 16
 rows at its **level 2**, 16 lines, sentences or records otherwise — and a
 labelled `choice` over them decides, with no token generated. The heads narrow
 a very long text; the `choice` resolves near-duplicates, which it does well
-among a handful and badly among hundreds.
+among a handful and badly among hundreds. The answer's `shortlist` says what
+that last `choice` was given (GitHub #1031): its **candidates**, the **rows**
+they were kept from (a fold's are the picked template's; read whole, each
+**segment** that can answer is one) and the target's segments with content, so
+that "none of these" is told from "not in the text".
 
 **End reading**:
 A **shortlist**'s reading of logs and records: a segment scored by where it

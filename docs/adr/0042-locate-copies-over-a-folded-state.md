@@ -29,6 +29,9 @@ decides, with a reading per kind of text, and the vote stays as the other method
 - **`found`**: the same request asks the last `choice` again with a "none" option, and for logs a yes/no; a `found`
   under its threshold names no segment and keeps the ranking. Only the measured routes carry it: over a fold's
   values-only rows the "none" option fails.
+- **"Not found" is about the candidates, and the answer says so** (GitHub #1031): it carries how many candidates the
+  last `choice` was given, how many rows they were kept from and how many segments the target holds. A fold's rows
+  are the picked template's; the lines of the others are counted among the segments alone, as unread.
 - **A fold's row keeps every value whole**: what a slot's values share is cut only up to a separator. Cut inside an
   id, a row no longer holds what a question names, and the heads drop it
   ([finding](../findings/2026-12-25-a-folded-logs-heads-drop-the-row-an-id-names.md)).

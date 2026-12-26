@@ -634,13 +634,19 @@ fn the_decision_endpoint_documents_the_shortlist() {
         .iter()
         .find(|variant| variant.to_string().contains(r#""enum":["locate"]"#))
         .expect("a locate variant");
-    for field in ["kind", "method", "compression", "found", "pointers", "segment", "value", "confidence", "ranking"] {
+    for field in ["kind", "method", "compression", "found", "pointers", "segment", "value", "confidence", "ranking", "shortlist"] {
         assert!(located["properties"][field].is_object(), "the locate answer documents `{field}`: {located}");
     }
     assert!(!located["required"].to_string().contains("found"), "found rides three routes only: {located}");
     let pointer = schemas["LocatePointer"].to_string();
     for field in ["segment", "value", "share"] {
         assert!(pointer.contains(field), "LocatePointer documents `{field}`: {pointer}");
+    }
+    // GitHub #1031: how much of the text the last `choice` was given.
+    assert!(!located["required"].to_string().contains("shortlist"), "a vote carries none: {located}");
+    for field in ["candidates", "rows", "segments"] {
+        let property = &schemas["LocateShortlist"]["properties"][field];
+        assert!(property["description"].is_string(), "LocateShortlist documents `{field}`: {}", schemas["LocateShortlist"]);
     }
     let refused = document["paths"]["/v1/decide"]["post"]["responses"]["422"]["description"].to_string();
     for code in [

@@ -3649,6 +3649,9 @@ async fn every_combination_answers_and_found_rides_the_measured_routes() {
         assert_eq!((answer["kind"].as_str(), answer["method"].as_str(), answer["compression"].as_str()),
             (Some(kind), Some(method), Some(compression)), "{fields}: {response}");
         assert_eq!(answer.get("found").is_some(), finds, "{fields}: {response}");
+        // GitHub #1031: how much the last `choice` read rides every shortlist
+        // route, and no vote.
+        assert_eq!(answer.get("shortlist").is_some(), method == "shortlist", "{fields}: {response}");
         if !finds {
             assert!(answer["segment"].is_u64(), "a route without found always names a segment: {response}");
         }
@@ -3725,6 +3728,38 @@ async fn a_target_longer_than_a_window_is_read_in_windows_and_answered_in_the_or
         for (_, query) in &reads {
             assert!(query.key_count <= 60, "{kind}: a window reads at most its keys: {query:?}");
         }
+    }
+}
+
+/// GitHub #1031: a shortlist's answer says how much of its text the last
+/// `choice` was given: its `candidates`, the `rows` they were kept from, and
+/// the `segments` with content the text holds. Under a fold the rows are the
+/// picked template's, and the other templates' lines are in `segments` alone.
+#[tokio::test]
+async fn a_shortlists_answer_says_how_many_rows_its_last_choice_was_given_and_of_how_many() {
+    let blank = |lines: Vec<String>| [vec![String::new(), "   ".to_owned()], lines].concat();
+    let repeats: Vec<String> = (0..12).map(|i| format!("2026-09-28T10:00:{i:02}Z heartbeat ok")).collect();
+    for (what, state, fields, shortlist) in [
+        // Seven templates of twenty rows, one picked, sixteen of its rows kept.
+        ("a fold past sixteen rows", text_state(&log_lines(7, 20)), r#""kind":"log""#, [16, 20, 140]),
+        // Every row of the picked template was given; two templates were not.
+        ("a fold within sixteen rows", text_state(&blank(log_lines(3, 4))), r#""kind":"log""#, [4, 4, 12]),
+        // One row stands for lines identical but for their time.
+        ("a fold's repeats", text_state(&blank(repeats)), r#""kind":"log""#, [1, 1, 12]),
+        ("a log read whole", text_state(&blank(log_lines(3, 10))), r#""kind":"log","compression":"none""#, [16, 30, 30]),
+        ("records", records_state(20), r#""kind":"records""#, [16, 20, 20]),
+        ("records within sixteen", records_state(6), r#""kind":"records""#, [6, 6, 6]),
+        ("records folded", records_state(20), r#""compression":"template_fold""#, [16, 20, 20]),
+        // Six paragraphs of a title and three sentences: a title is no answer.
+        ("prose", text_state(&prose_lines(6)), r#""kind":"prose""#, [16, 18, 24]),
+    ] {
+        let compute = calibrated_compute();
+        let body = decide_body(&state, &format!(r#""q":{{"type":"locate","instructions":"which one",{fields}}}"#));
+        let (status, response) = decide(&app(compute.clone()), &body).await;
+        assert_eq!(status, 200, "{what}: {response}");
+        let [candidates, rows, segments] = shortlist;
+        let wanted = json!({"candidates": candidates, "rows": rows, "segments": segments});
+        assert_eq!(response["answers"]["q"]["shortlist"], wanted, "{what}: {response}");
     }
 }
 
