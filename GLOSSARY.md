@@ -2132,7 +2132,9 @@ showing their distinct values while they fit 600 characters, and `(xN)`.
 
 **Level 2**:
 One template's lines as their values only, values first and the line's time
-last, exact repeats one row with `(xN)`. The **shortlist** ranks rows by their
+last, exact repeats one row with `(xN)`. What a slot's values share at their
+ends is cut back to a separator, never inside an id, an address or a number
+(GitHub #1031). The **shortlist** ranks rows by their
 values and shows the last `choice` each row's first original line, because
 whether a line answers cannot be read from its values alone.
 

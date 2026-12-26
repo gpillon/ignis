@@ -633,12 +633,11 @@ curl http://127.0.0.1:8000/v1/decide \
 ```
 
 ```json
-{"type": "locate", "kind": "log", "method": "shortlist", "compression": "template_fold",
- "found": 0.97,
- "segment": 1, "value": "09:21 ERROR billing: provider returned 503", "confidence": 0.91,
- "ranking": [{"segment": 1, "share": 0.91}, {"segment": 0, "share": 0.05}],
- "pointers": [{"segment": 1, "value": "09:21 ERROR billing: provider returned 503", "share": 0.91},
-              {"segment": 0, "value": "09:21 INFO gateway: GET /v1/orders 200", "share": 0.05}]}
+{"type": "locate", "kind": "prose", "method": "shortlist", "compression": "none",
+ "found": 0.98,
+ "segment": 1, "value": "09:21 ERROR billing: provider returned 503", "confidence": 0.999,
+ "ranking": [{"segment": 1, "share": 0.999}, {"segment": 0, "share": 0.0004}, {"segment": 2, "share": 0.0001}],
+ "pointers": [{"segment": 1, "value": "09:21 ERROR billing: provider returned 503", "share": 0.999}]}
 ```
 
 - **The target** is the `state`, or the part `within` names (a JSON Pointer): a
@@ -656,7 +655,8 @@ curl http://127.0.0.1:8000/v1/decide \
   default). `auto` says `records` for an array of two or more JSON objects;
   otherwise it folds the target's first 2,000 non-blank segments into
   templates and says `log` when at least half of them fall in templates of
-  two or more, `prose` otherwise. The answer names what it resolved.
+  two or more, `prose` otherwise, as over the three unlike lines above. The
+  answer names what it resolved.
 - **`compression`**: `template_fold` (the default for a log) folds the log
   into templates and their values first, so nothing near its length is ever
   prefilled; `none` (the default for prose and records) reads the text as it
@@ -717,6 +717,13 @@ several sentences a two-part answer needs.
 
 - **Several lines identical but for their time** are one row of the fold; the
   answer is the first of them.
+- **A fold keeps ids whole.** A row leaves out what its template's values
+  share at their ends (`request=`), back to a separator (one of
+  `" , ; ( ) [ ] { } = |`): from 0.12.2 never a part of an id, an address or a
+  number, so a question can name a line by its id. Through 0.12.1 the cut fell
+  inside the value, `r4024` among `r4023` and `r4025` was read as `24`, and a
+  line asked for by such an id was often answered absent
+  ([what it lost](../../findings/2026-12-25-a-folded-logs-heads-drop-the-row-an-id-names.md)).
 - **Folding removes order and neighbours.** Level 1 drops every time, a
   line's neighbours are not read, and a bracket-opened line (`[svc-a] …`) is
   read as a source label — unless the bracket holds a time

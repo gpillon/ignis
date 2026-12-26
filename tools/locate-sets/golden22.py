@@ -6,7 +6,8 @@ Every case is synthetic — never a cluster line. Each family calls the
 reference function itself rather than a re-statement of it:
 
 - `fold`: `compress.fold(values=True)`, `summarize`, `level2`,
-  `_common_affixes` at the settings R2 was judged with;
+  `_shared_affixes` at the settings R2 was judged with, the affixes cut at a
+  separator since GitHub #1031;
 - `readings`: `zd_cache.key_features` (in f64, as `zd_logpipe.head_rank`
   reads it — not the f32 the npz files rounded to) and `zd_offline.zsum`,
   summed over heads, for the end reading (last + separator + next first key)
@@ -132,6 +133,15 @@ FOLD_INPUTS = {
         "[10.30 16:49:07] chrome.exe - proxy.cse.cuhk.edu.hk:5070 open through proxy proxy.cse.cuhk.edu.hk:5070 HTTPS",
         "[svc-a] a real label keeps its line 12",
         "[svc-a] a real label keeps its line 13",
+    ],
+    "affixes cut at a separator, never inside a value": [
+        *(f"2026-09-28T09:00:{i:02d}Z INFO payments request=r{4020 + i} user=u{7 + i % 2} amount={1230 + i:,}.50" for i in range(4)),
+        "node R32-M0-NF-C:J08-U01 generated core.194 on /10.251.214.112:50010 for blk_1344575558593443180",
+        "node R32-M0-NF-C:J12-U11 generated core.1423 on /10.251.42.191:50010 for blk_1344627648226805983",
+        ":961|Step_LSC|30002312|onExtend steps=[12,15] 12ms \"é-1\",",
+        ":360|Step_LSC|30002312|onExtend steps=[12,x] 17ms \"é-2\",",
+        "same values 12, same 13",
+        "same values 12, same 14",
     ],
     "one line": ["just one line with 12 values"],
     "one template": ["tick 1", "tick 2", "tick 3", "tick 3"],

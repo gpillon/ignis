@@ -71,21 +71,64 @@ fn every_line_is_in_exactly_one_template_and_one_row() {
     assert!(folded.templated_share() >= 0.5);
 }
 
-/// GitHub #1031, the limit as it is served: a slot's shared prefix is cut
-/// wherever the values stop agreeing, inside an id too, so ids in sequence
-/// keep only their last digits and no row holds the id a question names. The
-/// heads then keep the asked row among their sixteen about three times in
-/// ten, against 97 in a hundred over rows that keep the id whole
+/// GitHub #1031: a row holds the id a question names it by, whole. Cut
+/// wherever the values stopped agreeing, `r4024` was shown as `24`, and the
+/// heads kept the asked row among their sixteen about three times in ten,
+/// against 97 in a hundred over these rows
 /// (`docs/findings/2026-12-25-a-folded-logs-heads-drop-the-row-an-id-names.md`).
-/// A fold that keeps ids whole changes this test with the finding's measure.
 #[test]
-fn ids_in_sequence_lose_the_digits_a_question_names_them_by() {
+fn ids_in_sequence_keep_the_id_a_question_names_them_by() {
     let lines: Vec<String> = (0..60)
         .map(|i| format!("2026-09-28T09:00:{i:02}Z INFO payments request=r{} user=u{} amount={i}.50 status=200", 4000 + i, 7 + i % 5))
         .collect();
     let folded = fold(&lines);
     assert_eq!(folded.clusters.len(), 1);
     let rows = folded.level2(&lines, 0);
-    assert_eq!(rows.texts[24], "24 | 11 | 24 @ 2026-09-28T09:00:24Z", "r4024 is shown as 24");
-    assert!(rows.texts.iter().all(|row| !row.contains("r4024")), "no row holds the id");
+    assert_eq!(rows.texts[24], "r4024 | u11 | 24.50 @ 2026-09-28T09:00:24Z");
+}
+
+/// GitHub #1031: what the values of a slot share at their ends is cut at a
+/// separator, never inside a value: a quote, a bracket, `=`, `;`, `,` and `|`
+/// separate, while `.`, `:`, `/`, `-` and `_`, and a `,` between two digits,
+/// join the parts of one id, address, path or number. The shapes are those of
+/// the logs the fold is measured on.
+#[test]
+fn what_a_slots_values_share_is_cut_at_a_separator_and_never_inside_a_value() {
+    for (values, shown) in [
+        // An id whole, whatever its parts.
+        (["core.194", "core.1423"], ["core.194", "core.1423"]),
+        (["R32-M0-NF-C:J08-U01", "R32-M0-NF-C:J12-U11"], ["R32-M0-NF-C:J08-U01", "R32-M0-NF-C:J12-U11"]),
+        (["blk_1344575558593443180", "blk_1344627648226805983"], ["blk_1344575558593443180", "blk_1344627648226805983"]),
+        (["/10.251.214.112:50010", "/10.251.42.191:50010"], ["/10.251.214.112:50010", "/10.251.42.191:50010"]),
+        (["/var/log/pods/api-1/0.log", "/var/log/pods/api-2/0.log"], ["/var/log/pods/api-1/0.log", "/var/log/pods/api-2/0.log"]),
+        (["2005-06-05-06.46.36.197231", "2005-06-05-06.47.09.348028"], ["2005-06-05-06.46.36.197231", "2005-06-05-06.47.09.348028"]),
+        (["12ms", "17ms"], ["12ms", "17ms"]),
+        // The name of a field, the quotes and the brackets around a value.
+        (["request=r4024", "request=r4031"], ["r4024", "r4031"]),
+        (["application=\"foo\",", "application=\"fob\","], ["foo", "fob"]),
+        (["telnetd[15476]:", "telnetd[15592]:"], ["15476", "15592"]),
+        (["{\"id\":\"a-1\",\"ok\":true}", "{\"id\":\"a-2\",\"ok\":true}"], ["a-1", "a-2"]),
+        (["/v1/users?role=admin&id=12", "/v1/users?role=admin&id=13"], ["12", "13"]),
+        // Fields set apart by `|`, as the rows set values apart.
+        ([":961|Step_LSC|30002312|onExtend", ":360|Step_LSC|30002312|onExtend"], [":961", ":360"]),
+        // A `,` separates, and joins a number's digits.
+        (["type=40002,old=1542", "type=40021,old=1542"], ["40002", "40021"]),
+        (["amount=1,234.50", "amount=1,239.50"], ["1,234.50", "1,239.50"]),
+        (["1,234", "2,234"], ["1,234", "2,234"]),
+    ] {
+        let lines = values.map(|value| format!("event {value} done"));
+        let folded = fold(&lines);
+        assert_eq!(folded.clusters.len(), 1, "{values:?}");
+        assert_eq!(folded.level2(&lines, 0).texts, shown, "{values:?}");
+    }
+}
+
+/// GitHub #1031: a `,` joins two digits in one of the values, so it is cut
+/// in none of them, whichever line comes first.
+#[test]
+fn a_cut_does_not_turn_on_the_first_lines_value() {
+    let mut lines = ["event 1,234 done", "event 1,x done"];
+    assert_eq!(fold(&lines).level2(&lines, 0).texts, ["1,234", "1,x"]);
+    lines.reverse();
+    assert_eq!(fold(&lines).level2(&lines, 0).texts, ["1,x", "1,234"]);
 }

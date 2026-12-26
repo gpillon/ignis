@@ -81,8 +81,8 @@
    "level2": [
     {
      "texts": [
-      "2",
-      "3"
+      "12",
+      "13"
      ],
      "members": [
       [
@@ -215,12 +215,12 @@
    "level2": [
     {
      "texts": [
-      "a @ 2026-09-28T12:00:00Z",
-      "b @ 2026-09-28 12:00:01.123+02:00",
-      "c @ 2026/09/28 12:00",
-      "d @ 12:00:01",
-      "f @ 2026-09-28T12:00:00+0200",
-      "g @ 2026-09-28T12:00:00-07:00"
+      "/a @ 2026-09-28T12:00:00Z",
+      "/b @ 2026-09-28 12:00:01.123+02:00",
+      "/c @ 2026/09/28 12:00",
+      "/d @ 12:00:01",
+      "/f @ 2026-09-28T12:00:00+0200",
+      "/g @ 2026-09-28T12:00:00-07:00"
      ],
      "members": [
       [
@@ -391,8 +391,8 @@
    "level2": [
     {
      "texts": [
-      "12 | 3. | 45 | 1",
-      "7 | 1.2 | 99 | 2"
+      "12ms | 3.5s | 45% | 10.0.0.1:8080",
+      "7ms | 1.25s | 99% | 10.0.0.2:8080"
      ],
      "members": [
       [
@@ -405,8 +405,8 @@
     },
     {
      "texts": [
-      "deadbeef01 | 123e4567-e89b-12d3-a456-426614174 | ,2",
-      "cafebabe99 | 00000000-0000-0000-0000-000000000 | 2/"
+      "deadbeef01 | 123e4567-e89b-12d3-a456-426614174000 | 1,234",
+      "cafebabe99 | 00000000-0000-0000-0000-000000000000 | 12/34"
      ],
      "members": [
       [
@@ -419,8 +419,8 @@
     },
     {
      "texts": [
-      "2 | 2 | 7 | 7 | 3",
-      "3 | 3 | 8 | 8 | 4"
+      "12 | 42 | 17 | 17 | 3",
+      "13 | 43 | 18 | 18 | 4"
      ],
      "members": [
       [
@@ -433,8 +433,8 @@
     },
     {
      "texts": [
-      "2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 0 | 1",
-      "3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 1 | 2"
+      "12KB | 3mb | 4b | 5h | 6m | 7us | 8µs | 9μs | 10Kb | 11ſ",
+      "13KB | 4mb | 5b | 6h | 7m | 8us | 9µs | 10μs | 11Kb | 12ſ"
      ],
      "members": [
       [
@@ -530,8 +530,8 @@
    "level2": [
     {
      "texts": [
-      "gamm | del",
-      "zet | e"
+      "gamma | delta",
+      "zeta | eta"
      ],
      "members": [
       [
@@ -554,9 +554,9 @@
     },
     {
      "texts": [
-      "thre | four",
-      "thre | five",
-      "nin | ten"
+      "three | four",
+      "three | five",
+      "nine | ten"
      ],
      "members": [
       [
@@ -722,46 +722,46 @@
    "level2": [
     {
      "texts": [
-      "00 | 00",
-      "01 | 01",
-      "02 | 02",
-      "03 | 03",
-      "04 | 04",
-      "05 | 05",
-      "06 | 06",
-      "07 | 07",
-      "08 | 08",
-      "09 | 09",
-      "10 | 10",
-      "11 | 11",
-      "12 | 12",
-      "13 | 13",
-      "14 | 14",
-      "15 | 15",
-      "16 | 16",
-      "17 | 17",
-      "18 | 18",
-      "19 | 19",
-      "20 | 20",
-      "21 | 21",
-      "22 | 22",
-      "23 | 23",
-      "24 | 24",
-      "25 | 25",
-      "26 | 26",
-      "27 | 27",
-      "28 | 28",
-      "29 | 29",
-      "30 | 30",
-      "31 | 31",
-      "32 | 32",
-      "33 | 33",
-      "34 | 34",
-      "35 | 35",
-      "36 | 36",
-      "37 | 37",
-      "38 | 38",
-      "39 | 39"
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu000 | hhhhhhhhhhhhhhhhhhhh00",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu001 | hhhhhhhhhhhhhhhhhhhh01",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu002 | hhhhhhhhhhhhhhhhhhhh02",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu003 | hhhhhhhhhhhhhhhhhhhh03",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu004 | hhhhhhhhhhhhhhhhhhhh04",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu005 | hhhhhhhhhhhhhhhhhhhh05",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu006 | hhhhhhhhhhhhhhhhhhhh06",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu007 | hhhhhhhhhhhhhhhhhhhh07",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu008 | hhhhhhhhhhhhhhhhhhhh08",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu009 | hhhhhhhhhhhhhhhhhhhh09",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu010 | hhhhhhhhhhhhhhhhhhhh10",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu011 | hhhhhhhhhhhhhhhhhhhh11",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu012 | hhhhhhhhhhhhhhhhhhhh12",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu013 | hhhhhhhhhhhhhhhhhhhh13",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu014 | hhhhhhhhhhhhhhhhhhhh14",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu015 | hhhhhhhhhhhhhhhhhhhh15",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu016 | hhhhhhhhhhhhhhhhhhhh16",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu017 | hhhhhhhhhhhhhhhhhhhh17",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu018 | hhhhhhhhhhhhhhhhhhhh18",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu019 | hhhhhhhhhhhhhhhhhhhh19",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu020 | hhhhhhhhhhhhhhhhhhhh20",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu021 | hhhhhhhhhhhhhhhhhhhh21",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu022 | hhhhhhhhhhhhhhhhhhhh22",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu023 | hhhhhhhhhhhhhhhhhhhh23",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu024 | hhhhhhhhhhhhhhhhhhhh24",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu025 | hhhhhhhhhhhhhhhhhhhh25",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu026 | hhhhhhhhhhhhhhhhhhhh26",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu027 | hhhhhhhhhhhhhhhhhhhh27",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu028 | hhhhhhhhhhhhhhhhhhhh28",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu029 | hhhhhhhhhhhhhhhhhhhh29",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu030 | hhhhhhhhhhhhhhhhhhhh30",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu031 | hhhhhhhhhhhhhhhhhhhh31",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu032 | hhhhhhhhhhhhhhhhhhhh32",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu033 | hhhhhhhhhhhhhhhhhhhh33",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu034 | hhhhhhhhhhhhhhhhhhhh34",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu035 | hhhhhhhhhhhhhhhhhhhh35",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu036 | hhhhhhhhhhhhhhhhhhhh36",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu037 | hhhhhhhhhhhhhhhhhhhh37",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu038 | hhhhhhhhhhhhhhhhhhhh38",
+      "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuu039 | hhhhhhhhhhhhhhhhhhhh39"
      ],
      "members": [
       [
@@ -1005,8 +1005,8 @@
     },
     {
      "texts": [
-      "brûl",
-      "flamb"
+      "brûlée",
+      "flambée"
      ],
      "members": [
       [
@@ -1054,9 +1054,9 @@
    "level2": [
     {
      "texts": [
-      "foo | 2 (x4)",
-      "bar | 2",
-      "baz | 5"
+      "foo | 200 (x4)",
+      "bar | 200",
+      "baz | 500"
      ],
      "members": [
       [
@@ -1158,8 +1158,8 @@
    "level2": [
     {
      "texts": [
-      "lead",
-      "trail"
+      "leading",
+      "trailing"
      ],
      "members": [
       [
@@ -1193,8 +1193,8 @@
     },
     {
      "texts": [
-      "i",
-      "a"
+      "split",
+      "splat"
      ],
      "members": [
       [
@@ -1508,8 +1508,8 @@
     },
     {
      "texts": [
-      "Su | 4 | 2005] | 6 @ 04:51:08",
-      "Mo | 5 | 2005] | 7 @ 10:12:01"
+      "Sun | 04 | 2005] | 6 @ 04:51:08",
+      "Mon | 05 | 2005] | 7 @ 10:12:01"
      ],
      "members": [
       [
@@ -1533,8 +1533,8 @@
     },
     {
      "texts": [
-      "2",
-      "3"
+      "12",
+      "13"
      ],
      "members": [
       [
@@ -1542,6 +1542,192 @@
       ],
       [
        7
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "affixes cut at a separator, never inside a value",
+   "lines": [
+    "2026-09-28T09:00:00Z INFO payments request=r4020 user=u7 amount=1,230.50",
+    "2026-09-28T09:00:01Z INFO payments request=r4021 user=u8 amount=1,231.50",
+    "2026-09-28T09:00:02Z INFO payments request=r4022 user=u7 amount=1,232.50",
+    "2026-09-28T09:00:03Z INFO payments request=r4023 user=u8 amount=1,233.50",
+    "node R32-M0-NF-C:J08-U01 generated core.194 on /10.251.214.112:50010 for blk_1344575558593443180",
+    "node R32-M0-NF-C:J12-U11 generated core.1423 on /10.251.42.191:50010 for blk_1344627648226805983",
+    ":961|Step_LSC|30002312|onExtend steps=[12,15] 12ms \"é-1\",",
+    ":360|Step_LSC|30002312|onExtend steps=[12,x] 17ms \"é-2\",",
+    "same values 12, same 13",
+    "same values 12, same 14"
+   ],
+   "clusters": [
+    {
+     "label": "",
+     "template": [
+      "INFO",
+      "payments",
+      "<*>",
+      "user=u7",
+      "<*>"
+     ],
+     "members": [
+      0,
+      2
+     ]
+    },
+    {
+     "label": "",
+     "template": [
+      "INFO",
+      "payments",
+      "<*>",
+      "user=u8",
+      "<*>"
+     ],
+     "members": [
+      1,
+      3
+     ]
+    },
+    {
+     "label": "",
+     "template": [
+      "node",
+      "<*>",
+      "generated",
+      "<*>",
+      "on",
+      "<*>",
+      "for",
+      "<*>"
+     ],
+     "members": [
+      4,
+      5
+     ]
+    },
+    {
+     "label": "",
+     "template": [
+      ":961|Step_LSC|30002312|onExtend",
+      "steps=[12,15]",
+      "<v>",
+      "\"é-1\","
+     ],
+     "members": [
+      6
+     ]
+    },
+    {
+     "label": "",
+     "template": [
+      ":360|Step_LSC|30002312|onExtend",
+      "steps=[12,x]",
+      "<v>",
+      "\"é-2\","
+     ],
+     "members": [
+      7
+     ]
+    },
+    {
+     "label": "",
+     "template": [
+      "same",
+      "values",
+      "<v>",
+      "same",
+      "<v>"
+     ],
+     "members": [
+      8,
+      9
+     ]
+    }
+   ],
+   "level1": [
+    "INFO payments {request=r4020|request=r4022} user=u7 {amount=1,230.50|amount=1,232.50} (x2)",
+    "INFO payments {request=r4021|request=r4023} user=u8 {amount=1,231.50|amount=1,233.50} (x2)",
+    "node {R32-M0-NF-C:J08-U01|R32-M0-NF-C:J12-U11} generated {core.194|core.1423} on {/10.251.214.112:50010|/10.251.42.191:50010} for {blk_1344575558593443180|blk_1344627648226805983} (x2)",
+    ":961|Step_LSC|30002312|onExtend steps=[12,15] 12ms \"é-1\",",
+    ":360|Step_LSC|30002312|onExtend steps=[12,x] 17ms \"é-2\",",
+    "same values 12, same {13|14} (x2)"
+   ],
+   "level2": [
+    {
+     "texts": [
+      "r4020 | 1,230.50 @ 2026-09-28T09:00:00Z",
+      "r4022 | 1,232.50 @ 2026-09-28T09:00:02Z"
+     ],
+     "members": [
+      [
+       0
+      ],
+      [
+       2
+      ]
+     ]
+    },
+    {
+     "texts": [
+      "r4021 | 1,231.50 @ 2026-09-28T09:00:01Z",
+      "r4023 | 1,233.50 @ 2026-09-28T09:00:03Z"
+     ],
+     "members": [
+      [
+       1
+      ],
+      [
+       3
+      ]
+     ]
+    },
+    {
+     "texts": [
+      "R32-M0-NF-C:J08-U01 | core.194 | /10.251.214.112:50010 | blk_1344575558593443180",
+      "R32-M0-NF-C:J12-U11 | core.1423 | /10.251.42.191:50010 | blk_1344627648226805983"
+     ],
+     "members": [
+      [
+       4
+      ],
+      [
+       5
+      ]
+     ]
+    },
+    {
+     "texts": [
+      "12ms"
+     ],
+     "members": [
+      [
+       6
+      ]
+     ]
+    },
+    {
+     "texts": [
+      "17ms"
+     ],
+     "members": [
+      [
+       7
+      ]
+     ]
+    },
+    {
+     "texts": [
+      "12, | 13",
+      "12, | 14"
+     ],
+     "members": [
+      [
+       8
+      ],
+      [
+       9
       ]
      ]
     }

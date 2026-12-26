@@ -11,13 +11,17 @@ request r4024?". Every target is in the log; no answer is "absent".
 `ask`'s arms: `fold` (the default), `none` (the log read whole), and the
 fold's level-2 text sent as a log of its own and read whole, which is the
 reading the fold's second level does, over five renders of a row: `cut` (the
-fold's), `full` (the slots' values with no shared prefix cut), `last` (those,
-the id at the row's end), `lines` (the template's lines as sent) and `whole`
-(the shared prefix cut at `=`, never inside a value; added after the first
-four were read).
+fold's as this set was asked of it, the shared prefix and suffix cut wherever
+the values stop agreeing), `full` (the slots' values with no shared prefix
+cut), `last` (those, the id at the row's end), `lines` (the template's lines
+as sent) and `whole` (the shared prefix cut at `=`, never inside a value;
+added after the first four were read, and what the fold writes since).
+
+`fold_cut.py` asks other seeds of it, with questions whose id no line holds.
 """
 import json
 import math
+import os
 import random
 import sys
 import urllib.request
@@ -47,10 +51,14 @@ def ids_of(kind, n, rng):
     return out
 
 
-def log(seed, rows, kind):
-    """One log and its questions: `rows` payments, a login or a ledger entry after every fourth."""
+def log(seed, rows, kind, questions=QUESTIONS, absent=0):
+    """One log and its questions: `rows` payments, a login or a ledger entry
+    after every fourth; `questions` of them asked, and `absent` ids no line
+    holds, drawn with the others (in sequence, a gap between the first and the
+    last), whose `target` is None."""
     rng = random.Random(f"{seed}/{rows}/{kind}")
-    ids, lines, targets, tick = ids_of(kind, rows, rng), [], [], 0
+    ids, lines, targets, tick = ids_of(kind, rows + absent, rng), [], [], 0
+    missing = [ids.pop(i) for i in sorted(rng.sample(range(1, rows + absent - 1), absent), reverse=True)] if absent else []
     def stamp():
         nonlocal tick
         tick += rng.randrange(1, 4)
@@ -63,11 +71,12 @@ def log(seed, rows, kind):
             lines.append(f"{stamp()} INFO auth login ok user=u{rng.randrange(1, 100)} session=s{900 + i}")
         if i % 8 == 7:
             lines.append(f"{stamp()} INFO ledger posted entry=e{300 + i} account=a{rng.randrange(1, 100)}")
-    asked = sorted(rng.sample(range(rows), QUESTIONS))
+    asked = sorted(rng.sample(range(rows), questions))
     name = f"{kind}-{rows}-{seed}"
+    wording = "Which line is the payment request {}?".format
     return {"name": name, "ids": kind, "rows": rows, "lines": lines,
-            "questions": [{"id": f"{name}-{i}", "row": i, "target": targets[i],
-                           "instructions": f"Which line is the payment request {ids[i]}?"} for i in asked]}
+            "questions": [{"id": f"{name}-{i}", "row": i, "target": targets[i], "instructions": wording(ids[i])} for i in asked]
+            + [{"id": f"{name}-absent{n}", "row": None, "target": None, "instructions": wording(one)} for n, one in enumerate(missing)]}
 
 
 def make():
@@ -83,10 +92,19 @@ def payments(one):
     return texts, [one["lines"][m[0]] for m in members]
 
 
+def affixes_off(column):
+    """A slot's values with every character they all share at their start, and
+    then at their end, cut; one that nothing would be left of stays whole."""
+    pre = len(os.path.commonprefix(column))
+    suf = len(os.path.commonprefix([value[pre:][::-1] for value in column]))
+    return [value[pre:len(value) - suf] if len(value) > pre + suf else value for value in column]
+
+
 def rendered(one, render):
-    texts, lines = payments(one)
+    _, lines = payments(one)
     if render == "cut":
-        return texts
+        slots = [affixes_off(column) for column in zip(*(line.split(" ")[3:6] for line in lines))]
+        return [" | ".join(row) + f" @ {line.split(' ')[0]}" for line, row in zip(lines, zip(*slots))]
     if render == "lines":
         return lines
     out = []
