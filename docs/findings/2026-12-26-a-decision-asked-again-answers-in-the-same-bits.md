@@ -33,6 +33,7 @@ every served file, and does any other width switch still move one?
 | Qwen4-35B-A3B, NVFP4 | 150 | 0 | 0 of 253 (an earlier form of the test) |
 | Qwen4-35B-A3B, trellis | 150 | 0 | 0 of 149 |
 | 27B, NVFP4, its pictures cut as Qwen4-35B-A3B's (not kept) | 150 | 2, one `scalar` over the large picture, asked twice | 0 of 129 of 480 prompt tokens or fewer, 0 of 14 over a large picture, 6 of the 6 others |
+| 27B, NVFP4, as it is served | 150 | 0 | 0 of 69 over text of 480 tokens or fewer, 64 of the 80 others |
 
 The requests are the twin set, a `choice` over arrays of 3, 8, 20 and 60 records, six questions of six lengths in one
 request, every kind over a picture of 4,000 tokens, alone and four together, twice a pass, and a `locate` over the 60
@@ -40,12 +41,13 @@ request, every kind over a picture of 4,000 tokens, alone and four together, twi
 27B and the NVFP4 file, moved none between passes either.
 
 **Over a picture**, the text after it is most often under 64 tokens, so a question's one kept state is inside the
-picture: at the last page with 64 of its tokens left, where a question read whole is cut too. That is how
-Qwen4-35B-A3B is served; the 27B was read so up to the comparison below, and what is said of it here is that form's. In each pass the first
-of a pair of readings is whole and the second resumes there, and they are the same bits on all three files. An earlier
-form cut there only to keep or resume, and the 27B then read otherwise with and without it: a `noul` of 4,093 tokens
-0.996 with the slots and 0.910 without. The build before read that `noul` at 0.910 with both, and a `scalar` over the
-picture as 0.15 with them and 0.25 without.
+picture: at the last page with 64 of its tokens left, where a question read whole is cut too. That is how Qwen4-35B-A3B
+is served; the 27B was read so up to the comparison below, and what is said of it here is that form's. In each pass the
+first of a pair of readings is whole and the second resumes there, and they are the same bits on all three files. As
+served now the 27B's readouts over the large pictures begin again before the picture, its `number` and `scalar` at their
+opener's checkpoint, and none inside one: the test holds that. An earlier form cut there only to keep or resume, and the
+27B then read otherwise with and without it: a `noul` of 4,093 tokens 0.996 with the slots and 0.910 without. The build
+before read that `noul` at 0.910 with both, and a `scalar` over the picture as 0.15 with them and 0.25 without.
 
 The 27B's `scalar` moved between passes, not within one: its instructions fill a page before the picture, which other
 `scalar`s leave kept, and the first pass read it from token 64, the second from 0. Its first digit's share went from
@@ -121,6 +123,18 @@ every question was missed on the NVFP4 file by one `scalar` over a large picture
 (`too_many_digits`). The proposed temperatures fit: 2.48 is best on the NVFP4 file and 2.81 on the trellis one (log
 loss 0.442 and 0.367 at 2.5, 0.442 and 0.364 at the best), 0.82 on the 27B (0.174 at 0.75, 0.173).
 
+**The 27B with its pictures read as before** (`988fbd4ef`, the check registered below, run once on 2026-12-26, 450 W,
+context 262,144, four pairs): no bar was missed.
+
+- **All 304 first answers over a picture are in today's bits**, and none moved when asked again on either build, so the
+  four lost above are back: 36 of 40 right over the large pictures on both builds.
+- Text twins right 30 of 30 in every pass, 32 of 32 folded logs and 23 of 24 records on both. Texts over 480 tokens
+  still move: 6 of 32 folded logs on the new build, none on today's.
+- Thirteen of the 21 times read *open*, eleven of them over a picture. Over pictures the new build takes 0.95 to 1.06
+  of today's time, with bounds up to 1.18; the twin `point` 1.02, where the form not kept took 1.50. One pair of the
+  four was 3 to 21% slower over every kind of picture. The gains of the form not kept over large pictures (a `noul`
+  asked again in a quarter of the time) are given up with it. Over text the twins keep theirs: 0.46 to 0.62.
+
 **What else moved on the 27B with the slots off**: the three questions over 60 records and the six together (their
 prompts' tokens counted as one); every request of 480 prompt tokens or fewer agreed. A sure answer moved by 0.001 to 0.003; a doubtful one
 read 0.516 with the slots and 0.617 without.
@@ -143,7 +157,7 @@ next; its rope factor follows (3 and 3.25), and all 133 answers were in other bi
 Observed:
 
 1. **A question asked again repeats to the bit** on both Qwen4-35B-A3B files, whatever its kind, over text and images,
-   alone or in a fan-out, and on the 27B but for one `scalar` over a large picture.
+   alone or in a fan-out, and on the 27B over text up to 480 tokens.
 2. **On Qwen4-35B-A3B it is a function of its prompt alone**: read over kept state and read whole it is the same.
 3. **On the 27B it is one up to 480 tokens.** Past them a chunk reads the keys it computed itself exactly and those
    more than 512 before it from the KV codec, so a row's keys depend on the chunk it falls in, as Qwen4-35B-A3B's did
@@ -157,15 +171,15 @@ Observed:
    rule on every model.
 
 Inferred, from the third point and not isolated: cut inside the picture, the 27B's last rows read nearly all of it from
-the KV codec, where the last chunk of a whole read has its own keys exact; Qwen4-35B-A3B's rows read the same keys either
-way. On the 27B a long question asked again repeats while the server resumes it from the state it left, and may
-move once that state is gone and another request's, or none, is read over. On Flash-Next, by reading, a chunk's own keys are
-exact too and the splits follow its rows, so a question over text there repeats only from the same point.
+the KV codec, where the last chunk of a whole read has its own keys exact; Qwen4-35B-A3B's rows read the same keys
+either way. On the 27B a long question asked again repeats while the server resumes it from the state it left, and may
+move once that state is gone and another request's, or none, is read over. On Flash-Next, by reading, a chunk's own keys
+are exact too and the splits follow its rows, so a question over text there repeats only from the same point.
 
 ## Implications
 
 - The shares served with the retained slots on are now the ones read without them, by 2.3 in log-odds on average from
-  those before on Qwen4-35B-A3B and 0.7 on the 27B
+  those before on Qwen4-35B-A3B and 0.7 on the 27B, there over text alone
   ([the study's figures](2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md)). The temperatures proposed
   there (2.5 and 0.75) were fitted on the readings before; the default stays 1.
 - **A `locate`'s heads read the whole prompt's rows too now.** The floors of Qwen4-35B-A3B's served `locate` and its
@@ -180,24 +194,27 @@ exact too and the splits follow its rows, so a question over text there repeats 
 - A question over a picture on the 27B may resume from what a question over text left of the instructions they share,
   which is kept by the rule and so can end a page earlier than before; its bits are the same while those instructions
   are under 480 tokens.
-- Not measured: Flash-Next, a card other than the RTX 5090, a question asked while others decode (the cuts are held on
-  the CPU, `crates/core/tests/core_cpu/question_cuts.rs`; the 27B's chunks are narrower then, which moves a prompt over
-  480 tokens), and time but over a picture.
+- **On the 27B a long folded log asked again moves more often than before the rule**: 14 of 64 against 2 of 64 over the
+  two runs, all of 81,000 to 89,000 tokens, each right both times, its `found` by 0.10 at most. Why was not looked for.
+- Not measured: Flash-Next, a card other than the RTX 5090, and a question asked while others decode (the cuts are held
+  on the CPU, `crates/core/tests/core_cpu/question_cuts.rs`; the 27B's chunks are narrower then, which moves a prompt
+  over 480 tokens).
 - An image of under 64 tokens, which a load serves only with `vision.max_tokens` under 64, can leave a chunk that
   narrow between two images. It is the same chunk whatever is kept, so the answer repeats all the same.
 - The 2 folded answers of 24 that differed with the slots on and off (2026-12-25) were not looked for again.
 
 ## Follow-ups
 
-**The 27B's check, registered 2026-12-26 before its run**: the build that reads the 27B's pictures as before, against
-the same `main`, by the same tool, set, starts and bars, on the 27B alone (`run --files 27b` into a directory of its
-own). Two things differ. A bar is added: **every first answer over a picture, small or large, is in today's bits**, pair
-by pair. And no repeat over a picture is promised, so the bar on moved answers is of texts of at most 480 tokens. A
-picture's times are then those of the same work on both builds: four pairs can leave them open, by the spread below,
-and a time that misses is reported and not explained away. It is run once, without the extension.
+**The 27B's check, registered 2026-12-26 before its run (its results are above)**: the build that reads the 27B's
+pictures as before, against the same `main`, by the same tool, set, starts and bars, on the 27B alone (`run --files 27b`
+into a directory of its own). Two things differ. A bar is added: **every first answer over a picture, small or large, is
+in today's bits**, pair by pair. And no repeat over a picture is promised, so the bar on moved answers is of texts of at
+most 480 tokens. A picture's times are then those of the same work on both builds: four pairs can leave them open, by
+the spread below, and a time that misses is reported and not explained away. It is run once, without the extension.
 
-**The comparison of two builds, registered 2026-12-26, run the same day (its results are above)**: `main` at `83d0e3656` ("today") and the build that
-lands ("new"), by `tools/decide-repeats/decide_repeats.py`, on the RTX 5090 at 450 W and a context of 262,144.
+**The comparison of two builds, registered 2026-12-26, run the same day (its results are above)**: `main` at
+`83d0e3656` ("today") and the build that was to land ("new"), by `tools/decide-repeats/decide_repeats.py`, on the RTX
+5090 at 450 W and a context of 262,144.
 
 - **What had been read before it was registered.** On this change's build, a smoke of the tool asked the NVFP4 file the
   whole twin set twice and the temperature's grid: 0 of 120 answers moved, 30 of the 30 text twins that hold the

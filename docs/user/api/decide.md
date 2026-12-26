@@ -1010,7 +1010,8 @@ What holds, on the same server started the same way:
   while other requests are writing: this model computes a token's attention
   from its exact neighbours in the piece being read, and from the compressed
   cache beyond them. On an array of 60 records a sure answer moved by 0.003,
-  and a doubtful one from 0.52 to 0.62.
+  and a doubtful one from 0.52 to 0.62; of 64 questions over logs of more than
+  80,000 tokens 14 moved when asked again, each right both times.
 - **On Flash-Next, over text**, a question repeats where the server resumes it
   from the same place, at any length. This is read from the code: it has not
   been measured.
