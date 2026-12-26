@@ -47,8 +47,11 @@ RTX 5090 limited to 450 W, one leg, on the state that raised the ticket and on
 calibration questions, none of the set below: all twenty questions of that
 state are answered with their line on the 27B (14 before), `r4024` among them
 with `found` 0.88; of 54 lookups on each of the 27B and the trellis file, 36
-of 36 present ids named and 18 of 18 absent ones flagged. It also gave the
-seconds a question takes, from which the sizes below were cut.
+of 36 present ids named and 18 of 18 absent ones flagged. Of the
+calibration's real logs, 28 of 36 present lines were named on the 27B and 33
+of 46 on the trellis file, with no answer of the build before to set beside
+them. The leg also gave the seconds a question takes, from which the sizes
+below were cut.
 
 ### Registered before any question of the set is asked
 
