@@ -507,8 +507,9 @@ make stop
     server enlarges to it since #1027, the chain under that), with
     `"method": "chain"` and with `"method": "head"`, each with `undetermined`
     off on the question; the first scene of a size also as a `box` with
-    `"method": "head"`. A scene is a request of its own, so every time is a
-    full prefill. The table has one row a size: the method each default answer
+    `"method": "head"`. A scene is a request of its own, so its first
+    time is a full prefill; a later one of the same scene can resume inside
+    the picture, since #1032. The table has one row a size: the method each default answer
     named with its hits, the chain's hits, **the heads' hits beside the
     chain's on the scenes the heads answered**, the forced head ask (its hits,
     or `refused <code>` outside the file's sizes: `image_outside_head_size`),

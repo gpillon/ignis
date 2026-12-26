@@ -5275,7 +5275,7 @@ enum Collect<'a> {
     /// GitHub #1025: a [`Collect::Step`] asked once the shortlist's last
     /// labelled `choice` has picked, over the prompt that `choice` kept: a
     /// **follower step**. One that finds it gone would read its whole prompt,
-    /// which reads otherwise than a claimed one, and fails
+    /// a cost its route was not measured with, and fails
     /// (`locate_prefix_lost`) instead; where nothing is ever kept
     /// ([`kept_block`]) it reads its whole prompt, as every question of such
     /// a load does.

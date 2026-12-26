@@ -1011,10 +1011,10 @@ What holds, on the same server started the same way:
   and a doubtful one from 0.52 to 0.62.
 - **On the 27B, over an image** followed by a short text, a longer question
   is read from one place in the image, kept or not, and so repeats. It moves
-  where the server resumes from text kept before the image: a `scalar`'s own
-  instructions, which another `scalar` leaves kept, moved its first digit's
-  probability from 0.59 to 0.89 over an image of 4,000 tokens, the answer the
-  same.
+  where the server resumes from text kept before the image, as a `number`'s
+  or a `scalar`'s own instructions can be: those another `scalar` left kept
+  moved a `scalar`'s first digit's probability from 0.59 to 0.89 over an image
+  of 4,000 tokens, the answer the same.
 - **On Flash-Next** a question repeats where the server resumes it from the
   same place, at any length. This is read from the code: it has not been
   measured.

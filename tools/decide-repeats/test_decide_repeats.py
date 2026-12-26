@@ -48,14 +48,27 @@ class Requests(unittest.TestCase):
 
     def test_every_kind_is_asked_short_questions_over_a_picture_of_4000_tokens(self):
         asks = dr.large_pictures(0)
-        kinds = [next(iter(body["questions"].values()))["type"] for _, _, _, body in asks]
+        kinds = [next(iter(body["questions"].values()))["type"] for _, _, _, body, _ in asks]
         self.assertEqual({k: kinds.count(k) for k in kinds}, {"noul": 4, "choice": 2, "number": 3, "scalar": 2, "point": 2})
         self.assertEqual(len(asks[-1][3]["questions"]), 4)
         url = asks[0][3]["state"][0]["image_url"]["url"]
         self.assertTrue(url.startswith("data:image/png;base64,"))
-        self.assertTrue(all(body["state"][0]["image_url"]["url"] == url for _, _, _, body in asks))
+        self.assertTrue(all(body["state"][0]["image_url"]["url"] == url for _, _, _, body, _ in asks))
         self.assertNotEqual(dr.picture(1), url)
-        self.assertTrue(all(len(q["instructions"]) < 60 for _, _, _, body in asks for q in body["questions"].values()))
+        self.assertTrue(all(len(q["instructions"]) < 60 for _, _, _, body, _ in asks for q in body["questions"].values()))
+
+    def test_what_the_picture_shows_is_what_its_answers_are_scored_by(self):
+        for seed in range(dr.PAIRS):
+            drawn, shown = dr.squares(seed), dr.seen(seed)
+            self.assertEqual(len({at[:2] for at in drawn}), len(drawn))
+            self.assertEqual(shown["How many are blue?"] + sum(at[2] == "red" for at in drawn), shown["How many squares are there?"])
+            self.assertGreater(2 * shown["How many are blue?"], len(drawn))
+            scored = [q for *_, right in dr.large_pictures(seed) for q in right]
+            self.assertEqual(len(scored), 10)
+        for answer, value, is_right in (({"type": "noul", "noul": 0.9}, True, True), ({"type": "noul", "noul": 0.1}, True, False),
+                                        ({"type": "number", "number": 9}, 9, True), ({"type": "number", "number": None}, 9, False),
+                                        ({"type": "choice", "choice": "blue"}, "red", False), ({"type": "error"}, True, False)):
+            self.assertEqual(dr.right(answer, dr.Is(value)), is_right, answer)
 
     def test_each_pair_asks_logs_and_records_of_its_own_and_the_extension_the_same_again(self):
         for file in dr.FILES:
@@ -104,10 +117,10 @@ class Judge(unittest.TestCase):
         verdicts, _ = judge(legs(new=[one_pass(), one_pass(share=0.7500001)]))
         self.assertEqual(verdicts["no answer of the new build moves between passes"], "missed")
 
-    def test_the_27bs_long_prompts_are_not_promised_but_over_a_large_picture_all_but_a_scalars_are(self):
+    def test_the_27bs_long_prompts_are_not_promised_but_over_a_large_picture_all_but_a_numbers_and_a_scalars_are(self):
         name = "no answer of the new build moves between passes"
         for kind, medium, tokens, on_the_27b in (("folded log", "text", 481, "held"), ("folded log", "text", 480, "missed"),
-                                                 ("noul", "large picture", 4100, "missed"), ("scalar", "large picture", 4100, "held")):
+                                                 ("noul", "large picture", 4100, "missed"), ("scalar", "large picture", 4100, "held"), ("number", "large picture", 4100, "held")):
             asked = [row(kind, medium, "0/q", 50, {"noul": share}, right=True) | {"tokens": tokens} for share in (0.5, 0.6)]
             some = legs(today=[one_pass()[:-1] + asked[:1]] * 2, new=[one_pass()[:-1] + asked[:1], one_pass()[:-1] + asked[1:]])
             verdicts, notes = judge(some)
@@ -253,6 +266,20 @@ class Run(unittest.TestCase):
                 self.assertEqual(end, 2, said)
                 self.assertIn(gone.replace("/", os.sep).split(os.sep)[-1] + " is missing", said)
                 self.assertNotIn("HELD", said)
+
+    def test_a_run_gone_on_with_another_build_is_an_error_by_name(self):
+        with tempfile.TemporaryDirectory() as work:
+            mixed = os.path.join(work, "out")
+            shutil.copytree(self.out, mixed)
+            at = os.path.join(mixed, "27b", "new-2", "leg.json")
+            with open(at) as f:
+                said = json.load(f)
+            with open(at, "w") as f:
+                json.dump(said | {"exe_sha256": "0" * 64}, f)
+            end, said = self.judge(mixed)
+            self.assertEqual(end, 2)
+            self.assertIn("2 builds were asked as new's", said)
+            self.assertIn("today's build: ", self.judge(self.out)[1])
 
     def test_a_pass_short_of_a_question_and_an_extension_begun_are_errors(self):
         with tempfile.TemporaryDirectory() as work:

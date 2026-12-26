@@ -114,6 +114,8 @@ and the splits stay, so a question there repeats only from the same point.
 
 ## Limits and unknowns
 
+- By reading: on Flash-Next a short question over a picture that fitted one chunk now takes two, and so streams its
+  experts twice. Its time is not measured.
 - Not measured: Flash-Next, a card other than the RTX 5090, a question asked while others decode (the cuts are held on
   the CPU, `crates/core/tests/core_cpu/question_cuts.rs`; the 27B's chunks are narrower then, which moves a prompt over
   480 tokens), and time but over a picture.
@@ -144,7 +146,8 @@ lands ("new"), by `tools/decide-repeats/decide_repeats.py`, on the RTX 5090 at 4
   entailment set and the twins for the temperature.
 - **Bars on answers**, on each file: the new build answers every question; 0 of its answers in other bits between the
   passes of a start, on the 27B of those promised above: a prompt of at most 480 tokens, and any over the large picture
-  but a `scalar` (the others that move are listed); in its worst pass, no fewer of the text twins that hold the answer
+  but a `number` or a `scalar`, whose instructions can fill a page before the picture (the others that move are
+  listed); in its worst pass, no fewer of the text twins that hold the answer
   right than in today's median pass. An error is the build's that gave it, and is never a right answer.
 - **The bar on time**, for each kind on each medium (text, picture, large picture): a pair's figure is the median, over
   the questions, of a question's new time over today's, its two asks together; the bar is on the pairs' geometric mean
@@ -156,8 +159,13 @@ lands ("new"), by `tools/decide-repeats/decide_repeats.py`, on the RTX 5090 at 4
 - **One extension**, run if and only if a time reads open and nothing is missed on that file: four more pairs of the
   same questions, judged with the first four. A time still open after it is reported as its interval, and is not held:
   this set cannot tell 5% there.
-- **Beside the bars, read and not judged**: how the proposed temperature fits, and how many `locate` questions each
-  build answers right.
+- **Beside the bars, read and not judged**: how the proposed temperature fits; how many `locate` questions each build
+  answers right; how many of the ten questions of each large picture whose answer the drawing decides (what is there,
+  how many, which colour most) each build has right, the one reading here of whether the 27B's new readings of a large
+  picture are better or worse; and each of the two asks' time apart, since a slower repeat can hide behind a faster
+  first ask.
+- **Which builds**: each start keeps its program's sha256, and two programs under one name are an error. Amended before
+  the run, after a second review: this point, the `number` above and the last two readings.
 - **What it cannot tell apart.** The new build also carries GitHub #1031, which keeps the ids of a folded log whole and
   so makes its text longer. The answers that move are this change's alone, since each build is compared with itself. A
   folded log's time and its right answers are both changes' together, so the judge prints both builds' prompt tokens;

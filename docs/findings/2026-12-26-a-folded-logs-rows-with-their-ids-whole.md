@@ -230,6 +230,9 @@ nothing: other work held the machine during the first of its two passes.
   sixteen shapes, two questions in five past sixteen rows.
 - The Qwen4-35B-A3B files' floors were read on synthetic logs, and most of
   their pool is real ones, where the build before may already miss them.
+- Both builds here are without GitHub #1032's cuts, which land beside this
+  change and move a decision's shares a little; its own comparison asks folded
+  logs of the build that lands, not these id lookups.
 - The servers run with four retained slots in host memory and no KV-RAM, the
   host being short of memory, on both builds.
 

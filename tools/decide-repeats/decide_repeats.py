@@ -23,6 +23,7 @@ import base64
 import collections
 import functools
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -84,12 +85,19 @@ def arrays():
     return asks
 
 
+RGB = {"red": (200, 30, 30), "blue": (30, 60, 200)}
+
+
+def squares(seed):
+    """The squares of [`picture`], none touching another: column of twelve, row of seven, colour."""
+    return [((n * 7 + seed) % 12, (n * 5 + seed * 3) % 7, "blue" if n % 3 else "red") for n in range(9 + seed % 4)]
+
+
 @functools.lru_cache(maxsize=None)
 def picture(seed):
-    """A PNG of 2,560 by 1,600 pixels, 4,000 tokens, as a data URI: squares of three colours over a graded ground."""
+    """A PNG of 2,560 by 1,600 pixels, 4,000 tokens, as a data URI: [`squares`] over a graded ground."""
     width, height, side = 2560, 1600, 200
-    squares = [(((n * 7 + seed) % 12) * 210 + 5, ((n * 5 + seed * 3) % 7) * 225 + 5, bytes([(200, 30, 30), (30, 60, 200), (20, 140, 60)][n * n % 3]))
-               for n in range(9 + seed % 4)]
+    drawn = [(column * 210 + 5, row * 225 + 5, bytes(RGB[colour])) for column, row, colour in squares(seed)]
 
     @functools.lru_cache(maxsize=None)
     def row(band, crossed):
@@ -97,7 +105,7 @@ def picture(seed):
         for left, colour in crossed:
             pixels[3 * left:3 * (left + side)] = colour * side
         return b"\0" + bytes(pixels)
-    rows = [row(y // 40, tuple((left, colour) for left, top, colour in squares if top <= y < top + side)) for y in range(height)]
+    rows = [row(y // 40, tuple((left, colour) for left, top, colour in drawn if top <= y < top + side)) for y in range(height)]
 
     def chunk(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
@@ -117,15 +125,26 @@ OVER_A_PICTURE = {
 }
 
 
+def seen(seed):
+    """What [`picture`] shows, by the instructions of the questions one answer is right for."""
+    drawn = squares(seed)
+    return {"Is any square red?": True, "Do two squares touch?": False, "Yellow?": False, "Is the largest group of squares red?": False, "Green?": False,
+            "Which colour has the most squares?": "blue", "How many squares are there?": len(drawn),
+            "What is at the top left?": "a square" if any(at[:2] == (0, 0) for at in drawn) else "the ground",
+            "How many are blue?": sum(at[2] == "blue" for at in drawn), "How many colours do the squares have?": 2}
+
+
 def large_pictures(pair):
-    """Each kind asked alone over one large picture, then four short `noul` questions of it in one request."""
+    """Each kind asked alone over one large picture, then four short `noul` questions of it in one request; with what is
+    right, where one answer is."""
     state = [{"type": "image_url", "image_url": {"url": picture(pair % PAIRS)}}]
     asks = [(kind, "large picture", f"{pair % PAIRS}/{n}", {"state": state, "questions": {"q": {"type": kind, **question}}})
             for kind, questions in OVER_A_PICTURE.items() for n, question in enumerate(questions)]
     together = ["Is the largest group of squares red?", "Green?", "Is there a square at the bottom right?", "Is the ground one colour?"]
     asks.append(("noul, four in a request", "large picture", f"{pair % PAIRS}/together",
                  {"state": state, "questions": {f"q{n}": {"type": "noul", "instructions": text} for n, text in enumerate(together)}}))
-    return asks
+    shown = seen(pair % PAIRS)
+    return [(*asked, {q: Is(shown[of["instructions"]]) for q, of in asked[3]["questions"].items() if of["instructions"] in shown}) for asked in asks]
 
 
 def located(path, label, kind, compression, of="logs", asked=None):
@@ -183,10 +202,17 @@ def failed(answer):
     return "error" in answer or answer.get("type") == "error" or "read" not in answer and answer.get("outcome") in ("failed", "void", "not_served")
 
 
+Is = collections.namedtuple("Is", "value")
+
+
 def right(answer, targets):
-    """Whether a `locate` names a target, or names nothing where there is none. An error does neither."""
+    """Whether a `locate` names a target, or names nothing where there is none; whether another kind's answer [`Is`] the
+    one. An error is neither."""
     if failed(answer):
         return False
+    if isinstance(targets, Is):
+        given = answer.get(answer["type"])
+        return given is not None and (given > 0.5 if answer["type"] == "noul" else given) == targets.value
     return answer.get("segment") is None if targets is None else answer.get("segment") in targets
 
 
@@ -202,7 +228,7 @@ def post(bind, body):
 
 
 def ask(bind, asked):
-    """One row a question: its answer, whether a `locate` is right, its request's prompt tokens and its share of the
+    """One row a question: its answer, whether it is right where that is known, its request's prompt tokens and its share of the
     request's time."""
     rows = []
     for kind, medium, name, body, *targets in asked:
@@ -211,7 +237,7 @@ def ask(bind, asked):
         for q, a in answers.items():
             row = {"kind": kind, "medium": medium, "id": f"{name}/{q}", "ms": ms / len(answers), "answer": a,
                    "tokens": answer.get("usage", {}).get("input_tokens")}
-            rows.append(row | {"right": right(a, targets[0][q])} if targets else row)
+            rows.append(row | {"right": right(a, targets[0][q])} if targets and q in targets[0] else row)
     return rows
 
 
@@ -241,6 +267,11 @@ def power_limit():
 def program(path):
     """How `path` is started: a Python file, as the test's stand-ins are, by this Python."""
     return [sys.executable, path] if path.endswith(".py") else [path]
+
+
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def leg(args, file, build, pair):
@@ -274,7 +305,8 @@ def leg(args, file, build, pair):
             if pair == 0 and build == "new":
                 bench("grid.json", "--sets", "authored,entailment,twins", "--undetermined", "hidden", "--temperatures", f"1,{proposed}")
             with open(os.path.join(out, "leg.json"), "w") as f:
-                json.dump({"file": file, "build": build, "pair": pair, "models": models, "power_limit": watts}, f)
+                json.dump({"file": file, "build": build, "pair": pair, "models": models, "power_limit": watts,
+                           "exe": os.path.abspath(getattr(args, build)), "exe_sha256": sha256(getattr(args, build))}, f)
         finally:
             process.terminate()
             process.wait()
@@ -330,9 +362,9 @@ def moved(first, again):
 
 def promised(row, file):
     """Whether `row` is to answer the same whatever is kept: on the 27B a prompt of few tokens, or one over a large picture,
-    cut at one place, but a `scalar`'s, which may resume from its instructions' page before it."""
+    cut at one place, but a `number`'s or a `scalar`'s, which may resume from its instructions' page before it."""
     return (file != "27b" or (row["tokens"] or 0) <= ANY_CUT_ON_THE_27B
-            or row["medium"] == "large picture" and row["kind"] != "scalar")
+            or row["medium"] == "large picture" and row["kind"] not in ("number", "scalar"))
 
 
 def rights(rows):
@@ -342,8 +374,8 @@ def rights(rows):
 
 def log_ratios(today, new):
     """A pair's time by (kind, medium): the median, over the questions both builds answered every time, of the log of the
-    new build's time over today's, a question's time being that of its asks in the start together. Nothing between the
-    first ask and the next is hidden so: a repeat that costs more shows."""
+    new build's time over today's, a question's time being that of its asks in `today` and `new` together. A repeat that
+    costs more can hide behind a faster first ask, so the judge prints each ask's beside the bar's."""
     def by_question(passes):
         out = {k for rows in passes for k in map(key, filter(lambda r: failed(r["answer"]), rows))}
         ms = collections.Counter()
@@ -393,12 +425,15 @@ def judge_file(legs, about, file):
 
     # Read, no bar's: the new build is the joint one, and a folded log's ids stay whole on it (GitHub #1031).
     first = {build: [r for passes in legs[build].values() for r in passes[0]] for build in BUILDS}
-    for kind in sorted({r["kind"] for r in first["new"] if "right" in r and "settled" not in r}):
-        of = {build: [r for r in first[build] if r["kind"] == kind] for build in BUILDS}
-        notes.append(f"{kind}, first asks: right today {sum(r['right'] for r in of['today'])}, new {sum(r['right'] for r in of['new'])}, of {len(of['new'])}; "
+    for kind, medium in sorted({key(r)[:2] for r in first["new"] if "right" in r and "settled" not in r}):
+        of = {build: [r for r in first[build] if key(r)[:2] == (kind, medium) and "right" in r] for build in BUILDS}
+        notes.append(f"{kind}, {medium}, first asks: right today {sum(r['right'] for r in of['today'])}, new {sum(r['right'] for r in of['new'])}, of {len(of['new'])}; "
                      f"prompt tokens today {sum(r['tokens'] or 0 for r in of['today'])}, new {sum(r['tokens'] or 0 for r in of['new'])}")
 
-    ratios = [log_ratios(legs["today"][pair], legs["new"][pair]) for pair in sorted(legs["new"])]
+    def by_pairs(asked=slice(None)):
+        return [log_ratios(legs["today"][pair][asked], legs["new"][pair][asked]) for pair in sorted(legs["new"])]
+    ratios = by_pairs()
+    alone = [by_pairs(slice(n, n + 1)) for n in range(PASSES)]
     for group in sorted({key(r)[:2] for passes in legs["new"].values() for r in passes[0]}):
         by_pair = [r[group] for r in ratios if group in r]
         name = f"time, {group[0]}, {group[1]}"
@@ -408,7 +443,8 @@ def judge_file(legs, about, file):
         bar = math.log(TIME_RATIO)
         verdicts[name] = "held" if mean + off <= bar else "missed" if mean - off > bar else "open"
         notes.append(f"{name}: new over today {math.exp(mean):.3f}, {math.exp(mean - off):.3f} to {math.exp(mean + off):.3f}; "
-                     f"by pair {[round(math.exp(r), 3) for r in by_pair]}")
+                     f"by pair {[round(math.exp(r), 3) for r in by_pair]}; "
+                     f"by ask {[round(math.exp(statistics.mean(r[group] for r in ask)), 3) for ask in alone]}")
     return verdicts, notes
 
 
@@ -437,6 +473,9 @@ def load(out, file, pairs):
     """The starts of `file`, every one of `pairs` pairs with every question of it, or [`Incomplete`]."""
     legs, about = {build: {} for build in BUILDS}, set()
     for build in BUILDS:
+        exes = {read(out, file, f"{build}-{pair}", "leg.json")["exe_sha256"] for pair in range(pairs)}
+        if len(exes) != 1:
+            raise Incomplete(f"{file}: {len(exes)} builds were asked as {build}'s: {sorted(e[:12] for e in exes)}")
         for pair in range(pairs):
             at = f"{build}-{pair}"
             said = read(out, file, at, "leg.json")
@@ -459,6 +498,9 @@ def judge(args):
         try:
             legs, about = load(args.out, file, pairs)
             verdicts, notes = judge_file(legs, about, file)
+            for build in BUILDS:
+                said = read(args.out, file, f"{build}-0", "leg.json")
+                notes.append(f"{build}'s build: {said['exe']}, sha256 {said['exe_sha256'][:12]}")
             notes.append(temperature(read(args.out, file, "new-0", "grid.json"), FILES[file][2]))
         except Incomplete as error:
             print(f"## {file}: ERROR, no bar is read: {error}")
