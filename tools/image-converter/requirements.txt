@@ -15,7 +15,7 @@ torchvision==0.28.0
 # The first release with QwenImage21Pipeline (diffusers PR #14950, merged 2026-10-05).
 diffusers==0.41.0
 # Qwen3-VL (Qwen3VLForConditionalGeneration, Qwen3VLProcessor); the version tools/flash-next-converter runs.
-transformers==5.17.0
+transformers==5.25.0
 tokenizers==0.23.2
 safetensors==0.8.0
 numpy==2.5.3
