@@ -24,7 +24,8 @@ as `z23_r4.py` sampled 120: every line's count is quadratic in the window.
 Another set of the same making takes another `--seed`, its own tiers and
 targets, and `--exclude`, which draws no line of an earlier set's windows
 (GitHub #1031's: `--seed 20261256 --exclude r3-windows.json --cluster-tiers
-100000x2 --cluster-targets 5 --loghub-tiers 100000 --loghub-targets 5`).
+100000x2 --cluster-targets 11 --loghub-tiers 100000 --loghub-targets 11`, and
+the same with seed 20261259 and both earlier files excluded).
 
 `show` prints each target with its three nearest lines, for writing a
 question that singles it out. `build` checks each question by

@@ -2,47 +2,63 @@
 build before it on the same fresh questions.
 
   python fold_cut.py sets fresh --real <manifest.json> --out DIR
-  python fold_cut.py run DIR/fresh.json --file 27b --artifact PATH --today EXE --new EXE --out DIR
+  python fold_cut.py run DIR/fresh.json --file 27b --artifact PATH --before EXE --new EXE --out DIR
   python fold_cut.py judge DIR/fresh.json --out DIR
   python fold_cut.py refit DIR/calibration.json --file trellis --out DIR
 
 **The sets** (`make`), each kept as its states and its questions:
 
-- `ids`: `id_lookups.py`'s logs, four questions each whose id one line holds
-  and one whose id no line does;
-- `logs`: `locate_found.log_hosts`' synthetic logs, as `qwen4_fresh_set.py
-  --kinds logs` makes them. No asked line of theirs is in a template of more
-  than sixteen rows, so the cut cannot move which row the heads keep of it;
+- `ids`: `id_lookups.py`'s logs, six questions each whose id one line holds
+  and two whose id no line does;
 - `real`: a manifest of `r3set.py build` over windows of real logs, whose
-  asked lines are often in one. Every second question's removed twin is kept.
+  asked lines are often in a template of more than sixteen rows. The first
+  five present questions of a window are asked again of the window without
+  their five lines (`removed`);
+- `logs`: the absent questions of `locate_found.log_hosts`' synthetic logs, as
+  `qwen4_fresh_set.py --kinds logs` makes them. Their present ones are left
+  out: no asked line is in a template of more than sixteen rows, so the last
+  `choice` is given the same lines by either build.
 
 `fresh` is the set of the verdict. `calibration` holds seeds a verdict has
-read, for a new `found` cut only, and `second` seeds of its own for the one
-run that judges such a cut. A verdict is never read twice on one set.
+read, for a new `found` cut only, and `second` seeds and windows of its own for
+the one run that judges such a cut. A verdict is never read twice on one set.
 
 **`run`** starts each build's server in turn on one file and asks what
 `asked_of` says of that file, eight questions a request, resumed after a
 crash. `--server` is both servers' other flags, `--server-new` the new one's
 alone (a new `found` cut's).
 
-**The bars** (`bars_of`), per file, registered before any run:
+**The bars** (`bars_of`), per file, registered before any run. A bar with no
+question is an error, never a pass. A refused question is neither right nor
+flagged, on the build that refused it.
 
 - ids: right on 90% of the questions whose id is in the log and on 85% of
   those in sequence; 75% of the absent ids flagged;
-- `logs` and `real`: right not under the build before by more than two points;
-  `found` keeping 95% of the right picks; absent questions flagged at the rate
-  the file is served at (`FLOORS`). A rate the build before misses too on
-  these questions says nothing of the change: such a bar is read against that
-  build instead, by the same two points.
+- the other logs, `logs` and `real` as one pool, against the build before
+  question by question: those it had right and the new one has not, less the
+  reverse, at most `allowed(n)`; the same for the absent questions flagged;
+- the floors the served files are held to, over the same pool: `found` keeping
+  95% of the right picks, and each kind of absent question flagged at its rate
+  (`FLOORS`). A floor the build before misses too on these questions says
+  nothing of the change: there the new build is held to `allowed(n)` alone,
+  and the bar is named `under before too`, which is no pass.
 
-**The verdict** of a file: `holds`; `found alone misses`, when every bar
-missed is on what `found` keeps or flags, or is held by the picks before
-`found`; or `misses`. `refit` answers the second: the cut on `found` that the
-calibration set, read again through the new rows, gives (`refit`), or that no
-cut holds the bars there. It is then served and judged once, on `second`.
+**`allowed(n)`** is the net loss that a change that does nothing, but flips 3%
+of the answers each way, passes at most one time in ten. `sets` prints it for
+each pool with how often such a change misses and a loss of five points is
+caught.
+
+**The verdict** of a file: `holds`; `holds, under a floor the build before
+misses too`; `found alone misses`, when every bar missed is on what `found`
+keeps or flags, or would be held by the picks before `found`, and the new build
+refused none of its questions; or `misses`. `refit` answers the third: the cut
+on `found` that the calibration set, read again through the new rows, gives
+(`refit`), or that no cut holds the bars there. It is then served and judged
+once, on `second`.
 """
 import argparse
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -62,35 +78,40 @@ HOSTS = {3000: 5, 10500: 4, 30000: 1}
 class Seeds:
     ids: range
     logs: int
+    # The seed its real logs' windows were drawn with.
+    real: int
 
 
 SETS = {
-    "fresh": Seeds(range(2031, 2035), 20261257),
-    # The diagnosis's (GitHub #1031) and GitHub #1019's long logs, read before.
-    "calibration": Seeds(range(1031, 1035), 20261230),
-    "second": Seeds(range(3031, 3035), 20261258),
+    "fresh": Seeds(range(2031, 2033), 20261257, 20261256),
+    # The diagnosis's (GitHub #1031), GitHub #1019's long logs and set R3, read before.
+    "calibration": Seeds(range(1031, 1033), 20261230, 20261050),
+    "second": Seeds(range(3031, 3033), 20261258, 20261259),
 }
 
-# The floors each file's folded logs are served at, by kind of absent question.
-FLOORS = {
-    "27b": {"removed": 0.60, "authored": 0.65},
-    "trellis": {"removed": 0.80, "authored": 0.75},
-    "nvfp4": {"removed": 0.80, "authored": 0.75},
-}
-IDS_RIGHT, SEQUENCE_RIGHT, IDS_FLAGGED, KEPT = 0.90, 0.85, 0.75, 0.95
-POINTS = 0.02
+# The floors each file's folded logs are served at, by kind of absent question:
+# the 27B's, and the ones GitHub #1029 raised for the Qwen4-35B-A3B files.
+RAISED = {"removed": 0.80, "authored": 0.75}
+FLOORS = {"27b": R.FLAG_RATES["logs"], "trellis": RAISED, "nvfp4": RAISED}
+IDS_RIGHT, SEQUENCE_RIGHT, IDS_FLAGGED = 0.90, 0.85, 0.75
+# A change that does nothing: the share of the answers it flips each way, and
+# how often a paired bar may miss it.
+FLIPS, BY_CHANCE = 0.03, 0.10
 A_REQUEST = 8
 REAL_TIER = 100_000
+REMOVED = 5
 QUESTION = {"type": "locate", "kind": "log", "compression": "template_fold"}
 
 
 # ── the sets ──────────────────────────────────────────────────────────────
 
-def make(which, real=None):
-    """The set `which` with the `real` manifest's questions, if any."""
+def make(which, real):
+    """The set `which` with the `real` manifest's questions."""
     import locate_found
 
     seeds, states, index, questions = SETS[which], [], {}, []
+    if real["seed"] != seeds.real:
+        raise SystemExit(f"{which} takes the real logs drawn with seed {seeds.real}, not {real['seed']}")
 
     def add(part, id, state, variant, instruction, targets, ids=None):
         at = index.setdefault(state, len(states))
@@ -102,39 +123,34 @@ def make(which, real=None):
     for kind in id_lookups.IDS:
         for rows in id_lookups.ROWS:
             for seed in seeds.ids:
-                one = id_lookups.log(seed, rows, kind, questions=4, absent=1)
+                one = id_lookups.log(seed, rows, kind, questions=6, absent=2)
                 for q in one["questions"]:
                     here = q["target"] is not None
                     add("ids", q["id"], "\n".join(one["lines"]), "present" if here else "absent", q["instructions"],
                         [q["target"]] if here else [], kind)
     for q in locate_found.log_hosts(seeds.logs, sorted(HOSTS), HOSTS, 6, 2):
-        add("logs", q["id"], q["state"], q["variant"], q["instruction"], q["targets"])
-    removed = 0
-    for q in real["questions"] if real else ():
-        if q["tier"] > REAL_TIER:
-            continue
-        lines = real["windows"][q["window"]]
-        if q["variant"] == "removed":
-            removed += 1
-            if removed % 2 == 0:
-                continue
-            lines = lines[:q["remove"]] + lines[q["remove"] + 1:]
-        add("real", q["id"], "\n".join(lines), q["variant"], q["instruction"], q["targets"])
+        if q["variant"] != "present":
+            add("logs", q["id"], q["state"], q["variant"], q["instruction"], q["targets"])
+    windows = {}
+    for q in real["questions"]:
+        if q["tier"] <= REAL_TIER:
+            windows.setdefault(q["window"], []).append(q)
+    for window, asked in windows.items():
+        lines = real["windows"][window]
+        twins = [q for q in asked if q["variant"] == "removed"][:REMOVED]
+        gone = {q["remove"] for q in twins}
+        without = [line for i, line in enumerate(lines) if i not in gone]
+        for q in [q for q in asked if q["variant"] != "removed"] + twins:
+            add("real", q["id"], "\n".join(without if q["variant"] == "removed" else lines), q["variant"], q["instruction"], q["targets"])
     return {"which": which, "states": states, "questions": questions}
 
 
 def asked_of(file, doc):
-    """The questions put to `file`: its ids; the 27B's real logs, with their
-    removed twins; and on the Qwen4-35B-A3B files, whose floors were read on
-    them, the synthetic logs, with the real ones and no removed twin of those.
-    A set with no real logs asks the 27B the synthetic ones."""
-    real = any(q["set"] == "real" for q in doc["questions"])
-
-    def asked(q):
-        if file == "27b":
-            return q["set"] != "logs" or not real
-        return (q["set"], q["variant"]) != ("real", "removed")
-    return [q for q in doc["questions"] if asked(q)]
+    """The questions put to `file`: its ids and the real logs, and on the
+    Qwen4-35B-A3B files, whose floors were read on them, the synthetic logs in
+    place of the real ones' removed twins."""
+    return [q for q in doc["questions"]
+            if (q["set"] != "logs" if file == "27b" else (q["set"], q["variant"]) != ("real", "removed"))]
 
 
 # ── the run ───────────────────────────────────────────────────────────────
@@ -198,14 +214,14 @@ def answers_path(out, which, file, build):
 def run(args):
     doc = read(args.set)
     questions = asked_of(args.file, doc)
-    for build, exe in (("today", args.today), ("new", args.new)):
+    for build, exe in (("before", args.before), ("new", args.new)):
         if exe is None:
             continue
         path = answers_path(args.out, doc["which"], args.file, build)
-        before = read(path) if os.path.exists(path) else {"answers": {}}
-        if any(before.get(key, sha256(file)) != sha256(file) for key, file in (("set_sha256", args.set), ("exe_sha256", exe))):
+        saved = read(path) if os.path.exists(path) else {"answers": {}}
+        if any(saved.get(key, sha256(file)) != sha256(file) for key, file in (("set_sha256", args.set), ("exe_sha256", exe))):
             raise SystemExit(f"{path}: answers of another set or build: move them away first")
-        kept = before["answers"]
+        kept = saved["answers"]
         if len(kept) == len(questions):
             continue
         watts = subprocess.run(["nvidia-smi", "--query-gpu=power.limit", "--format=csv,noheader"], capture_output=True, text=True)
@@ -228,10 +244,24 @@ def run(args):
 
 # ── the judge ─────────────────────────────────────────────────────────────
 
-def tally(questions, answers, keep, hit):
-    """(hits, questions) of the questions `keep` takes."""
-    rows = [(q, answers[q["id"]]) for q in questions if keep(q)]
-    return sum(hit(q, a) for q, a in rows), len(rows)
+def over(n, net, lost, gained):
+    """The chance that `n` questions, each lost with chance `lost` and gained
+    with chance `gained`, lose more than `net` of them on balance."""
+    chance = [1.0]
+    for _ in range(n):
+        longer = [0.0] * (len(chance) + 2)
+        for i, p in enumerate(chance):
+            longer[i] += p * gained
+            longer[i + 1] += p * (1 - lost - gained)
+            longer[i + 2] += p * lost
+        chance = longer
+    return sum(chance[n + net + 1:])
+
+
+@functools.cache
+def allowed(n):
+    """The most questions of `n` a build may lose on balance to the one before."""
+    return next(net for net in range(n + 1) if over(n, net, FLIPS, FLIPS) <= BY_CHANCE)
 
 
 def picked(q, a):
@@ -246,60 +276,73 @@ def flagged(q, a):
     return "refused" not in a and a["named"] is None
 
 
-def bars_of(file, questions, today, new):
+def others(*variants):
+    """The questions of the pool of logs that ask for no id."""
+    return lambda q: q["set"] in ("logs", "real") and q["variant"] in variants
+
+
+def bars_of(file, questions, before, new):
     """Every registered bar of `file`: what the new build's answers give,
     beside the build before's."""
     out = []
 
-    def bar(name, keep, hit, rate, *, on_found=False, paired=False):
-        (mine, n), (theirs, before) = tally(questions, new, keep, hit), tally(questions, today, keep, hit)
-        if not n:
-            return
-        out.append({"bar": name, "hits": mine, "n": n, "rate": rate, "today": theirs, "today_n": before,
-                    "on_found": on_found, **held(mine, n, theirs, before, rate, paired)})
-        if hit is right and not out[-1]["pass"]:
-            # Missed by the pick, or by `found` over a pick that would hold it?
-            (mine, _), (theirs, _) = tally(questions, new, keep, picked), tally(questions, today, keep, right)
-            out[-1]["on_found"] = held(mine, n, theirs, before, rate, paired)["pass"]
+    def reached(rows, answers, hit, share):
+        return sum(hit(q, answers[q["id"]]) for q in rows) >= math.ceil(share * len(rows) - 1e-9)
 
-    def present(part, ids=None):
-        return lambda q: q["set"] == part and q["variant"] == "present" and ids in (None, q["ids"])
+    def as_before(rows, hit):
+        return sum(hit(q, before[q["id"]]) - hit(q, new[q["id"]]) for q in rows) <= allowed(len(rows))
 
-    bar("ids right", present("ids"), right, IDS_RIGHT)
-    bar("ids in sequence right", present("ids", "sequence"), right, SEQUENCE_RIGHT)
-    bar("ids absent flagged", lambda q: q["set"] == "ids" and q["variant"] == "absent", flagged, IDS_FLAGGED, on_found=True)
-    for part in ("logs", "real"):
-        bar(f"{part} right", present(part), right, None, paired=True)
-        # Of each build's own right picks, so over two counts.
-        kept = [tally([q for q in questions if picked(q, answers[q["id"]])], answers, present(part), right) for answers in (new, today)]
-        if kept[0][1]:
-            (mine, n), (theirs, before) = kept
-            out.append({"bar": f"{part} right picks kept", "hits": mine, "n": n, "rate": KEPT, "today": theirs, "today_n": before,
-                        "on_found": True, **held(mine, n, theirs, before, KEPT, True)})
-        for variant, rate in FLOORS[file].items():
-            bar(f"{part} {variant} flagged", lambda q: (q["set"], q["variant"]) == (part, variant), flagged, rate,
-                on_found=True, paired=True)
+    def bar(name, rows, hit, holds, needs, was=None, also=None):
+        """`holds(hit)` over `rows`, the build before's own `was` where they
+        differ; `also` says a floor missed was missed before too."""
+        if not rows:
+            raise SystemExit(f"{file}: no question for the bar '{name}', which would hold nothing")
+        was = rows if was is None else was
+        state = "holds" if holds(hit) else "under before too" if also and also() else "misses"
+        # Missed by the pick, or by `found` over a pick that would hold it? A
+        # refusal has neither.
+        served = not any("refused" in new[q["id"]] for q in rows)
+        out.append({"bar": name, "state": state, "needs": needs, "on_found": served and (hit is flagged or holds(picked)),
+                    "hits": sum(hit(q, new[q["id"]]) for q in rows), "n": len(rows),
+                    "before": sum(hit(q, before[q["id"]]) for q in was), "before_n": len(was)})
+
+    def rate(name, keep, hit, share):
+        rows = [q for q in questions if keep(q)]
+        bar(name, rows, hit, lambda hit: reached(rows, new, hit, share), f"{share:.0%}")
+
+    def paired(name, keep, hit):
+        rows = [q for q in questions if keep(q)]
+        bar(name, rows, hit, lambda hit: as_before(rows, hit), f"at most {allowed(len(rows))} lost net")
+
+    def floor(name, keep, hit, share, given=lambda q, a: True):
+        """Over the questions `given` says of each build's own answers."""
+        rows, was = ([q for q in questions if keep(q) and given(q, answers[q["id"]])] for answers in (new, before))
+        both = [q for q in rows if q in was]
+        bar(name, rows, hit, lambda hit: reached(rows, new, hit, share), f"{share:.0%}", was,
+            lambda: not reached(was, before, hit, share) and as_before(both, hit))
+
+    rate("ids right", lambda q: q["set"] == "ids" and q["variant"] == "present", right, IDS_RIGHT)
+    rate("ids in sequence right", lambda q: q["ids"] == "sequence" and q["variant"] == "present", right, SEQUENCE_RIGHT)
+    rate("ids absent flagged", lambda q: q["set"] == "ids" and q["variant"] == "absent", flagged, IDS_FLAGGED)
+    paired("other logs right", others("present"), right)
+    paired("other logs absent flagged", others(*FLOORS[file]), flagged)
+    floor("other logs right picks kept", others("present"), right, R.KEPT_RATE, picked)
+    for variant, share in FLOORS[file].items():
+        floor(f"other logs {variant} flagged", others(variant), flagged, share)
     return out
 
 
-def held(mine, n, theirs, before, rate, paired):
-    """Whether `mine` of `n` holds `rate`; `paired`, a bar with no rate of its
-    own, or whose rate the build before misses on these questions, is held at
-    `POINTS` under that build."""
-    if paired and (rate is None or theirs < rate * before - 1e-9):
-        return {"pass": not before or mine / n >= theirs / before - POINTS - 1e-9, "against": "today"}
-    return {"pass": mine >= rate * n - 1e-9, "against": "rate"}
-
-
 def verdict(bars):
-    missed = [b for b in bars if not b["pass"]]
-    return "holds" if not missed else "found alone misses" if all(b["on_found"] for b in missed) else "misses"
+    missed = [b for b in bars if b["state"] == "misses"]
+    if missed:
+        return "found alone misses" if all(b["on_found"] for b in missed) else "misses"
+    return "holds" if all(b["state"] == "holds" for b in bars) else "holds, under a floor the build before misses too"
 
 
 def judge(args):
     doc = read(args.set)
     for file in FLOORS:
-        paths = [answers_path(args.out, doc["which"], file, build) for build in ("today", "new")]
+        paths = [answers_path(args.out, doc["which"], file, build) for build in ("before", "new")]
         if not all(map(os.path.exists, paths)):
             print(f"{file}: not asked of both builds")
             continue
@@ -307,22 +350,30 @@ def judge(args):
         for kept, path in zip(both, paths):
             if kept["set_sha256"] != sha256(args.set) or any(q["id"] not in kept["answers"] for q in questions):
                 raise SystemExit(f"{path}: not every answer of this set")
-        today, new = (kept["answers"] for kept in both)
-        bars = bars_of(file, questions, today, new)
+        before, new = (kept["answers"] for kept in both)
+        bars = bars_of(file, questions, before, new)
         print(f"{file}: {verdict(bars)}")
         for b in bars:
-            need = f"today's {b['today']}/{b['today_n']} less two points" if b["against"] == "today" else f"{b['rate']:.0%}"
-            print(f"  {'holds ' if b['pass'] else 'MISSES'} {b['bar']}: {b['hits']}/{b['n']}, needs {need}; today {b['today']}/{b['today_n']}")
-        for part in ("ids", "logs", "real"):
-            asked = [q for q in questions if q["set"] == part and q["variant"] == "present"]
-            gained = sum(right(q, new[q["id"]]) and not right(q, today[q["id"]]) for q in asked)
-            lost = sum(right(q, today[q["id"]]) and not right(q, new[q["id"]]) for q in asked)
-            if asked:
-                print(f"  {part}: of {len(asked)} present, {gained} right only on the new build, {lost} only on today's")
-        for build, answers in (("today", today), ("new", new)):
+            print(f"  {b['state'].upper() if b['state'] != 'holds' else 'holds'} {b['bar']}: {b['hits']}/{b['n']}, "
+                  f"needs {b['needs']}; before {b['before']}/{b['before_n']}")
+        print("  its parts, not judged:")
+        for part, rows in parts(questions).items():
+            hits = (("right", right), ("picked right", picked)) if part.endswith("present") else (("flagged", flagged),)
+            print(f"    {part}: " + ", ".join(
+                f"{name} {sum(hit(q, new[q['id']]) for q in rows)}/{len(rows)} (before {sum(hit(q, before[q['id']]) for q in rows)}, "
+                f"{sum(hit(q, before[q['id']]) and not hit(q, new[q['id']]) for q in rows)} lost)" for name, hit in hits))
+        for build, answers in (("before", before), ("new", new)):
             refused = [a["refused"] for a in answers.values() if "refused" in a]
             if refused:
                 print(f"  {build}: {len(refused)} refused: {sorted(set(refused))}")
+
+
+def parts(questions):
+    """The questions by the set and the variant they are of."""
+    out = {}
+    for q in questions:
+        out.setdefault(f"{q['set']} {q['variant']}", []).append(q)
+    return out
 
 
 # ── a new cut on `found` ──────────────────────────────────────────────────
@@ -332,28 +383,27 @@ def refit(file, questions, answers):
     one that keeps every right pick (`found_rules.keep_all_cut`, as the
     Qwen4-35B-A3B files' logs are served) where it flags every kind of absent
     question at its floor; else the smallest that flags them so, where it
-    keeps `KEPT` of each set's right picks; else none."""
-    present, absent, rates = {}, {}, {}
+    keeps the served share of the right picks, of the ids' and of the other
+    logs'; else none."""
+    present, absent = {}, {}
+    rates = {"ids absent": IDS_FLAGGED, **{f"other logs {variant}": rate for variant, rate in FLOORS[file].items()}}
     for q in questions:
-        a = answers[q["id"]]
+        a, pool = answers[q["id"]], "ids" if q["set"] == "ids" else "other logs"
         if a.get("found") is None:
             continue
-        if q["variant"] == "present":
-            if picked(q, a):
-                present.setdefault(q["set"], []).append(a["found"])
-        else:
-            kind = (q["set"], q["variant"])
-            absent.setdefault(kind, []).append(a["found"])
-            rates[kind] = IDS_FLAGGED if q["set"] == "ids" else FLOORS[file][q["variant"]]
+        if q["variant"] != "present":
+            absent.setdefault(f"{pool} {q['variant']}", []).append(a["found"])
+        elif picked(q, a):
+            present.setdefault(pool, []).append(a["found"])
     every = [v for values in present.values() for v in values]
     all_kept, lowest = R.keep_all_cut(every, absent), R.choose_cut(every, absent, rates)[0]
 
     def figures(cut):
         return {"cut": cut, "kept": {k: [sum(v >= cut for v in vs), len(vs)] for k, vs in present.items()},
-                "flagged": {" ".join(k): [sum(v < cut for v in vs), len(vs)] for k, vs in absent.items()}}
+                "flagged": {k: [sum(v < cut for v in vs), len(vs)] for k, vs in absent.items()}}
 
     def holds(cut):
-        return (all(sum(v >= cut for v in vs) >= math.ceil(KEPT * len(vs) - 1e-9) for vs in present.values())
+        return (all(sum(v >= cut for v in vs) >= math.ceil(R.KEPT_RATE * len(vs) - 1e-9) for vs in present.values())
                 and all(sum(v < cut for v in vs) >= math.ceil(rates[k] * len(vs) - 1e-9) for k, vs in absent.items()))
     chosen = next((cut for cut in (all_kept, lowest) if holds(cut)), None)
     return {"chosen": chosen, "keeps_every_right_pick": figures(all_kept), "flags_at_the_floors": figures(lowest)}
@@ -382,10 +432,10 @@ def main():
     sub = ap.add_subparsers(dest="command", required=True)
     s = sub.add_parser("sets")
     s.add_argument("which", choices=tuple(SETS))
-    s.add_argument("--real", help="a manifest of `r3set.py build`")
+    s.add_argument("--real", required=True, help="a manifest of `r3set.py build`, of the set's own seed")
     r = sub.add_parser("run")
     r.add_argument("--artifact", required=True)
-    r.add_argument("--today", help="the build before the change; not asked where left out")
+    r.add_argument("--before", help="the build before the change; not asked where left out")
     r.add_argument("--new", required=True)
     r.add_argument("--bind", default="127.0.0.1:8131")
     r.add_argument("--server", default="", help="both servers' other flags, one string")
@@ -401,13 +451,16 @@ def main():
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     if args.command == "sets":
-        doc, path = make(args.which, read(args.real) if args.real else None), os.path.join(args.out, f"{args.which}.json")
+        doc, path = make(args.which, read(args.real)), os.path.join(args.out, f"{args.which}.json")
         write(path, doc)
         for file in FLOORS:
-            count = {}
-            for q in asked_of(file, doc):
-                count[f"{q['set']} {q['variant']}"] = count.get(f"{q['set']} {q['variant']}", 0) + 1
-            print(file, sum(count.values()), count)
+            asked = asked_of(file, doc)
+            print(file, len(asked), {part: len(rows) for part, rows in parts(asked).items()})
+            for pool, variants in (("right", ("present",)), ("absent flagged", tuple(FLOORS[file]))):
+                n = sum(map(others(*variants), asked))
+                print(f"  other logs {pool}: at most {allowed(n)} of {n} lost net; a change that does nothing misses it "
+                      f"{over(n, allowed(n), FLIPS, FLIPS):.1%} of the time, a loss of five points is caught "
+                      f"{over(n, allowed(n), FLIPS + 0.05, FLIPS):.1%} ({over(n, allowed(n), 0.05, 0):.1%} where nothing is flipped beside it)")
         print(path, "sha256", sha256(path))
     elif args.command == "refit":
         doc = read(args.set)

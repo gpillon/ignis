@@ -1554,10 +1554,14 @@
     "2026-09-28T09:00:01Z INFO payments request=r4021 user=u8 amount=1,231.50",
     "2026-09-28T09:00:02Z INFO payments request=r4022 user=u7 amount=1,232.50",
     "2026-09-28T09:00:03Z INFO payments request=r4023 user=u8 amount=1,233.50",
-    "node R32-M0-NF-C:J08-U01 generated core.194 on /10.251.214.112:50010 for blk_1344575558593443180",
-    "node R32-M0-NF-C:J12-U11 generated core.1423 on /10.251.42.191:50010 for blk_1344627648226805983",
-    ":961|Step_LSC|30002312|onExtend steps=[12,15] 12ms \"é-1\",",
-    ":360|Step_LSC|30002312|onExtend steps=[12,x] 17ms \"é-2\",",
+    "node K07-M2-PX-D:S14-T03 wrote dump.207 to /10.0.0.11:7001 as seg_9000000000000000417",
+    "node K07-M2-PX-D:S15-T03 wrote dump.2071 to /10.0.0.12:7001 as seg_9000000000000000422",
+    "pump :961|Main_Valve|700|onTurn opened by courier[301]: in 12ms at type=17,old=5 and x,234",
+    "pump :360|Main_Valve|700|onTurn opened by courier[322]: in 17ms at type=18,old=5 and 1,234",
+    "steps span=[12,x] read \"é-1\", with mode=1;depth=low of (5%) in {k7}",
+    "steps span=[12,15] read \"é-2\", with mode=2;depth=low of (6%) in {k8}",
+    "login token=\"dGVzdA==\", kept as key=Zm9vYg== by pod=\"a[1]\"",
+    "login token=\"YWJjZA==\", kept as key=YmFyZg== by pod=\"a[2]\"",
     "same values 12, same 13",
     "same values 12, same 14"
    ],
@@ -1595,11 +1599,11 @@
      "template": [
       "node",
       "<*>",
-      "generated",
+      "wrote",
       "<*>",
-      "on",
+      "to",
       "<*>",
-      "for",
+      "as",
       "<*>"
      ],
      "members": [
@@ -1610,25 +1614,56 @@
     {
      "label": "",
      "template": [
-      ":961|Step_LSC|30002312|onExtend",
-      "steps=[12,15]",
+      "pump",
+      "<*>",
+      "opened",
+      "by",
+      "<*>",
+      "in",
       "<v>",
-      "\"é-1\","
+      "at",
+      "<*>",
+      "and",
+      "<*>"
      ],
      "members": [
-      6
+      6,
+      7
      ]
     },
     {
      "label": "",
      "template": [
-      ":360|Step_LSC|30002312|onExtend",
-      "steps=[12,x]",
+      "steps",
+      "<*>",
+      "read",
+      "<*>",
+      "with",
+      "<*>",
+      "of",
       "<v>",
-      "\"é-2\","
+      "in",
+      "<*>"
      ],
      "members": [
-      7
+      8,
+      9
+     ]
+    },
+    {
+     "label": "",
+     "template": [
+      "login",
+      "<*>",
+      "kept",
+      "as",
+      "<*>",
+      "by",
+      "<*>"
+     ],
+     "members": [
+      10,
+      11
      ]
     },
     {
@@ -1641,17 +1676,18 @@
       "<v>"
      ],
      "members": [
-      8,
-      9
+      12,
+      13
      ]
     }
    ],
    "level1": [
     "INFO payments {request=r4020|request=r4022} user=u7 {amount=1,230.50|amount=1,232.50} (x2)",
     "INFO payments {request=r4021|request=r4023} user=u8 {amount=1,231.50|amount=1,233.50} (x2)",
-    "node {R32-M0-NF-C:J08-U01|R32-M0-NF-C:J12-U11} generated {core.194|core.1423} on {/10.251.214.112:50010|/10.251.42.191:50010} for {blk_1344575558593443180|blk_1344627648226805983} (x2)",
-    ":961|Step_LSC|30002312|onExtend steps=[12,15] 12ms \"é-1\",",
-    ":360|Step_LSC|30002312|onExtend steps=[12,x] 17ms \"é-2\",",
+    "node {K07-M2-PX-D:S14-T03|K07-M2-PX-D:S15-T03} wrote {dump.207|dump.2071} to {/10.0.0.11:7001|/10.0.0.12:7001} as {seg_9000000000000000417|seg_9000000000000000422} (x2)",
+    "pump {:961|Main_Valve|700|onTu|:360|Main_Valve|700|onTu} opened by {courier[301]:|courier[322]:} in {12ms|17ms} at {type=17,old=5|type=18,old=5} and {x,234|1,234} (x2)",
+    "steps {span=[12,x]|span=[12,15]} read {\"é-1\",|\"é-2\",} with {mode=1;depth=low|mode=2;depth=low} of {(5%)|(6%)} in {{k7}|{k8}} (x2)",
+    "login {token=\"dGVzdA==\",|token=\"YWJjZA==\",} kept as {key=Zm9vYg==|key=YmFyZg==} by {pod=\"a[1]\"|pod=\"a[2]\"} (x2)",
     "same values 12, same {13|14} (x2)"
    ],
    "level2": [
@@ -1685,8 +1721,8 @@
     },
     {
      "texts": [
-      "R32-M0-NF-C:J08-U01 | core.194 | /10.251.214.112:50010 | blk_1344575558593443180",
-      "R32-M0-NF-C:J12-U11 | core.1423 | /10.251.42.191:50010 | blk_1344627648226805983"
+      "K07-M2-PX-D:S14-T03 | dump.207 | /10.0.0.11:7001 | seg_9000000000000000417",
+      "K07-M2-PX-D:S15-T03 | dump.2071 | /10.0.0.12:7001 | seg_9000000000000000422"
      ],
      "members": [
       [
@@ -1699,21 +1735,43 @@
     },
     {
      "texts": [
-      "12ms"
+      ":961 | 301 | 12ms | 17 | x,234",
+      ":360 | 322 | 17ms | 18 | 1,234"
      ],
      "members": [
       [
        6
+      ],
+      [
+       7
       ]
      ]
     },
     {
      "texts": [
-      "17ms"
+      "12,x | é-1 | 1 | 5% | k7",
+      "12,15 | é-2 | 2 | 6% | k8"
      ],
      "members": [
       [
-       7
+       8
+      ],
+      [
+       9
+      ]
+     ]
+    },
+    {
+     "texts": [
+      "dGVzdA== | Zm9vYg== | 1",
+      "YWJjZA== | YmFyZg== | 2"
+     ],
+     "members": [
+      [
+       10
+      ],
+      [
+       11
       ]
      ]
     },
@@ -1724,10 +1782,10 @@
      ],
      "members": [
       [
-       8
+       12
       ],
       [
-       9
+       13
       ]
      ]
     }

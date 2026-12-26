@@ -1161,7 +1161,7 @@ async fn last_request(
             (shortlist(&scores, &candidate, SHORTLIST_LEN), rows)
         }
     };
-    let read = LocateShortlist {
+    let given = LocateShortlist {
         candidates: segments.len(),
         rows,
         segments: question.texts.iter().filter(|text| !text.trim().is_empty()).count(),
@@ -1211,7 +1211,7 @@ async fn last_request(
             .map_err(|refusal| failed(refusal.code, refusal.message))?;
         prompts.push(ready);
     }
-    Ok(Last { labels: labels[..segments.len()].to_vec(), segments, shortlist: read, evidence, steps, prompts })
+    Ok(Last { labels: labels[..segments.len()].to_vec(), segments, shortlist: given, evidence, steps, prompts })
 }
 
 /// The first `k` candidates of a question's merged reading of text

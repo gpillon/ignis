@@ -698,10 +698,11 @@ lines too long for the context) is that question's `error` answer with its
 code, beside its siblings' answers, not a 422.
 
 **`found`** — on `log` + `template_fold`, `prose` + `none` and `records` +
-`none` — says whether the text answers at all. The last `choice` is asked
-again, in the same request, with one more option "no line (sentence) of the
-evidence answers the criterion", and for a folded log with a yes/no "Is there
-a line in the evidence that answers this question: …". `found` is `1 -
+`none` — says whether any of the lines, sentences or records the last `choice`
+was given answers, not whether the text does (`shortlist`, below). The last
+`choice` is asked again, in the same request, with one more option "no line
+(sentence) of the evidence answers the criterion", and for a folded log with a
+yes/no "Is there a line in the evidence that answers this question: …". `found` is `1 -
 p(none)` (averaged with the yes/no's `p(yes)` for a log): the 27B's rule;
 Qwen4-35B-A3B reads its own ([below](#a-locate-on-qwen4-35b-a3b)). **Below 0.5** the
 answer names nothing: `segment`, `value` and `confidence` are `null` and
@@ -719,8 +720,11 @@ of the text the last `choice` was given:
 | `segments` | the target's segments with content. The lines of the templates a fold did not pick are counted here and not in `rows`: their template was set aside, and the last `choice` read none of them |
 
 **An answer that names nothing says that none of its `candidates` answers**, not
-that the text lacks the line: where `candidates` is less than `rows`, or the
-fold set other templates aside, there are lines the last `choice` never read.
+that the text lacks the line. Only where `rows` equals `segments` and
+`candidates` equals `rows` was the whole text given. Where `candidates` is less
+than `rows`, some rows were left out. Where `rows` is less than `segments`, a
+fold may have set whole templates aside, whose lines were not read either: that
+or lines repeated but for their time, and the answer does not tell which.
 Before you take it for an absence, ask again with `compression: "none"` (it
 always names a line on the 27B: check it), with a question that quotes more of
 the line, or over less text (`within`, or a shorter `state`).
@@ -734,12 +738,15 @@ several sentences a two-part answer needs.
 
 - **Several lines identical but for their time** are one row of the fold; the
   answer is the first of them.
-- **A fold keeps ids whole.** A row leaves out what its template's values
-  share at their ends (`request=`), back to a separator (one of
-  `" , ; ( ) [ ] { } = |`): from 0.12.2 never a part of an id, an address or a
-  number, so a question can name a line by its id. Through 0.12.1 the cut fell
-  inside the value, `r4024` among `r4023` and `r4025` was read as `24`, and a
-  line asked for by such an id was often answered absent
+- **A fold's rows keep ids.** A row leaves out what its template's values
+  share at their ends (`request=`, a closing quote), and from 0.12.2 only back
+  to one of `" , ; ( ) [ ] { } = |`. An id, an address or a number written
+  without them stays whole, so a question can name a line by it: `r4024`,
+  `10.0.0.11:7001`, and also `1,234` and the `==` that ends an encoded value.
+  One written with them is cut there: of `a[1]` and `a[2]` the rows keep `1`
+  and `2`. Through 0.12.1 the cut fell anywhere, `r4024` among `r4023` and
+  `r4025` was read as `24`, and a line asked for by such an id was often
+  answered absent
   ([what it lost](../../findings/2026-12-25-a-folded-logs-heads-drop-the-row-an-id-names.md)).
 - **Folding removes order and neighbours.** Level 1 drops every time, a
   line's neighbours are not read, and a bracket-opened line (`[svc-a] …`) is

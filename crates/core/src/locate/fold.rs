@@ -277,9 +277,10 @@ fn separates(value: &[char], at: usize) -> bool {
 
 /// The prefix and suffix, in code points, cut off every value of a slot, so a
 /// row shows what differs: what the values share (`application=`, a closing
-/// quote), back to a **separator** ([`separates`], in every value), so that a
+/// quote), back to a character that [`separates`] in every value, so that a
 /// row holds the id, the address or the number a question names whole (GitHub
-/// #1031). Nothing where the values are all the same.
+/// #1031). A `=` opens a value and never closes one, so the `==` that ends an
+/// encoded one stays. Nothing where the values are all the same.
 fn shared_affixes(values: &[Vec<char>]) -> (usize, usize) {
     let Some((first, rest)) = values.split_first() else {
         return (0, 0);
@@ -291,7 +292,7 @@ fn shared_affixes(values: &[Vec<char>]) -> (usize, usize) {
     let shared = (0..shortest).take_while(|&i| rest.iter().all(|v| v[i] == first[i])).count();
     let pre = (1..=shared).rev().find(|&n| values.iter().all(|v| separates(v, n - 1))).unwrap_or(0);
     let shared = (1..=shortest - pre).take_while(|&n| rest.iter().all(|v| v[v.len() - n] == first[first.len() - n])).count();
-    let suf = (1..=shared).rev().find(|&n| values.iter().all(|v| separates(v, v.len() - n))).unwrap_or(0);
+    let suf = (1..=shared).rev().find(|&n| values.iter().all(|v| v[v.len() - n] != '=' && separates(v, v.len() - n))).unwrap_or(0);
     (pre, suf)
 }
 

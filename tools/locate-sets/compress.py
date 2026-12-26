@@ -141,9 +141,11 @@ def _separates(value, at):
 def _shared_affixes(values):
     """The prefix and suffix cut off every value of a slot, so a row shows
     what differs: what the values share (`application=`, a closing quote),
-    back to a separator in every value (`_separates`), so that an id is never
-    cut inside (GitHub #1031; cut wherever they stopped agreeing before it).
-    Nothing where the values are all the same."""
+    back to a separator in every value (`_separates`), so that an id, an
+    address or a number is not cut inside (GitHub #1031; cut wherever they
+    stopped agreeing before it). A `=` opens a value and never closes one, so
+    the `==` that ends an encoded one stays. Nothing where the values are all
+    the same."""
     if len(set(values)) < 2:
         return 0, 0
     shortest = min(len(v) for v in values)
@@ -154,7 +156,7 @@ def _shared_affixes(values):
     shared = 0
     while shared < shortest - pre and len({v[-1 - shared] for v in values}) == 1:
         shared += 1
-    suf = next((n for n in range(shared, 0, -1) if all(_separates(v, len(v) - n) for v in values)), 0)
+    suf = next((n for n in range(shared, 0, -1) if all(v[-n] != "=" and _separates(v, len(v) - n) for v in values)), 0)
     return pre, suf
 
 

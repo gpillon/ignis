@@ -1,7 +1,7 @@
 # A folded log's rows lose the digits of the id a question names, and the heads drop the row
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-25
 - Last verified: 2026-12-25
 - Scope: `/v1/decide` `locate` over a log on the 27B's served NVFP4 file: which step loses a line that exists
@@ -10,7 +10,8 @@
     [the shortlist's acceptance](2026-09-28-locate-shortlist-acceptance-partial.md);
     [ADR 0042](../adr/0042-locate-copies-over-a-folded-state.md); `tools/locate-sets/id_lookups.py`
 - Superseded by: none
-- Summary: 27B, `yarn:4`: the fold cuts the prefix ids share inside the id (`r4024` shown as `024`), the end heads keep the asked row on 34 of 120 lookups of ids in sequence, 117 with ids whole, and a miss answers "absent".
+- Corrected by: [the fold that cuts only at a separator](2026-12-26-a-folded-logs-rows-with-their-ids-whole.md)
+- Summary: 27B, `yarn:4`, through 0.12.1: the fold cut the prefix ids share inside the id (`r4024` shown as `024`) and the end heads kept the asked row on 34 of 120 lookups in sequence, 117 with ids whole; since, ids stay whole.
 
 ## Question
 
@@ -129,7 +130,9 @@ find 98%.
 
 Observed: the fold's second level cuts the prefix a slot's values share
 wherever they stop agreeing, inside an id too. Leaving the id whole, and
-changing nothing else, keeps 97% of the same rows.
+changing nothing else, keeps 97% of the same rows. (2026-12-26: true through
+0.12.1. Since, the cut stops at a separator, so an id written without one is
+whole: [the change and its measurement](2026-12-26-a-folded-logs-rows-with-their-ids-whole.md).)
 
 Inferred: that cut is the cause. The row no longer holds what the question
 names, so the heads rank by what is left (in the ticket's state, rows of user
@@ -140,6 +143,8 @@ Observed: the answer misleads. "Absent" with `found` near 0 is the answer of a
 log that does not hold the line, and here means "not among the 16 of 115 rows
 that were read". The server knows which it is: the row count and the
 candidates are in its `ignis.decide.located` event and not in the answer.
+(2026-12-26: from 0.12.2 the answer carries them, as
+[`shortlist`](../user/api/decide.md#finding-a-line-or-an-item).)
 
 ## Implications
 
@@ -168,7 +173,9 @@ candidates are in its `ignis.decide.located` event and not in the answer.
 
 ## Follow-ups
 
-- The fold cuts at a separator since, so its rows are the `whole` render's:
+- Both changes are made. The answer says how many rows it was given
+  (`shortlist`), and the fold cuts at a separator, so its rows are the `whole`
+  render's:
   [the build and its registered measurement](2026-12-26-a-folded-logs-rows-with-their-ids-whole.md).
   `ids_in_sequence_keep_the_id_a_question_names_them_by`
   (`crates/core/tests/core_cpu/locate_fold.rs`) holds it, and

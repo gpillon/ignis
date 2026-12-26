@@ -661,7 +661,8 @@ fn the_decision_endpoint_documents_the_shortlist() {
         assert!(refused.contains(code), "the 422 names `{code}`: {refused}");
     }
     let description = document["paths"]["/v1/decide"]["post"]["description"].to_string();
-    for words in ["shortlist", "template_fold", "found", "pointers", "200,000"] {
+    let whole = "only where `rows` equals `segments` and `candidates` equals `rows`";
+    for words in ["shortlist", "template_fold", "found", "pointers", "200,000", whole, "were not read either"] {
         assert!(description.contains(words), "the description says `{words}`: {description}");
     }
 }
