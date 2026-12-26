@@ -275,8 +275,9 @@ pub struct Request {
     /// publishes at all.
     pub publish_tokens: u32,
     /// Where a question's prompt, or its reasoning's, may be cut (GitHub
-    /// #1032), set at submit: `None` for any other request, and on a load
-    /// whose backend reads every chunk width alike.
+    /// #1032), set at submit: `None` for any other request, for a question
+    /// over a picture where the prompt attention reads a key by its chunk, and
+    /// on a load whose backend reads every chunk width alike.
     pub cuts: Option<QuestionCuts>,
     /// Whether, and why, this request's capture hands the whole pages below
     /// its generation opener over as a **pages-only link** (ADR 0029,
@@ -589,9 +590,10 @@ impl Request {
 
     /// Where a constrained decode's own head is kept for the same question
     /// asked again, 0 for any other request (GitHub #1032): the retained slot
-    /// a checkpoint at its opener would take, which would move its bits.
+    /// a checkpoint at its opener would take, which would move its bits. One
+    /// held to no cuts keeps that checkpoint, and has no head here.
     fn own_head(&self) -> u32 {
-        if self.input.is_constrained() { self.publish_tokens } else { 0 }
+        if self.cuts.is_some() && self.input.is_constrained() { self.publish_tokens } else { 0 }
     }
 
     /// The boundaries the server predicted, where they are actually cut

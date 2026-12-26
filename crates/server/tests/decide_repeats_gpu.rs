@@ -16,17 +16,20 @@
 //! with the state the first ask had the server keep, inside the picture, and
 //! then resumed from there, the encoder's output at hand in a request and made
 //! again between two pictures its pool has no room for both of. All four
-//! readings are the same but one kind's on the 27B ([`LARGE_SCALAR`]), and
-//! their times are printed.
+//! readings are the same on Qwen4-35B-A3B, and their times are printed.
 //!
 //! Then once more of a load with no slot (not the NVFP4 file, for the quick
 //! tier's time), which reads every prompt whole: the same answers again, on
-//! the 27B for the prompts of [`WHOLE_ON_THE_27B`] tokens or fewer and for the
-//! large pictures, which a prompt is always cut in at the place its state is
-//! kept at. Another longer one's answer there moves with where its cut falls:
-//! a chunk of the 27B's reads its own keys as it computed them and those more
-//! than 512 before it from the KV codec, where one of Qwen4-35B-A3B's reads
-//! each as the row's position has it (GitHub #891).
+//! the 27B for the prompts of [`WHOLE_ON_THE_27B`] tokens or fewer. A longer
+//! one's answer there moves with where its cut falls: a chunk of the 27B's
+//! reads its own keys as it computed them and those more than 512 before it
+//! from the KV codec, where one of Qwen4-35B-A3B's reads each as the row's
+//! position has it (GitHub #891).
+//!
+//! That is why **no question over a picture, a twin's small one included, is
+//! promised to repeat on the 27B** (`ModelFamily::prompt_keys_by_chunk`): it is
+//! held to no cuts, its answers that move are printed, and what is held is that
+//! none resumed inside a large picture ([`resumed_inside`]).
 //!
 //! What cuts a prompt is held on the CPU
 //! (`crates/core/tests/core_cpu/question_cuts.rs`), and that a cut there moves
@@ -135,10 +138,14 @@ fn picture(seed: usize) -> String {
 /// What begins the name of a request over a picture of 4,000 tokens.
 const LARGE: &str = "a large picture";
 
-/// Its instructions alone fill a page, which any other `scalar` leaves kept: the
-/// first reading of a pass resumes from there or from nothing, and on the 27B a
-/// prompt of that length moves with that (below). Held there within a pass.
-const LARGE_SCALAR: &str = "a large picture, a scalar";
+/// Whether `resumed` of the `tokens` of a request over a large picture, summed
+/// over its questions, end inside it. What comes before the picture is under an
+/// eighth of any of those prompts; a state kept inside one leaves the width of
+/// the GDN's prefill kernels to read, 64 tokens, and one at the generation
+/// opener fewer.
+fn resumed_inside(resumed: u64, tokens: u64) -> bool {
+    resumed * 8 >= tokens && tokens - resumed >= 64
+}
 
 /// Every kind over one large picture, short questions beside a long one, then
 /// a question over another, which takes the first one's place in the encoder's
@@ -274,8 +281,8 @@ fn moved(asks: &[(String, String)], first: &[JsonValue], again: &[JsonValue]) ->
 
 /// Every request asked twice of one load with its slots, then, where
 /// `whole_up_to` names a length, once of one with none, which reads each
-/// prompt whole: held for a prompt of that many tokens or fewer and over the
-/// large pictures.
+/// prompt whole: held for a prompt of that many tokens or fewer. None over a
+/// picture is held where `family` reads a key by its chunk.
 async fn answers_the_same_every_time(family: ModelFamily, path: PathBuf, what: &str, whole_up_to: Option<u64>) {
     let mut asks = asks();
     // The `locate` stays the last.
@@ -285,6 +292,7 @@ async fn answers_the_same_every_time(family: ModelFamily, path: PathBuf, what: &
     asks.splice(pictures..pictures, over_pictures);
     let Some(kept) = answers(family, &path, &[], &asks, 2).await else { return };
     let resumed = &kept.resumed;
+    let promised = |(_, body): &(String, String)| !(family.prompt_keys_by_chunk() && body.contains(r#""image_url""#));
     let again = moved(&asks, &kept.answers[0], &kept.answers[1]);
     println!("{what}: {} requests a pass, tokens resumed in each {resumed:?}, moved in the second {}", asks.len(), again.len());
     // A request over a picture, `n` of them in: asked twice in each pass.
@@ -300,8 +308,26 @@ async fn answers_the_same_every_time(family: ModelFamily, path: PathBuf, what: &
         println!("{what}: {name}: {}", readings.join(", "));
     }
     assert!(resumed[1] > resumed[0], "{what}: the second pass resumes from what the first left: {resumed:?}");
-    let moves = |name: &str| family == ModelFamily::Qwen38_27b && name.starts_with(LARGE_SCALAR);
-    let again: Vec<String> = again.into_iter().filter(|moved| !moves(moved)).chain(first).chain(moved(large, &over(1, 0), &over(1, 1))).collect();
+    let passes = |held: bool| -> Vec<String> {
+        let of = |pass: usize| -> (Vec<(String, String)>, Vec<JsonValue>) {
+            asks.iter().cloned().zip(kept.answers[pass].iter().cloned()).filter(|(ask, _)| promised(ask) == held).unzip()
+        };
+        moved(&of(0).0, &of(0).1, &of(1).1)
+    };
+    let within: Vec<String> = first.into_iter().chain(moved(large, &over(1, 0), &over(1, 1))).collect();
+    if large.iter().all(promised) {
+        assert!(within.is_empty(), "{what}: answers moved within a pass:\n{}", within.join("\n"));
+    } else {
+        println!("{what}: moved over pictures, not held:\n{}", passes(false).into_iter().chain(within).collect::<Vec<_>>().join("\n"));
+        for (n, (name, _)) in large.iter().enumerate() {
+            for (pass, time) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let at = pictures + time * twice + n;
+                let (resumed, tokens) = (kept.asked[pass][at].1, kept.tokens[at]);
+                assert!(!resumed_inside(resumed, tokens), "{what}: {name} resumed inside its picture, from {resumed} of {tokens} tokens");
+            }
+        }
+    }
+    let again = passes(true);
     assert!(again.is_empty(), "{what}: answers moved between passes:\n{}", again.join("\n"));
 
     let Some(whole_up_to) = whole_up_to else { return };
@@ -309,9 +335,7 @@ async fn answers_the_same_every_time(family: ModelFamily, path: PathBuf, what: &
     // over a baseline's kept prefix: it is held between the passes alone.
     let whole: Vec<(String, String)> = asks.iter().filter(|(name, _)| name != "a locate").cloned().collect();
     let Some(alone) = answers(family, &path, &["--reuse-retained-host", "0"], &whole, 1).await else { return };
-    let held: Vec<usize> = (0..whole.len())
-        .filter(|&n| kept.tokens[n] <= whole_up_to || whole[n].0.starts_with(LARGE) && !moves(&whole[n].0))
-        .collect();
+    let held: Vec<usize> = (0..whole.len()).filter(|&n| kept.tokens[n] <= whole_up_to && promised(&whole[n])).collect();
     let of = |answers: &[JsonValue]| -> Vec<JsonValue> { held.iter().map(|&n| answers[n].clone()).collect() };
     let held_asks: Vec<(String, String)> = held.iter().map(|&n| whole[n].clone()).collect();
     let slots = moved(&held_asks, &of(&kept.answers[0]), &of(&alone.answers[0]));

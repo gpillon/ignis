@@ -294,10 +294,11 @@ impl RequestInput {
     /// Whether this request asks the model a **question** of `/v1/decide` and
     /// reads its answer at its prompt's end: a decision, or a constrained
     /// decode, the two halves of ADR 0034. Its prompt is cut the same way
-    /// whatever is kept of it ([`crate::question_cuts::QuestionCuts`], GitHub
-    /// #1032). A chat's answer held to a grammar or opened by a forced
-    /// literal is none, nor is a reasoned question's reasoning, which
-    /// generates: it is only cut as one
+    /// whatever is kept of it, but over a picture where the prompt attention
+    /// reads a key by the chunk it falls in
+    /// ([`crate::question_cuts::QuestionCuts`], GitHub #1032). A chat's answer
+    /// held to a grammar or opened by a forced literal is none, nor is a
+    /// reasoned question's reasoning, which generates: it is only cut as one
     /// ([`DecodeParams::question_reasoning`]).
     pub fn is_question(&self) -> bool {
         self.is_decision() || self.is_constrained()

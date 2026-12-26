@@ -780,7 +780,8 @@ several sentences a two-part answer needs.
   Qwen4-35B-A3B; and the read of any question that reasoned first, whose
   reasoning you have paid for. Read whole, such an answer is from 0.12.2 the
   one the same question gets when its prompt is still kept, but on the 27B
-  past 480 tokens of prompt, where it can differ and nothing in it says so
+  past 480 tokens of prompt or over an image, where it can differ and nothing
+  in it says so
   ([the same question asked again](#the-same-question-asked-again)). From
   0.12.2 the metric `ignis_decide_follower_steps_total` counts
   both: `prefix="lost"` with `step="found"` is a refusal, with
@@ -988,12 +989,13 @@ and you can still ask it yourself over a short text (Jev's "line search"):
 ## The same question asked again
 
 From 0.12.2 a question asked again answers the same to the last digit of its
-probabilities, from what the server has kept of its prompt or from none of it.
-Up to 0.12.1 it could differ: what the retained slots held decided where the
-prompt was cut, and a last piece under 64 tokens is computed otherwise. Now
-the last piece of a question's prompt always holds 64 tokens or more, and a
-`number` or a `scalar` no longer leaves a state right before its first digit.
-A prompt under about 128 tokens is read whole.
+probabilities, from what the server has kept of its prompt or from none of it,
+but over an image on the 27B and on Flash-Next (below). Up to 0.12.1 it could
+differ: what the retained slots held decided where the prompt was cut, and a
+last piece under 64 tokens is computed otherwise. Now the last piece of a
+question's prompt always holds 64 tokens or more, and a `number` or a `scalar`
+no longer leaves a state right before its first digit. A prompt under about
+128 tokens is read whole.
 
 What holds, on the same server started the same way:
 
@@ -1001,7 +1003,7 @@ What holds, on the same server started the same way:
   whatever was asked before, with the retained slots on or off, whatever the
   context size. One exception is known: 2 of 24 questions over folded logs
   read 0.0017 or less apart with the slots on and off.
-- **On the 27B**, so does one whose prompt is at most 480 tokens. A longer
+- **On the 27B, over text**, so does one whose prompt is at most 480 tokens. A longer
   one repeats too as long as the server resumes it from the same place, which
   is the rule when the same requests come again. It may move where the server
   resumes from another request's state, reads the prompt whole, or reads it
@@ -1009,15 +1011,16 @@ What holds, on the same server started the same way:
   from its exact neighbours in the piece being read, and from the compressed
   cache beyond them. On an array of 60 records a sure answer moved by 0.003,
   and a doubtful one from 0.52 to 0.62.
-- **On the 27B, over an image** followed by a short text, a longer question
-  is read from one place in the image, kept or not, and so repeats. It moves
-  where the server resumes from text kept before the image, as a `number`'s
-  or a `scalar`'s own instructions can be: those another `scalar` left kept
-  moved a `scalar`'s first digit's probability from 0.59 to 0.89 over an image
-  of 4,000 tokens, the answer the same.
-- **On Flash-Next** a question repeats where the server resumes it from the
-  same place, at any length. This is read from the code: it has not been
-  measured.
+- **On Flash-Next, over text**, a question repeats where the server resumes it
+  from the same place, at any length. This is read from the code: it has not
+  been measured.
+- **On the 27B and on Flash-Next, over an image**, no repeat is promised:
+  every kind of question, over an image of any size, is read and kept as up to
+  0.12.1. In the measurement none of 304 answers of the 27B moved when asked
+  again, but one can where the server has kept something else meanwhile. Read
+  the way Qwen4-35B-A3B reads an image (below), the 27B was faster and wrong
+  more often: 32 of 40 answers over large images right, against 36
+  ([the measurement](../../findings/2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).
 
 What does not repeat:
 
@@ -1026,7 +1029,7 @@ What does not repeat:
   the arithmetic (the KV format, the prompt's precision): the same answer
   almost always, in other digits.
 
-**A question over an image keeps the image.** The state is kept inside it,
+**On Qwen4-35B-A3B a question over an image keeps the image.** The state is kept inside it,
 at the last page with 64 tokens of the image left, and a question that resumes
 there reads those last 64 to 127 tokens again, then its own text: every
 question of a request but the first, a `number` or a `scalar` from its second
@@ -1035,11 +1038,15 @@ ask, any other from the third question over the same `state`
 short question usually read the whole image each time. On the RTX 5090 at 450 W, over
 an image of 4,000 tokens (2,560 by 1,600 px):
 
-| Question, asked again | Qwen4-35B-A3B | 27B |
-|---|---|---|
-| `noul` or `choice` | 56 to 95 ms, 217 to 281 before | 76 to 98 ms, 344 to 378 before |
-| `number` or `scalar` | 85 to 165 ms, 80 to 148 before | 134 to 223 ms, 120 to 197 before |
-| four `noul` in one request | 225 to 247 ms, 897 to 960 before | 321 to 358 ms, 1,454 to 1,467 before |
+| Question, asked again | Qwen4-35B-A3B |
+|---|---|
+| `noul` or `choice` | 56 to 95 ms, 217 to 281 before |
+| `number` or `scalar` | 85 to 165 ms, 80 to 148 before |
+| four `noul` in one request | 225 to 247 ms, 897 to 960 before |
+
+On the 27B and on Flash-Next a short question still reads the whole image each
+time, on the 27B in 344 to 378 ms over this one, and a `number` or a `scalar`
+asked again resumes right before its first digit.
 
 The server keeps the encoded image too, while the images asked meanwhile leave
 it room; encoding this one again adds about 0.35 s. With several images, one
@@ -1071,5 +1078,6 @@ reuse, which is matched by content: it only chooses where state is kept. Each
 point is rounded down to whole KV pages. From 0.12.2 it leaves at least 64
 tokens of every question it is for to read after it, and may end inside the
 last image, at one place alone
-([above](#the-same-question-asked-again)); up to 0.12.1 it never ends inside
-an image, so one placed after a picture usually keeps the text before it.
+([above](#the-same-question-asked-again)). Up to 0.12.1, and still for a
+`state` with an image on the 27B and on Flash-Next, it never ends inside an
+image, so one placed after a picture usually keeps the text before it.

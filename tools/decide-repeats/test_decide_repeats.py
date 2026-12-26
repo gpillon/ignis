@@ -117,16 +117,32 @@ class Judge(unittest.TestCase):
         verdicts, _ = judge(legs(new=[one_pass(), one_pass(share=0.7500001)]))
         self.assertEqual(verdicts["no answer of the new build moves between passes"], "missed")
 
-    def test_the_27bs_long_prompts_are_not_promised_but_over_a_large_picture_all_but_a_numbers_and_a_scalars_are(self):
+    def test_the_27bs_long_prompts_and_its_pictures_of_any_size_are_not_promised(self):
         name = "no answer of the new build moves between passes"
         for kind, medium, tokens, on_the_27b in (("folded log", "text", 481, "held"), ("folded log", "text", 480, "missed"),
-                                                 ("noul", "large picture", 4100, "missed"), ("scalar", "large picture", 4100, "held"), ("number", "large picture", 4100, "held")):
+                                                 ("noul", "large picture", 4100, "held"), ("number", "large picture", 4100, "held"), ("twin point", "picture", 316, "held")):
             asked = [row(kind, medium, "0/q", 50, {"noul": share}, right=True) | {"tokens": tokens} for share in (0.5, 0.6)]
             some = legs(today=[one_pass()[:-1] + asked[:1]] * 2, new=[one_pass()[:-1] + asked[:1], one_pass()[:-1] + asked[1:]])
             verdicts, notes = judge(some)
             self.assertEqual(verdicts[name], on_the_27b, (kind, tokens))
             self.assertTrue(any(note.startswith("moved") and kind in note for note in notes))
             self.assertEqual(judge(some, file="nvfp4")[0][name], "missed")
+
+    def test_the_27bs_first_answers_over_a_picture_are_to_be_todays(self):
+        name = "the first answers over a picture are today's"
+        self.assertEqual(judge(legs())[0][name], "held")
+        other = one_pass()
+        other[12] |= {"answer": {"noul": 0.7500001}}
+        verdicts, notes = judge(legs(new=[other, one_pass()]))
+        self.assertEqual(verdicts[name], "missed")
+        self.assertIn("first answers over a picture in other bits than today's: 4 of 20", notes)
+        self.assertIn("not today's, pair 3: ('twin noul', 'picture', 'p2')", notes)
+        # A repeat of one may move, a text's answer may be another than today's, and no other file is held to today's.
+        self.assertEqual(judge(legs(new=[one_pass(), other]))[0][name], "held")
+        text = one_pass()
+        text[0] |= {"answer": {"noul": 0.5}}
+        self.assertEqual(judge(legs(new=[text, text]))[0][name], "held")
+        self.assertNotIn(name, judge(legs(new=[other, other]), file="nvfp4")[0])
 
     def test_todays_build_may_move_its_answers(self):
         verdicts, notes = judge(legs(today=[one_pass(), one_pass(share=0.5)]))

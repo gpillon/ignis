@@ -12,11 +12,16 @@
 //! same with nothing kept, on its first ask, on its repeats, over a state
 //! other questions kept, and in chunks narrowed while others write.
 //!
+//! Where the prompt attention reads a key by the chunk it falls in, the 27B's
+//! and Flash-Next's, that holds of a question over text alone: one over a
+//! picture is cut and kept as before questions had cuts.
+//!
 //! Seams (ADR 0006): the `Scheduler` trait over a `MockCompute`; no GPU.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ignis_core::compute::ModelFamily;
 use ignis_core::constrained::Schedule;
 use ignis_core::forced_literal::ForcedLiteral;
 use ignis_core::pointing::{AttentionQuery, PointingHead};
@@ -179,6 +184,13 @@ impl Engine {
 
     fn reading(&self, request: RequestId) -> Vec<(u32, u32)> {
         reading(&self.chunks()[&request])
+    }
+
+    /// The chunks `request` prefilled itself, the first from where it resumed.
+    fn prefilled(&self, request: RequestId) -> String {
+        let jobs = self.compute.prefill_calls();
+        let own = jobs.iter().flatten().filter(|job| job.request == request);
+        own.map(|job| format!("{}-{}", job.start_position, job.start_position + job.tokens.len() as u32)).collect::<Vec<_>>().join(" ")
     }
 }
 
@@ -447,9 +459,9 @@ fn a_question_over_a_picture_rereads_no_more_than_its_last_rows() {
 
 #[test]
 fn a_picture_is_cut_at_one_place_whatever_is_kept_of_it() {
-    // The 27B reads a key otherwise by the chunk it was computed in, wherever
-    // the cut falls in a prompt over 480 tokens: only the same chunks give it
-    // the same bits. So a question read whole ends one where another resumes.
+    // The text after a picture is most often too short to keep a state in, so
+    // it is kept inside the picture, at the cut always made there: a question
+    // read whole ends a chunk where another resumes.
     for images in [&[(16, 4000)][..], &[(45, 4000)], &[(70, 100)], &[(16, 1000), (1018, 1000)], &[(16, 1000), (1100, 300)]] {
         for reads in KINDS {
             for turn in [6, 14, 40, 100] {
@@ -561,6 +573,100 @@ fn no_chunk_of_a_question_is_under_the_width_at_any_chunk_the_server_takes() {
                 let what = format!("{images:?}, {} tokens, chunks of {chunk}, pass {pass}: {chunks:?}", input.tokens.len());
                 assert!(chunks.iter().all(|&(start, end)| (WIDTH..=chunk).contains(&(end - start))), "{what}");
                 assert_eq!(engine.reading(id), whole(&input), "{what}");
+            }
+        }
+    }
+}
+
+/// The load of a model whose prompt attention reads a key by the chunk it
+/// falls in: the 27B's and Flash-Next's.
+fn keys_by_chunk(retained_slots: u32) -> SchedulerConfig {
+    SchedulerConfig { prompt_keys_by_chunk: true, ..config(retained_slots) }
+}
+
+#[test]
+fn the_27b_and_flash_next_read_a_key_by_the_chunk_it_falls_in_and_qwen4_does_not() {
+    assert!(ModelFamily::Qwen38_27b.prompt_keys_by_chunk());
+    assert!(ModelFamily::FlashNext.prompt_keys_by_chunk());
+    assert!(!ModelFamily::Qwen4_35bA3b.prompt_keys_by_chunk());
+}
+
+#[test]
+fn where_keys_are_read_by_their_chunk_a_question_over_a_picture_is_cut_and_kept_as_before_it_had_cuts() {
+    // Each case's requests one after another, and the chunks each prefilled.
+    // Not worked out from the rule: recorded from the scheduler at 83d0e3656,
+    // before a question had cuts of its own, by this test.
+    let large = [(16, 4000)];
+    let choice = |turn: u32| question_over_images(Reads::Choice, &large, 0, 1, turn);
+    let scalar = |asked: u32| {
+        let mut scalar = question_over_images(Reads::Number, &[(104, 4000)], 0, asked, 20);
+        scalar.system_block_tokens = Some(100);
+        scalar
+    };
+    let cases: Vec<(&str, Vec<RequestInput>, &[&str])> = vec![
+        ("a readout", vec![choice(14); 3],
+            &["0-2048 2048-4031", "0-2048 2048-4031", "0-2048 2048-4031"]),
+        ("a readout of the heads, a long question", vec![question_over_images(Reads::Heads, &large, 0, 1, 90); 3],
+            &["0-2048 2048-4096 4096-4107", "0-2048 2048-4096 4096-4107", "0-2048 2048-4096 4096-4107"]),
+        ("a number", vec![question_over_images(Reads::Number, &large, 0, 1, 14); 3],
+            &["0-2048 2048-4027 4027-4031", "4027-4031", "4027-4031"]),
+        ("a scalar, whose instructions fill a page", vec![scalar(1), scalar(2), scalar(1)],
+            &["0-64 64-2112 2112-4121 4121-4125", "64-2112 2112-4121 4121-4125", "4121-4125"]),
+        ("a readout with text after the picture", vec![question_over_images(Reads::Choice, &[(16, 1000)], 200, 1, 130); 3],
+            &["0-1216 1216-1280 1280-1347", "1216-1280 1280-1347", "1216-1280 1280-1347"]),
+        ("a readout over two pictures", vec![question_over_images(Reads::Choice, &[(16, 1000), (1018, 1000)], 0, 1, 14); 3],
+            &["0-1018 1018-2033", "0-1018 1018-2033", "0-1018 1018-2033"]),
+        ("a number over two pictures", vec![question_over_images(Reads::Number, &[(16, 1000), (1018, 1000)], 0, 1, 14); 3],
+            &["0-1018 1018-2029 2029-2033", "2029-2033", "2029-2033"]),
+        ("a readout over a small picture", vec![question_over_images(Reads::Choice, &[(70, 200)], 0, 1, 14); 3],
+            &["0-64 64-285", "64-285", "64-285"]),
+        ("a number over a small picture", vec![question_over_images(Reads::Number, &[(70, 200)], 0, 1, 14); 3],
+            &["0-64 64-281 281-285", "281-285", "281-285"]),
+        ("a reasoned readout, its reading short", vec![reasoning(&choice(30)), read_after(&choice(30), 6)],
+            &["0-2048 2048-4032 4032-4043 4043-4047", "4043-4049"]),
+        ("a reasoned readout, its reading long", vec![reasoning(&choice(30)), read_after(&choice(30), 300)],
+            &["0-2048 2048-4032 4032-4043 4043-4047", "4043-4343"]),
+    ];
+    for (what, asked, prefilled) in &cases {
+        let mut engine = Engine::new(keys_by_chunk(8));
+        let got: Vec<String> = asked.iter().map(|input| engine.ask(input.clone())).collect::<Vec<_>>().into_iter().map(|id| engine.prefilled(id)).collect();
+        assert_eq!(got, *prefilled, "{what}");
+        let mut held = Engine::new(config(8));
+        let ids: Vec<RequestId> = asked.iter().map(|input| held.ask(input.clone())).collect();
+        assert_ne!(ids.iter().map(|&id| held.prefilled(id)).collect::<Vec<_>>(), got, "{what}: a model that does not is cut by the rule");
+    }
+
+    // Four at once, the first leaving the others the head of their prompts.
+    let mut engine = Engine::new(keys_by_chunk(8));
+    let mut together: Vec<RequestInput> = [20, 45, 14, 130]
+        .iter()
+        .enumerate()
+        .map(|(n, &turn)| {
+            let mut asked = question_over_images(KINDS[n % 3], &large, 0, n as u32, turn);
+            asked.reuse_boundaries.clear();
+            asked
+        })
+        .collect();
+    together[0].reuse_boundaries.push(ReuseBoundary::fan_out(4017, 7));
+    let ids: Vec<RequestId> = together.into_iter().map(|input| engine.submit(input)).collect();
+    engine.finish();
+    let got: Vec<String> = ids.into_iter().map(|id| engine.prefilled(id)).collect();
+    assert_eq!(got, &["0-2048 2048-4032 4032-4037", "0-2048 2048-4032 4032-4062", "0-2048 2048-4027 4027-4031", "0-2048 2048-4096 4096-4147"], "a fan-out");
+}
+
+#[test]
+fn where_keys_are_read_by_their_chunk_a_question_over_text_keeps_its_cuts() {
+    for (chunk, slots) in [(128, 0), (128, 8), (2048, 0), (2048, 8)] {
+        for block in [40, 127, 700, 2040, 5000] {
+            for turn in [20, 63, 64, 130] {
+                let text = KINDS.map(|reads| question(reads, 1, block, 1, turn));
+                let asked: Vec<RequestInput> = text.iter().flat_map(|input| [input.clone(), reasoning(input), read_after(input, 40), input.clone()]).collect();
+                let [by_chunk, by_position] = [keys_by_chunk(slots), config(slots)].map(|config| {
+                    let mut engine = Engine::new(SchedulerConfig { serving_chunk_tokens: chunk, ..config });
+                    let ids: Vec<RequestId> = asked.iter().map(|input| engine.ask(input.clone())).collect();
+                    ids.into_iter().map(|id| engine.prefilled(id)).collect::<Vec<_>>()
+                });
+                assert_eq!(by_chunk, by_position, "{block} tokens of evidence, {turn} of question, chunks of {chunk}, {slots} slots");
             }
         }
     }

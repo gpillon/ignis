@@ -509,7 +509,7 @@ make stop
     off on the question; the first scene of a size also as a `box` with
     `"method": "head"`. A scene is a request of its own, so its first
     time is a full prefill; a later one of the same scene can resume inside
-    the picture, since #1032. The table has one row a size: the method each default answer
+    the picture on Qwen4-35B-A3B, since #1032. The table has one row a size: the method each default answer
     named with its hits, the chain's hits, **the heads' hits beside the
     chain's on the scenes the heads answered**, the forced head ask (its hits,
     or `refused <code>` outside the file's sizes: `image_outside_head_size`),

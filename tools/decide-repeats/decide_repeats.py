@@ -50,6 +50,8 @@ LOGS = os.path.join(HERE, "logs.json.gz")
 # The 27B reads a longer prompt otherwise from another place it resumes at, and repeats it from the same one alone
 # (the finding's third point): its bar on moved answers stops there.
 ANY_CUT_ON_THE_27B = 480
+# Where a question over a picture is cut and kept as on today's build: its first answers are to be today's, bit for bit.
+AS_TODAY_OVER_PICTURES = ("27b",)
 BUILDS = ("today", "new")
 # The pairs of the registered run, and of its one extension.
 PAIRS = 4
@@ -361,10 +363,8 @@ def moved(first, again):
 
 
 def promised(row, file):
-    """Whether `row` is to answer the same whatever is kept: on the 27B a prompt of few tokens, or one over a large picture,
-    cut at one place, but a `number`'s or a `scalar`'s, which may resume from its instructions' page before it."""
-    return (file != "27b" or (row["tokens"] or 0) <= ANY_CUT_ON_THE_27B
-            or row["medium"] == "large picture" and row["kind"] not in ("number", "scalar"))
+    """Whether `row` is to answer the same whatever is kept: on the 27B a prompt of few tokens over text."""
+    return file != "27b" or row["medium"] == "text" and (row["tokens"] or 0) <= ANY_CUT_ON_THE_27B
 
 
 def rights(rows):
@@ -410,7 +410,14 @@ def judge_file(legs, about, file):
     again = {k for passes in legs["new"].values() for rows in passes[1:] for k in moved(passes[0], rows)}
     held = {key(r) for passes in legs["new"].values() for r in passes[0] if promised(r, file)}
     verdicts["no answer of the new build moves between passes"] = "missed" if again & held else "held"
-    notes += [f"moved{'' if k in held else ', past the length the 27B repeats at from any cut'}: {k}" for k in sorted(again)]
+    notes += [f"moved{'' if k in held else ', over a picture or past the length the 27B repeats at from any cut'}: {k}" for k in sorted(again)]
+
+    if file in AS_TODAY_OVER_PICTURES:
+        firsts = [[[r for r in legs[build][pair][0] if r["medium"] != "text"] for build in BUILDS] for pair in sorted(legs["new"])]
+        others = [(pair, k) for pair, (today, new) in enumerate(firsts) for k in moved(today, new)]
+        verdicts["the first answers over a picture are today's"] = "missed" if others else "held"
+        notes.append(f"first answers over a picture in other bits than today's: {len(others)} of {sum(len(new) for _, new in firsts)}")
+        notes += [f"not today's, pair {pair}: {k}" for pair, k in others]
 
     settled = {key(r) for r in legs["new"][0][0] if r.get("settled")}
     if not settled:

@@ -203,9 +203,11 @@ pub struct Engine {
     /// one KV page (GitHub #1025), captured the same way.
     retained_prefix_slots: u32,
     kv_page_tokens: u32,
-    /// The width of the GDN's prefill kernels (GitHub #1032), captured the same
+    /// The width of the GDN's prefill kernels, and whether the prompt attention
+    /// reads a key by the chunk it falls in (GitHub #1032), captured the same
     /// way.
     gdn_prefill_min_tokens: u32,
+    prompt_keys_by_chunk: bool,
     /// The content hash of the artifact the backend runs on (GitHub #260),
     /// captured the same way: what the pointing head is keyed on.
     artifact: ignis_core::ArtifactHash,
@@ -292,6 +294,7 @@ impl Clone for Engine {
             retained_prefix_slots: self.retained_prefix_slots,
             kv_page_tokens: self.kv_page_tokens,
             gdn_prefill_min_tokens: self.gdn_prefill_min_tokens,
+            prompt_keys_by_chunk: self.prompt_keys_by_chunk,
             artifact: self.artifact,
             commands: Arc::clone(&self.commands),
             facts: self.facts.clone(),
@@ -343,6 +346,7 @@ impl Engine {
         let retained_prefix_slots = scheduler.retained_prefix_slots();
         let kv_page_tokens = scheduler.kv_page_tokens();
         let gdn_prefill_min_tokens = scheduler.gdn_prefill_min_tokens();
+        let prompt_keys_by_chunk = scheduler.prompt_keys_by_chunk();
         let artifact = scheduler.artifact();
         let (command_tx, command_rx) = std_mpsc::channel();
         let commands = Arc::new(command_tx);
@@ -374,6 +378,7 @@ impl Engine {
                 retained_prefix_slots,
                 kv_page_tokens,
                 gdn_prefill_min_tokens,
+                prompt_keys_by_chunk,
                 artifact,
                 commands,
                 facts: facts_tx,
@@ -446,6 +451,12 @@ impl Engine {
         self.kv_page_tokens
     }
 
+    /// Where `input`'s prompt may be cut, by the scheduler's own rule: `None`
+    /// for one held to no cuts of a question's (GitHub #1032).
+    pub fn question_cuts(&self, input: &ignis_core::types::RequestInput) -> Option<QuestionCuts> {
+        QuestionCuts::of(input, self.kv_page_tokens, self.gdn_prefill_min_tokens, self.prompt_keys_by_chunk)
+    }
+
     /// The last position at or before `at` where this engine keeps `input`'s
     /// state; 0 for none.
     pub fn kept_floor(&self, input: &ignis_core::types::RequestInput, at: u32) -> u32 {
@@ -460,7 +471,7 @@ impl Engine {
     /// Ask where this engine keeps `input`'s prompt, by the scheduler's own
     /// rule.
     fn kept_points(&self, input: &ignis_core::types::RequestInput, ask: impl FnOnce(KeptPoints<'_>) -> u32) -> u32 {
-        let cuts = QuestionCuts::of(input, self.kv_page_tokens, self.gdn_prefill_min_tokens);
+        let cuts = self.question_cuts(input);
         ask(KeptPoints { input, page_tokens: self.kv_page_tokens, cuts: cuts.as_ref() })
     }
 
@@ -2121,6 +2132,7 @@ mod tests {
             retained_prefix_slots: 0,
             kv_page_tokens: ignis_core::KV_PAGE_TOKENS,
             gdn_prefill_min_tokens: 1,
+            prompt_keys_by_chunk: false,
             commands: Arc::new(command_tx),
             facts: consumer_tx.clone(),
             counters,
@@ -2205,6 +2217,7 @@ mod tests {
             retained_prefix_slots: 0,
             kv_page_tokens: ignis_core::KV_PAGE_TOKENS,
             gdn_prefill_min_tokens: 1,
+            prompt_keys_by_chunk: false,
             commands: Arc::new(command_tx),
             facts: consumer_tx.clone(),
             counters,

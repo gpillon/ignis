@@ -494,17 +494,14 @@ async fn a_reasoned_read_is_counted_by_what_it_claimed_of_its_reasonings_prompt_
     assert_eq!(counts(&server), [1, 0, 0], "a state with an image: claimed, lost, unkept");
 }
 
-/// GitHub #1032: at the served leaf's widths a read with under 64 tokens after
-/// its reasoning's opener resumes from the page its reasoning's prompt was
-/// kept to, inside the picture, and counts as claimed.
-#[tokio::test]
-async fn a_short_reasoned_read_over_a_picture_claims_all_but_its_last_rows() {
+/// `over_image`'s reasoned `noul`, its read under 64 tokens past its
+/// reasoning's opener, on a load at the served leaf's widths: what it asked of
+/// `compute`, its picture's end, and its read counted claimed.
+async fn short_reasoned_read_over_a_picture(prompt_keys_by_chunk: bool) -> (Arc<MockCompute>, std::ops::Range<usize>) {
     use ignis_server::metrics::{FollowerPrefix, FollowerStep};
     let compute = Arc::new(MockCompute::new());
-    let scheduler = ConcreteScheduler::with_config(
-        SchedulerConfig { model: MODEL.into(), kv_page_tokens: 64, gdn_prefill_min_tokens: 64, ..SchedulerConfig::default() },
-        compute.clone() as Arc<dyn ignis_core::Compute>,
-    );
+    let config = SchedulerConfig { model: MODEL.into(), kv_page_tokens: 64, gdn_prefill_min_tokens: 64, prompt_keys_by_chunk, ..SchedulerConfig::default() };
+    let scheduler = ConcreteScheduler::with_config(config, compute.clone() as Arc<dyn ignis_core::Compute>);
     let server = with_images(
         Server::new(Engine::new(Box::new(scheduler)), Box::new(crate::reasoning_template::OpenerTemplate))
             .with_decide(DecideGroup { thinking_budget: 3, ..DecideGroup::default() })
@@ -513,14 +510,34 @@ async fn a_short_reasoned_read_over_a_picture_claims_all_but_its_last_rows() {
     let (status, response) = decide(&server.app(), &over_image(r#""q":{"type":"noul","instructions":"Is it a button?"}"#, "low")).await;
     assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("noul")), "{response}");
     let picture = compute.prefill_calls()[0][0].multimodal.as_ref().expect("the state's picture").media[0].token_span;
-    let (start, tokens) = prefilled(&compute, 1);
-    let end = picture.begin + picture.count;
-    assert!(picture.begin < start as usize && start as usize + 2 * 64 > end, "resumed at {start}, the picture ends at {end}");
-    assert!((64..2 * 64 + 64).contains(&tokens.len()), "{} tokens read", tokens.len());
     let metrics = server.metrics.as_ref().expect("metrics on");
     let counts = [FollowerPrefix::Claimed, FollowerPrefix::Lost, FollowerPrefix::Unkept]
         .map(|prefix| metrics.follower_steps(FollowerStep::Reasoned, prefix));
     assert_eq!(counts, [1, 0, 0], "claimed, lost, unkept");
+    (compute, picture.begin..picture.begin + picture.count)
+}
+
+/// GitHub #1032: a read with under 64 tokens after its reasoning's opener
+/// resumes from the page its reasoning's prompt was kept to, inside the
+/// picture.
+#[tokio::test]
+async fn a_short_reasoned_read_over_a_picture_claims_all_but_its_last_rows() {
+    let (compute, picture) = short_reasoned_read_over_a_picture(false).await;
+    let (start, tokens) = prefilled(&compute, 1);
+    assert!(picture.start < start as usize && start as usize + 2 * 64 > picture.end, "resumed at {start}, the picture at {picture:?}");
+    assert!((64..2 * 64 + 64).contains(&tokens.len()), "{} tokens read", tokens.len());
+}
+
+/// GitHub #1032: but where the prompt attention reads a key by the chunk it
+/// falls in, from the checkpoint its reasoning captured at its opener, past
+/// the picture, as before a question had cuts.
+#[tokio::test]
+async fn where_keys_are_read_by_their_chunk_a_short_reasoned_read_over_a_picture_claims_its_reasonings_checkpoint() {
+    let (compute, picture) = short_reasoned_read_over_a_picture(true).await;
+    let calls = compute.prefill_calls();
+    let captured = calls.iter().flatten().find_map(|job| job.capture_checkpoint).expect("the reasoning captures at its opener").tokens;
+    let (start, _) = prefilled(&compute, 1);
+    assert!(start == captured && start as usize >= picture.end, "resumed at {start}, captured at {captured}, the picture at {picture:?}");
 }
 
 // ── what is refused ──────────────────────────────────────────────────────

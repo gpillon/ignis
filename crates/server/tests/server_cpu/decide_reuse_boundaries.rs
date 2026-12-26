@@ -175,7 +175,14 @@ fn server_over(compute: Arc<dyn ignis_core::Compute>) -> Server {
 /// tokens, a chunk under 64 read by other kernels, and the 16 retained slots a
 /// load on the 5090 has.
 fn served_over(compute: Arc<dyn ignis_core::Compute>) -> Server {
-    let config = SchedulerConfig { model: MODEL.into(), kv_page_tokens: 64, gdn_prefill_min_tokens: 64, ..SchedulerConfig::default() };
+    served_reading(compute, false)
+}
+
+/// [`served_over`], its prompt attention reading a key by the chunk it falls in
+/// or not.
+fn served_reading(compute: Arc<dyn ignis_core::Compute>, prompt_keys_by_chunk: bool) -> Server {
+    let config =
+        SchedulerConfig { model: MODEL.into(), kv_page_tokens: 64, gdn_prefill_min_tokens: 64, prompt_keys_by_chunk, ..SchedulerConfig::default() };
     server_on(ConcreteScheduler::with_config(SchedulerConfig { retained_slots: 16, ..config }, compute))
 }
 
@@ -601,6 +608,40 @@ async fn a_short_question_over_a_picture_leaves_its_siblings_a_head_inside_it() 
                 }
                 let last = jobs.iter().flatten().filter(|job| job.request == request).last().unwrap();
                 assert!(last.tokens.len() >= 64, "{kind} {request}: its last chunk is {} tokens", last.tokens.len());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn where_keys_are_read_by_their_chunk_a_picture_s_fan_out_keeps_its_head_before_it() {
+    // GitHub #1032: on the 27B and Flash-Next no question over a picture is
+    // held to cuts of its own, so the head walks back to the page the picture
+    // begins in, whatever the shortest question leaves. Asked again, none
+    // resumes inside the picture: a readout before it, and a constrained decode
+    // there or from the checkpoint at its opener, as before a question had cuts.
+    let picture = json!({"type": "image_url", "image_url": {"url": support::media::data_uri(&support::media::png(640, 480))}});
+    for (kind, options) in [("noul", ""), ("number", r#","min":0,"max":99"#), ("scalar", "")] {
+        let compute = Arc::new(MockCompute::new());
+        let app = served_reading(compute.clone(), true).app();
+        let state = JsonValue::Array(vec![text(&words("s", 90)), picture.clone()]);
+        let asked: Vec<String> = [60, 2, 30, 1]
+            .iter()
+            .enumerate()
+            .map(|(n, &length)| format!(r#""q{n}":{{"type":"{kind}","instructions":"{}"{options}}}"#, words(&format!("q{n}w"), length)))
+            .collect();
+        for pass in 0..3u64 {
+            let (status, body) = decide(&app, &format!(r#"{{"state":{state},"questions":{{{}}}}}"#, asked.join(","))).await;
+            assert_eq!(status, 200, "{kind}: {body}");
+            let span = compute.prefill_calls()[0][0].multimodal.as_ref().expect("the state's picture").media[0].token_span;
+            let (begin, end) = (span.begin as u32, (span.begin + span.count) as u32);
+            for n in 0..4 {
+                let at = resumed_at(&compute, 4 * pass + n);
+                match (pass, n) {
+                    (0, 0) => assert_eq!(at, 0, "{kind}: nothing is kept yet"),
+                    (0, _) => assert_eq!(at, begin / 64 * 64, "{kind} {n}, the picture from {begin}"),
+                    _ => assert!(at <= begin || kind != "noul" && at >= end, "{kind} {n} again from {at}, the picture {begin} to {end}"),
+                }
             }
         }
     }

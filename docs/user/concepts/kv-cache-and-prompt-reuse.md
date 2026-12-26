@@ -215,7 +215,7 @@ Qwen4-35B-A3B and 16,384 on the 27B), so a tie always goes to the tier above.
   prefill split their chunks differently, so they can diverge at near-ties of
   the model's own choice. A question of `/v1/decide` is the exception from
   0.12.2: it is cut only where its answer stays the same to the last digit, on
-  Qwen4-35B-A3B at any length and on the 27B up to 480 tokens
+  Qwen4-35B-A3B at any length and on the 27B, over text, up to 480 tokens
   ([the same question asked again](../api/decide.md#the-same-question-asked-again)).
 
 ## When reuse misses
@@ -279,8 +279,9 @@ retained tokens:
   everything as before.
 - **An image inside the matched part.** A chat's prefix never ends inside an
   image; it walks back to before it. A `/v1/decide` question's may end inside
-  the last one from 0.12.2, 64 to 127 tokens before its end: those are read
-  again, from the image's encoding, made again if it is no longer kept
+  the last one from 0.12.2 on Qwen4-35B-A3B, 64 to 127 tokens before its end:
+  those are read again, from the image's encoding, made again if it is no
+  longer kept
   ([what it costs](../api/decide.md#the-same-question-asked-again)). Either
   way an image's identity is part of the match. The
   prompt checkpoint at the opener still forms after a picture, even when a

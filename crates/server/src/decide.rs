@@ -4868,10 +4868,12 @@ fn place_reuse_boundaries(
     let prompts: Vec<&ignis_core::types::RequestInput> = asked.iter().map(|&i| &rendered[i].input).collect();
     // GitHub #1032: no further than the last position every one of them may
     // resume from, so the shortest question claims it as the longest does,
-    // inside a picture where the text after it is shorter than that.
+    // inside a picture where the text after it is shorter than that. One held
+    // to no cuts resumes wherever the scheduler keeps the head.
     let engine = server.active().text_engine().clone();
     let common = crate::reuse::common_head(&prompts);
-    let head = prompts.iter().map(|input| engine.kept_floor(input, common)).min().unwrap_or(0);
+    let held = prompts.iter().filter(|input| engine.question_cuts(input).is_some());
+    let head = held.map(|input| engine.kept_floor(input, common)).fold(common, u32::min);
     if head == 0 {
         return None;
     }
@@ -5394,13 +5396,17 @@ fn kept_block(engine: &crate::engine::Engine, input: &ignis_core::types::Request
 
 /// Up to where `input`, a reasoning's prompt, is kept for its read with the
 /// evidence in it ([`keep_reasoning_prompts`]), and no further than that
-/// evidence goes: its last image, else its system block. 0 where `engine`
-/// keeps none of it.
+/// evidence goes: its last image, else its system block. Over an image and held
+/// to no cuts, the checkpoint at its opener is what any read claims, past the
+/// image (GitHub #1032). 0 where `engine` keeps none of it.
 fn kept_reasoning(engine: &crate::engine::Engine, input: &ignis_core::types::RequestInput) -> u32 {
     if engine.retained_prefix_slots() == 0 {
         return 0;
     }
-    let kept = engine.kept_floor(input, asked_tokens(input));
+    let kept = match input.opener_tokens {
+        Some(opener) if input.multimodal.is_some() && engine.question_cuts(input).is_none() => opener,
+        _ => engine.kept_floor(input, asked_tokens(input)),
+    };
     let media = input.multimodal.as_ref().and_then(|multimodal| multimodal.media.last());
     match (media, kept_block(engine, input)) {
         (Some(item), _) => kept.min(u32::try_from(item.token_span.begin + item.token_span.count).unwrap_or(u32::MAX)),

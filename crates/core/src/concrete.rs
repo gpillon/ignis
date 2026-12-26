@@ -250,6 +250,12 @@ pub struct SchedulerConfig {
     /// ([`crate::question_cuts::QuestionCuts`]). 1, this `Default`, for a
     /// backend that reads every width alike: no cut of a question moves.
     pub gdn_prefill_min_tokens: u32,
+    /// Whether the prompt attention reads a key by the chunk it falls in
+    /// (GitHub #1032, [`crate::compute::ModelFamily::prompt_keys_by_chunk`],
+    /// which the load asks): a question over a picture is then cut and kept as
+    /// any other request's prompt is, by none of its own cuts
+    /// ([`crate::question_cuts::QuestionCuts`]). This `Default` is off.
+    pub prompt_keys_by_chunk: bool,
     /// The KV pool capacity in pages (core-05: the admission machine's
     /// resource dimension; production auto-sizes this from the pool,
     /// tests pass small values to drive contention).
@@ -616,6 +622,7 @@ impl Default for SchedulerConfig {
             max_prefill_batch: N_DECODE_LANES,
             kv_page_tokens: 16,
             gdn_prefill_min_tokens: 1,
+            prompt_keys_by_chunk: false,
             max_sequence_tokens: 8192,
             default_max_tokens: 0,
             // Eight full sequences fit by default: the resource dimension
@@ -1313,16 +1320,18 @@ impl ConcreteScheduler {
     }
 
     /// Whether `r` may leave a prompt checkpoint at its generation opener:
-    /// never with cross-request reuse off (GitHub #215), nor a question
-    /// (GitHub #238, #1032). A checkpoint is a bet on a later request that
-    /// extends this prompt, and nothing extends a question's: only another
-    /// copy of it could claim its opener, and would then read the tokens after
-    /// it, four on the 27B's template
-    /// (`crates/server/tests/server_cpu/decide_prompt_tail.rs`), as a chunk
-    /// under the GDN prefill kernels' width, in other bits than the prompt
-    /// whole.
+    /// never with cross-request reuse off (GitHub #215), nor a decision
+    /// (GitHub #238), nor a question held to its cuts (GitHub #1032). A
+    /// checkpoint is a bet on a later request that extends this prompt, and
+    /// nothing extends a question's: only another copy of it could claim its
+    /// opener, and would then read the tokens after it, four on the 27B's
+    /// template (`crates/server/tests/server_cpu/decide_prompt_tail.rs`), as a
+    /// chunk under the GDN prefill kernels' width, in other bits than the
+    /// prompt whole. A constrained decode held to no cuts takes that bet: its
+    /// first ask is cut there too.
     fn captures(&self, r: &Request) -> bool {
-        self.config.prompt_reuse && !r.input.is_question()
+        let held = r.cuts.is_some() && r.input.is_question();
+        self.config.prompt_reuse && !r.input.is_decision() && !held
     }
 
     /// The KV-RAM tier, for observation.
@@ -5797,7 +5806,12 @@ impl Scheduler for ConcreteScheduler {
         // GitHub #1032: and a question's, where that moves none of its bits:
         // the width of the GDN's prefill kernels before its end, inside an
         // image too, so its last chunk is read as the whole prompt is.
-        let cuts = QuestionCuts::of(&input, self.config.kv_page_tokens, self.config.gdn_prefill_min_tokens);
+        let cuts = QuestionCuts::of(
+            &input,
+            self.config.kv_page_tokens,
+            self.config.gdn_prefill_min_tokens,
+            self.config.prompt_keys_by_chunk,
+        );
         let mut request = Request::new(id, class, input, resources, effective_max as u64);
         request.cuts = cuts;
         let publish_tokens = request.kept_points(self.config.kv_page_tokens).floor(publish_tokens);
@@ -7121,6 +7135,10 @@ impl Scheduler for ConcreteScheduler {
 
     fn gdn_prefill_min_tokens(&self) -> u32 {
         self.config.gdn_prefill_min_tokens
+    }
+
+    fn prompt_keys_by_chunk(&self) -> bool {
+        self.config.prompt_keys_by_chunk
     }
 
     fn prefill_chunk_solo(&self) -> Option<u32> {

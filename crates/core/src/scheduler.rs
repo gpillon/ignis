@@ -1244,6 +1244,13 @@ pub trait Scheduler: Send {
         1
     }
 
+    /// Whether the prompt attention reads a key by the chunk it falls in
+    /// (GitHub #1032, [`crate::question_cuts::QuestionCuts`]): no from a
+    /// scheduler that says nothing of it (the default).
+    fn prompt_keys_by_chunk(&self) -> bool {
+        false
+    }
+
     /// The load's **solo width** (GitHub #489), for `GET /v1/models`: the
     /// prefill chunk a prompt takes while no lane is decode-ready -- the
     /// prefill chunk itself on a load with no wider one. `None` from a

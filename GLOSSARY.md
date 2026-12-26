@@ -1074,7 +1074,7 @@ an agent loop) resumes there instead of re-prefilling. Matched by prompt
 content, never by a session identifier. A request whose schema is described
 for **structured output** takes it where its conversation ends, before the
 description, which the next turn does not share. A decision's `number` or
-`scalar` step takes none.
+`scalar` step takes one only where it has no **question cut**.
 
 **Question cut**:
 A position where the prompt of a question (a **decision** or a step of its
@@ -1084,7 +1084,9 @@ chunk from. Such a cut moves no bit of the answer on Qwen4-35B-A3B, nor on
 the 27B in a prompt of at most 480 tokens. Some are made whatever is kept,
 which moves nothing on any model: one inside the last image, the only place a
 state is kept in one, and one between two images, off the page where none
-begins between them (ADR 0029).
+begins between them. On the 27B and Flash-Next, whose prompt attention reads a
+key by the chunk it falls in, a question over an image has none: its prompt is
+cut and kept as a chat's (ADR 0029).
 
 **Retained prefix**:
 A **shared prefix** kept alive with no claimant, so a later, non-concurrent

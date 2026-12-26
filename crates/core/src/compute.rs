@@ -995,6 +995,25 @@ impl ModelFamily {
         }
     }
 
+    /// Whether the family's prompt attention **reads a key by the chunk it
+    /// falls in**, so that where a prompt is cut moves its answer (GitHub
+    /// #1032): the one statement of that property, by which a question over a
+    /// picture is held to no cut of its own
+    /// ([`crate::SchedulerConfig::prompt_keys_by_chunk`]). On the 27B a chunk
+    /// reads the keys it computed as it computed them and those more than 512
+    /// before it from the KV codec, and splits a row's keys by its own width
+    /// (`kernel/src/hq_prompt_attention.cu`, `pick_splits`); Flash-Next's does
+    /// both too (`kernel/src/flash_next/qsa_sparse.h`, `HqSource`,
+    /// `splits_for`). A Qwen4-35B-A3B row reads each key as its own position
+    /// has it, whatever chunk computed it (GitHub #891). The others hold no
+    /// prompt.
+    pub const fn prompt_keys_by_chunk(self) -> bool {
+        match self {
+            ModelFamily::Qwen38_27b | ModelFamily::FlashNext => true,
+            ModelFamily::Qwen4_35bA3b | ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => false,
+        }
+    }
+
     /// The decode lanes a load of this family runs when none is named
     /// (`--spec-decode-lanes`, GitHub #336): the 27B's 8, every lane the
     /// leaf's round serves ([`crate::N_DECODE_LANES`]); Flash-Next's 3, where

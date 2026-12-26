@@ -2126,6 +2126,7 @@ pub(crate) fn qwen27b_load_with_speed_options(
         SchedulerConfig {
             thinking_close,
             kv_holder_lag: ignis_core::seq::holder_lag(&the_27bs_config, drafter),
+            prompt_keys_by_chunk: family.prompt_keys_by_chunk(),
             ..scheduler_config_for_shape(model_id.clone(), shape, KV_PAGE_TOKENS, admission_pages, leaf_config.slot_count)
         },
         model,
@@ -2832,6 +2833,7 @@ pub(crate) fn flash_next_load(
             // GitHub #946: Qwen4-35B-A3B's solo read, its first span at the
             // chunk and, under `auto`, each later one within the wait bound.
             solo_read: shape.solo_read(family, adaptive),
+            prompt_keys_by_chunk: family.prompt_keys_by_chunk(),
             ..scheduler_config_for_shape(model_id.clone(), shape, KV_PAGE_TOKENS, capacity_pages, lanes)
         },
         model,

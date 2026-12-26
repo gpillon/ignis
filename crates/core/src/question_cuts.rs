@@ -20,14 +20,20 @@
 //!   resumed from, at one of these or at an always made one on the grid.
 //!
 //! The second kind moves no bit on Qwen4-35B-A3B. The 27B's attention and
-//! Flash-Next's still read a key by the chunk that computed it, or split a
-//! row's keys by the chunk's width, so a cut moves some of theirs, on the 27B
-//! past 480 tokens of prompt
+//! Flash-Next's read a key by the chunk it falls in
+//! ([`ModelFamily::prompt_keys_by_chunk`]), so a cut moves some of theirs, on
+//! the 27B past 480 tokens of prompt
 //! (`docs/findings/2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md`).
-//! A picture is the prompt most often past that with a short question after
-//! it, so none of the second kind is made in one or within the width of its
-//! end: a question read whole and one that resumes there are cut alike, on
-//! every model. The rows left of the picture are read from the encoder's
+//! **A question over a picture is held to no cuts there**, whatever its kind
+//! and the picture's size: it is cut and kept as any other request's prompt,
+//! since one cut inside the picture answered worse on the 27B, its last rows
+//! reading the picture from the KV codec. A question over text is held to them
+//! on every model.
+//!
+//! Where one over a picture is held to them, the text after the picture is
+//! most often too short to keep a state in, so none of the second kind is made
+//! in one or within the width of its end: the state is kept at the cut always
+//! made there. The rows left of the picture are read from the encoder's
 //! output, kept or made again, at the positions they have in the whole prompt.
 //!
 //! A prompt with no room for the second kind, one under two widths, is read
@@ -38,11 +44,14 @@
 //! its next turn than the last bits of a sampled text.
 //!
 //! [`DecodeParams::question_reasoning`]: crate::types::DecodeParams::question_reasoning
+//! [`ModelFamily::prompt_keys_by_chunk`]: crate::compute::ModelFamily::prompt_keys_by_chunk
 
 use crate::types::{BoundaryLifetime, RequestInput, ReuseBoundary};
 
 /// Where one question's prompt may be cut. `None` from [`QuestionCuts::of`]
-/// for any other request, and on a backend that reads every width alike.
+/// for one held to no cuts: any other request, a question over a picture where
+/// the prompt attention reads a key by the chunk it falls in, and any on a
+/// backend that reads every width alike.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionCuts {
     /// The width in whole KV pages, and the grid of every cut that is not
@@ -63,7 +72,8 @@ pub struct QuestionCuts {
 
 impl QuestionCuts {
     /// The cuts of `input` on KV pages of `page_tokens`, the leaf reading a
-    /// chunk of `min_tokens` rows and more as it reads a whole prompt.
+    /// chunk of `min_tokens` rows and more as it reads a whole prompt, but for
+    /// its attention's keys where `keys_by_chunk`.
     ///
     /// A chunk carries one media item at most, so a prompt of several is
     /// always cut between two of them: on the grid where a point of it falls
@@ -76,9 +86,12 @@ impl QuestionCuts {
     /// The last item is always cut too, at the last point of the grid with the
     /// width left in it: where its rows, and what is kept of the prompt for
     /// other questions, end. An item under the width is cut before it.
-    pub fn of(input: &RequestInput, page_tokens: u32, min_tokens: u32) -> Option<Self> {
+    pub fn of(input: &RequestInput, page_tokens: u32, min_tokens: u32, keys_by_chunk: bool) -> Option<Self> {
         let reasoning = input.params.question_reasoning;
         if !(input.is_question() || reasoning) || min_tokens <= 1 || page_tokens == 0 {
+            return None;
+        }
+        if keys_by_chunk && input.multimodal.as_ref().is_some_and(|multimodal| !multimodal.media.is_empty()) {
             return None;
         }
         let width = min_tokens;

@@ -41,8 +41,11 @@ by default (`--reuse-prompt`).
   such widths read again, of an image too, and a prompt shorter than that never kept. A chat keeps its checkpoint: its
   next turn is worth more than its bits
   ([the finding](../findings/2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).
+- **Where the prompt attention reads a key by its chunk, a question over an image is held to no such rule**
+  (`ModelFamily::prompt_keys_by_chunk`: the 27B, Flash-Next): it is cut and kept as a chat's prompt. Cut inside the
+  image the 27B lost four right answers of 36 and won none.
 - **A multimodal claim leaves one prompt token to prefill**, since only a prefill span gives the leaf its
-  `rope_delta` (#201), and no publish point but a question's ends inside a media item.
+  `rope_delta` (#201), and no publish point but one by that rule ends inside a media item.
 - **A blob is reused only under the load's blob identity** (`GLOSSARY.md`). Its content hash digests the container's
   directory, not the weights, so an in-place re-quantization under the same layout is the one hole
   (`a_rewritten_payload_alone_is_the_proxys_known_limit`); a payload digest in the container is open.
@@ -51,8 +54,7 @@ by default (`--reuse-prompt`).
 
 - **Bit-exactness is against a cold prefill split at the same boundaries.** A reused request splits its chunks unlike
   a cold prefill of its whole prompt and can diverge at near-ties, information and not a failure, and moving a cut
-  moves greedy text there (ADR 0007). A question is the exception on Qwen4-35B-A3B, whose cuts move nothing, and
-  on the 27B up to 480 tokens: past them, as on Flash-Next at any length, the attention reads a key by the chunk that
-  computed it, or splits a row's keys by the chunk's width.
+  moves greedy text there (ADR 0007). A question is the exception on Qwen4-35B-A3B, whose cuts move nothing, and,
+  over text, on the 27B up to 480 tokens.
 - **Rendering must be stable.** A template that renders history unlike the reference (tool-argument order,
   `preserve_thinking`) turns every match into a miss.
