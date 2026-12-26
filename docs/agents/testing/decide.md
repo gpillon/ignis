@@ -199,6 +199,24 @@ and the entailment set ([bench.md](bench.md#the-decisions-table-scripted-github-
 `ignis_bench::decisions::sets::TwinSet` reads the fixture for a GPU test of
 the server's.
 
+## The same question asked again (GitHub #1032)
+
+`crates/server/tests/decide_repeats_gpu.rs` (`quick` tier) asks the twin set,
+arrays of 3 to 60 records, a fan-out of six lengths and a `locate` twice of a
+load that keeps what it read, and requires the first pass's answers of the
+second, bit for bit; then once of a load without retained slots, which reads
+every prompt whole. It loads the 27B (`IGNIS_ARTIFACT_27B`) and the two served
+Qwen4-35B-A3B files, both in `IGNIS_QWEN4_NVFP4_DIR`, at a context it names:
+the 27B's rope factor follows the context, and every answer the factor.
+Where a prompt is cut is held without a card, source by source, by
+`crates/core/tests/core_cpu/question_cuts.rs`; that such a cut moves no bit on
+the leaf by `crates/core/tests/qwen4_resumed_prompt_gpu.rs`, run by hand.
+
+`tools/decide-repeats/decide_repeats.py` compares two builds of the server on
+the three files, start against start: answers between passes, how many are
+right, time a question, and whether the proposed temperature still fits
+([what it was written for](../../findings/2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).
+
 ## The pointing scenes and the `locate` questions (GitHub #1021)
 
 The same scenario asks two more sets, `--sets pointing,locate`, once each
