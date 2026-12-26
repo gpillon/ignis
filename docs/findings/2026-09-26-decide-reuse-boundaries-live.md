@@ -79,8 +79,9 @@ the experiment below).
    them, and every follower prefills the image again. F's head, by luck of
    geometry (its picture starts at token ~51), does reach past its image, which
    is why F dropped from 348 to ~225 with no other reuse available to it.
-   *2026-12-26: no longer so. Since GitHub #1032 a question's head may end
-   inside an image, and a follower rereads at most its last 127 tokens
+   *2026-12-26: no longer so on Qwen4-35B-A3B, and still so on the 27B. Since
+   GitHub #1032 a question's head may end inside an image there, and a follower
+   rereads at most its last 127 tokens
    ([what it costs since](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)).*
 2. **Per-question fixed cost.** F with its head past the image still costs
    ~55 ms per follower. Every question re-acquires and re-renders its image

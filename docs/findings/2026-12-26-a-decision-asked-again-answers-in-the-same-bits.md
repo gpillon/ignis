@@ -195,7 +195,12 @@ are exact too and the splits follow its rows, so a question over text there repe
   which is kept by the rule and so can end a page earlier than before; its bits are the same while those instructions
   are under 480 tokens.
 - **On the 27B a long folded log asked again moves more often than before the rule**: 14 of 64 against 2 of 64 over the
-  two runs, all of 81,000 to 89,000 tokens, each right both times, its `found` by 0.10 at most. Why was not looked for.
+  two runs, over logs of 3,000 lines whose folded prompts hold up to 7,834 tokens, each right both times, its `found` by
+  0.10 at most. By reading, with the servers' logs: a fold's first reading has two places to resume at, a page apart
+  (the block its baseline kept, and the head of the first question still being read), and which one a question gets
+  depends on timing. It changed between the passes for 15 of the 64, and 13 of the 14 that moved are among them. The
+  build before has the same race (13 of 64 changed, 2 moved); why it moves fewer is not known. One place for a
+  `locate`'s questions to resume at would end it, for about one page read again.
 - Not measured: Flash-Next, a card other than the RTX 5090, and a question asked while others decode (the cuts are held
   on the CPU, `crates/core/tests/core_cpu/question_cuts.rs`; the 27B's chunks are narrower then, which moves a prompt
   over 480 tokens).

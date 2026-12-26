@@ -446,7 +446,8 @@ toward even odds; below 1 they sharpen. What is answered does not move: a
 `choice` has the same winner and a number the same digits at any
 temperature. At 1 every figure is the one the model reads, to
 the last digit. An answer that did change between two temperatures was read
-another way, which a question asked again no longer is
+another way, which a question asked again no longer is on Qwen4-35B-A3B and
+can still be on the other models
 ([the same question asked again](#the-same-question-asked-again)).
 
 A `locate` reads its candidates at 1 whatever the setting, so its `found` and
@@ -1004,14 +1005,14 @@ What holds, on the same server started the same way:
   context size. One exception is known: 2 of 24 questions over folded logs
   read 0.0017 or less apart with the slots on and off.
 - **On the 27B, over text**, so does one whose prompt is at most 480 tokens. A longer
-  one repeats too as long as the server resumes it from the same place, which
-  is the rule when the same requests come again. It may move where the server
-  resumes from another request's state, reads the prompt whole, or reads it
+  one repeats too as long as the server resumes it from the same place. That
+  is usual when the same requests come again, and not certain. It may move
+  where the server resumes from another request's state, reads the prompt whole, or reads it
   while other requests are writing: this model computes a token's attention
   from its exact neighbours in the piece being read, and from the compressed
   cache beyond them. On an array of 60 records a sure answer moved by 0.003,
-  and a doubtful one from 0.52 to 0.62; of 64 questions over logs of more than
-  80,000 tokens 14 moved when asked again, each right both times.
+  and a doubtful one from 0.52 to 0.62; of 64 questions over folded logs of
+  3,000 lines 14 moved when asked again, each right both times.
 - **On Flash-Next, over text**, a question repeats where the server resumes it
   from the same place, at any length. This is read from the code: it has not
   been measured.

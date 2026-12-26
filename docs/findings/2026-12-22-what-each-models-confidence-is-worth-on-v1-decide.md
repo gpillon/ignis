@@ -443,8 +443,9 @@ Nothing here changes a default; each is the owner's choice.
   reading is the model's own and why a prompt read with the slots on reads
   otherwise (a ticket for the owner to open). *Answered 2026-12-26
   ([GitHub #1032](https://github.com/gpillon/ignis/issues/1032)): a last chunk under
-  64 rows took another kernel, and [no question is cut so any more](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md):
-  with the slots on a decision now reads as it did without them. Every figure
+  64 rows took another kernel, and [no question is cut so any more](2026-12-26-a-decision-asked-again-answers-in-the-same-bits.md)
+  but the 27B's over a picture: with the slots on every other decision now
+  reads as it did without them. Every figure
   above but the runs without slots is of the reading before; the temperatures
   are to be fitted again.*
 - Under `answer` at a temperature other than 1 a constrained decode's "no
